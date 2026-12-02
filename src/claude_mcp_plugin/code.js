@@ -180,6 +180,20 @@ async function handleCommand(command, params) {
       return await setMultipleTextContents(params);
     case "set_auto_layout":
       return await setAutoLayout(params);
+    case "set_child_layout":
+      return await setChildLayout(params);
+    case "set_stroke_style":
+      return await setStrokeStyle(params);
+    case "get_component_properties":
+      return await getComponentProperties(params);
+    case "add_component_property":
+      return await addComponentProperty(params);
+    case "edit_component_property":
+      return await editComponentProperty(params);
+    case "delete_component_property":
+      return await deleteComponentProperty(params);
+    case "bind_component_property":
+      return await bindComponentProperty(params);
     // Nuevos comandos para propiedades de texto
     case "set_font_name":
       return await setFontName(params);
@@ -371,6 +385,47 @@ async function getSelection() {
   };
 }
 
+// Read-only snapshot of layout / stroke / effect / component-property data
+// that JSON_REST_V1 export omits or names differently.
+function readNodeExtras(node) {
+  const extras = {};
+  const pick = (target, keys) => {
+    for (const k of keys) {
+      if (k in node) {
+        let v;
+        try { v = node[k]; } catch (e) { continue; }
+        if (v !== undefined && typeof v !== "symbol") target[k] = v;
+      }
+    }
+  };
+  const layout = {};
+  pick(layout, [
+    "layoutMode", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight",
+    "itemSpacing", "counterAxisSpacing", "primaryAxisAlignItems", "counterAxisAlignItems",
+    "primaryAxisSizingMode", "counterAxisSizingMode", "layoutWrap", "strokesIncludedInLayout",
+    "layoutSizingHorizontal", "layoutSizingVertical", "layoutGrow", "layoutAlign",
+    "layoutPositioning", "minWidth", "maxWidth", "minHeight", "maxHeight"
+  ]);
+  if (Object.keys(layout).length > 0) extras.layout = layout;
+  const strokeInfo = {};
+  pick(strokeInfo, [
+    "strokeWeight", "strokeTopWeight", "strokeBottomWeight", "strokeLeftWeight",
+    "strokeRightWeight", "strokeAlign", "dashPattern", "strokeCap", "strokeJoin"
+  ]);
+  if (Object.keys(strokeInfo).length > 0) extras.strokeInfo = strokeInfo;
+  if ("effects" in node && Array.isArray(node.effects)) extras.effects = node.effects;
+  const component = {};
+  if (node.type === "COMPONENT" || node.type === "COMPONENT_SET") {
+    try { component.componentPropertyDefinitions = node.componentPropertyDefinitions; } catch (e) { /* variant child */ }
+  }
+  if (node.type === "INSTANCE") component.componentProperties = node.componentProperties;
+  if ("componentPropertyReferences" in node && node.componentPropertyReferences) {
+    component.componentPropertyReferences = node.componentPropertyReferences;
+  }
+  if (Object.keys(component).length > 0) extras.component = component;
+  return extras;
+}
+
 async function getNodeInfo(nodeId) {
   const node = await getNodeByIdSafe(nodeId);
 
@@ -389,6 +444,8 @@ async function getNodeInfo(nodeId) {
       y: node.y
     };
   }
+
+  Object.assign(response.document, readNodeExtras(node));
 
   return response.document;
 }
@@ -417,6 +474,7 @@ async function getNodesInfo(nodeIds) {
             y: node.y
           };
         }
+        Object.assign(doc, readNodeExtras(node));
         return {
           nodeId: node.id,
           document: doc,
@@ -2322,6 +2380,31 @@ function generateCommandId() {
   return 'cmd_' + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 }
 
+const LAYOUT_SIZING = ["FIXED", "HUG", "FILL"];
+
+// Apply min/max size constraints (null clears one)
+function applySizeLimits(node, p) {
+  for (const k of ["minWidth", "maxWidth", "minHeight", "maxHeight"]) {
+    if (p[k] !== undefined) {
+      if (!(k in node)) throw new Error(`Node type ${node.type} does not support ${k}`);
+      node[k] = p[k];
+    }
+  }
+}
+
+function applyLayoutSizing(node, p) {
+  for (const k of ["layoutSizingHorizontal", "layoutSizingVertical"]) {
+    if (p[k] !== undefined) {
+      if (!LAYOUT_SIZING.includes(p[k])) throw new Error(`Invalid ${k}: ${p[k]}. Use FIXED, HUG or FILL.`);
+      try {
+        node[k] = p[k];
+      } catch (e) {
+        throw new Error(`Cannot set ${k}=${p[k]} on ${node.type} "${node.name}": ${e.message}`);
+      }
+    }
+  }
+}
+
 async function setAutoLayout(params) {
   const {
     nodeId,
@@ -2331,18 +2414,19 @@ async function setAutoLayout(params) {
     paddingLeft,
     paddingRight,
     itemSpacing,
+    counterAxisSpacing,
     primaryAxisAlignItems,
     counterAxisAlignItems,
+    primaryAxisSizingMode,
+    counterAxisSizingMode,
+    layoutSizingHorizontal,
+    layoutSizingVertical,
     layoutWrap,
     strokesIncludedInLayout
   } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
-  }
-
-  if (!layoutMode) {
-    throw new Error("Missing layoutMode parameter");
   }
 
   const node = await getNodeByIdSafe(nodeId);
@@ -2355,12 +2439,16 @@ async function setAutoLayout(params) {
     throw new Error(`Node does not support auto layout: ${nodeId}`);
   }
 
+  if (!layoutMode && node.layoutMode === "NONE") {
+    throw new Error("Missing layoutMode parameter (node has no auto layout yet)");
+  }
+
   // Configure layout mode
   if (layoutMode === "NONE") {
     node.layoutMode = "NONE";
   } else {
     // Set auto layout properties
-    node.layoutMode = layoutMode;
+    if (layoutMode) node.layoutMode = layoutMode;
 
     // Configure padding if provided
     if (paddingTop !== undefined) node.paddingTop = paddingTop;
@@ -2380,15 +2468,25 @@ async function setAutoLayout(params) {
       node.counterAxisAlignItems = counterAxisAlignItems;
     }
 
-    // Configure wrap
+    // Frame's own sizing along each axis (FIXED | AUTO == hug)
+    if (primaryAxisSizingMode !== undefined) node.primaryAxisSizingMode = primaryAxisSizingMode;
+    if (counterAxisSizingMode !== undefined) node.counterAxisSizingMode = counterAxisSizingMode;
+
+    // Configure wrap (must come before counterAxisSpacing)
     if (layoutWrap !== undefined) {
       node.layoutWrap = layoutWrap;
     }
+
+    if (counterAxisSpacing !== undefined) node.counterAxisSpacing = counterAxisSpacing;
 
     // Configure stroke inclusion
     if (strokesIncludedInLayout !== undefined) {
       node.strokesIncludedInLayout = strokesIncludedInLayout;
     }
+
+    // Frame sizing as child / hug (FILL requires an auto layout parent)
+    applyLayoutSizing(node, { layoutSizingHorizontal, layoutSizingVertical });
+    applySizeLimits(node, params);
   }
 
   return {
@@ -2400,11 +2498,93 @@ async function setAutoLayout(params) {
     paddingLeft: node.paddingLeft,
     paddingRight: node.paddingRight,
     itemSpacing: node.itemSpacing,
+    counterAxisSpacing: node.counterAxisSpacing,
     primaryAxisAlignItems: node.primaryAxisAlignItems,
     counterAxisAlignItems: node.counterAxisAlignItems,
+    primaryAxisSizingMode: node.primaryAxisSizingMode,
+    counterAxisSizingMode: node.counterAxisSizingMode,
+    layoutSizingHorizontal: node.layoutSizingHorizontal,
+    layoutSizingVertical: node.layoutSizingVertical,
     layoutWrap: node.layoutWrap,
     strokesIncludedInLayout: node.strokesIncludedInLayout
   };
+}
+
+// Sizing/positioning of a node as a child of an auto layout frame
+async function setChildLayout(params) {
+  const p = params || {};
+  if (!p.nodeId) throw new Error("Missing nodeId parameter");
+  const node = await getNodeByIdSafe(p.nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${p.nodeId}`);
+
+  const parent = node.parent;
+  const inAutoLayout = parent && "layoutMode" in parent && parent.layoutMode !== "NONE";
+
+  const needsAutoParent =
+    p.layoutGrow !== undefined || p.layoutAlign !== undefined ||
+    p.layoutPositioning !== undefined || p.layoutSizingHorizontal === "FILL" ||
+    p.layoutSizingVertical === "FILL";
+  if (needsAutoParent && !inAutoLayout) {
+    throw new Error(
+      `Node "${node.name}" is not inside an auto layout frame; layoutGrow/layoutAlign/layoutPositioning and FILL sizing need an auto layout parent`
+    );
+  }
+
+  // Positioning first: an ABSOLUTE child ignores sizing/grow semantics
+  if (p.layoutPositioning !== undefined) {
+    if (p.layoutPositioning !== "AUTO" && p.layoutPositioning !== "ABSOLUTE") {
+      throw new Error(`Invalid layoutPositioning: ${p.layoutPositioning}. Use AUTO or ABSOLUTE.`);
+    }
+    node.layoutPositioning = p.layoutPositioning;
+  }
+  applyLayoutSizing(node, p);
+  if (p.layoutGrow !== undefined) node.layoutGrow = p.layoutGrow;
+  if (p.layoutAlign !== undefined) node.layoutAlign = p.layoutAlign;
+  applySizeLimits(node, p);
+
+  const result = { id: node.id, name: node.name };
+  for (const k of [
+    "layoutSizingHorizontal", "layoutSizingVertical", "layoutGrow", "layoutAlign",
+    "layoutPositioning", "minWidth", "maxWidth", "minHeight", "maxHeight"
+  ]) {
+    if (k in node) result[k] = node[k];
+  }
+  return result;
+}
+
+// Dash pattern, per-side stroke weights and alignment (colour stays in set_stroke_color)
+async function setStrokeStyle(params) {
+  const p = params || {};
+  if (!p.nodeId) throw new Error("Missing nodeId parameter");
+  const node = await getNodeByIdSafe(p.nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${p.nodeId}`);
+  if (!("strokes" in node)) throw new Error(`Node does not support strokes: ${p.nodeId}`);
+
+  if (p.dashPattern !== undefined) {
+    if (!Array.isArray(p.dashPattern) || p.dashPattern.some((n) => typeof n !== "number" || n < 0)) {
+      throw new Error("dashPattern must be an array of non-negative numbers ([] for solid)");
+    }
+    node.dashPattern = p.dashPattern;
+  }
+  if (p.strokeWeight !== undefined) node.strokeWeight = p.strokeWeight;
+  for (const k of ["strokeTopWeight", "strokeBottomWeight", "strokeLeftWeight", "strokeRightWeight"]) {
+    if (p[k] !== undefined) {
+      if (!(k in node)) throw new Error(`Node type ${node.type} does not support ${k}`);
+      node[k] = p[k];
+    }
+  }
+  if (p.strokeAlign !== undefined) node.strokeAlign = p.strokeAlign;
+  if (p.strokeCap !== undefined) node.strokeCap = p.strokeCap;
+  if (p.strokeJoin !== undefined) node.strokeJoin = p.strokeJoin;
+
+  const result = { id: node.id, name: node.name };
+  for (const k of [
+    "dashPattern", "strokeWeight", "strokeTopWeight", "strokeBottomWeight",
+    "strokeLeftWeight", "strokeRightWeight", "strokeAlign", "strokeCap", "strokeJoin"
+  ]) {
+    if (k in node) result[k] = node[k];
+  }
+  return result;
 }
 
 // Nuevas funciones para propiedades de texto
@@ -3755,6 +3935,15 @@ async function renameNode(params) {
   };
 }
 
+// Container for new nodes derived from `node`: its parent, or the page that holds it.
+// Deliberately never figma.currentPage (the user may be working on another page).
+function sourceContainer(node) {
+  let cur = node.parent;
+  while (cur && !("appendChild" in cur)) cur = cur.parent;
+  if (!cur) throw new Error(`Cannot determine a container for node ${node.id} (no parent or page)`);
+  return cur;
+}
+
 // Create component from an existing node
 async function createComponentFromNode(params) {
   const { nodeId, name, parentId } = params || {};
@@ -3809,7 +3998,8 @@ async function createComponentFromNode(params) {
       clone.x = 0;
       clone.y = 0;
 
-      // If parentId is provided, append to that node, otherwise append to current page
+      // figma.createComponent() lands on the *current* page; move it right away
+      // to its destination (never leave it on the user's current page).
       if (parentId) {
         const parentNode = await getNodeByIdSafe(parentId);
         if (!parentNode) {
@@ -3819,17 +4009,12 @@ async function createComponentFromNode(params) {
           throw new Error(`Parent node does not support children: ${parentId}`);
         }
         parentNode.appendChild(component);
-      } else {
-        figma.currentPage.appendChild(component);
-      }
-      component.appendChild(clone);
-
-      // Add component to the same parent at the same position
-      if (parent && "insertChild" in parent) {
+      } else if (parent && "insertChild" in parent) {
         parent.insertChild(index, component);
       } else {
-        figma.currentPage.appendChild(component);
+        sourceContainer(node).appendChild(component);
       }
+      component.appendChild(clone);
 
       // Remove the original node
       node.remove();
@@ -3859,11 +4044,11 @@ async function createComponentFromNode(params) {
         component.cornerRadius = node.cornerRadius;
       }
 
-      // Add component to the same parent
+      // Add component to the same parent (never the current page)
       if (parent && "insertChild" in parent) {
         parent.insertChild(index, component);
       } else {
-        figma.currentPage.appendChild(component);
+        sourceContainer(node).appendChild(component);
       }
 
       // Remove the original node
@@ -3910,7 +4095,8 @@ async function createComponentSet(params) {
   }
 
   // Determine parent container
-  let container = figma.currentPage;
+  // Default: the first component's own parent (never figma.currentPage)
+  let container = sourceContainer(components[0]);
   if (params.parentId) {
     const parentNode = await getNodeByIdSafe(params.parentId);
     if (!parentNode) {
@@ -3937,6 +4123,105 @@ async function createComponentSet(params) {
     width: componentSet.width,
     height: componentSet.height
   };
+}
+
+// Resolve a property name against a definitions/properties map. Non-variant props are
+// stored as "Name#id:id"; callers may pass either the full key or the base name.
+function resolvePropertyName(map, name) {
+  if (map && Object.prototype.hasOwnProperty.call(map, name)) return name;
+  const matches = Object.keys(map || {}).filter((k) => k.split("#")[0] === name);
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) throw new Error(`Property name "${name}" is ambiguous: ${matches.join(", ")}`);
+  throw new Error(`Component property not found: "${name}". Available: ${Object.keys(map || {}).join(", ") || "(none)"}`);
+}
+
+async function getPropertyOwner(nodeId) {
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  const node = await getNodeByIdSafe(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type !== "COMPONENT" && node.type !== "COMPONENT_SET") {
+    throw new Error(`Node ${nodeId} is ${node.type}; component properties live on a COMPONENT or COMPONENT_SET`);
+  }
+  if (node.type === "COMPONENT" && node.parent && node.parent.type === "COMPONENT_SET") {
+    throw new Error(`Node ${nodeId} is a variant; edit properties on its component set (${node.parent.id})`);
+  }
+  return node;
+}
+
+async function getComponentProperties(params) {
+  const node = await getPropertyOwner((params || {}).nodeId);
+  return { id: node.id, name: node.name, type: node.type, componentPropertyDefinitions: node.componentPropertyDefinitions };
+}
+
+async function addComponentProperty(params) {
+  const { nodeId, name, type, defaultValue, preferredValues } = params || {};
+  if (!name) throw new Error("Missing name parameter");
+  if (!["BOOLEAN", "TEXT", "INSTANCE_SWAP", "VARIANT"].includes(type)) {
+    throw new Error(`Invalid type: ${type}. Use BOOLEAN, TEXT, INSTANCE_SWAP or VARIANT.`);
+  }
+  if (defaultValue === undefined) throw new Error("Missing defaultValue parameter");
+  const node = await getPropertyOwner(nodeId);
+  if (type === "VARIANT" && node.type !== "COMPONENT_SET") {
+    throw new Error("VARIANT properties can only be added to a COMPONENT_SET");
+  }
+  const options = preferredValues ? { preferredValues } : undefined;
+  const fullName = options
+    ? node.addComponentProperty(name, type, defaultValue, options)
+    : node.addComponentProperty(name, type, defaultValue);
+  return { id: node.id, propertyName: fullName, componentPropertyDefinitions: node.componentPropertyDefinitions };
+}
+
+async function editComponentProperty(params) {
+  const { nodeId, name, newName, defaultValue, preferredValues } = params || {};
+  if (!name) throw new Error("Missing name parameter");
+  if (newName === undefined && defaultValue === undefined && preferredValues === undefined) {
+    throw new Error("Provide at least one of newName, defaultValue, preferredValues");
+  }
+  const node = await getPropertyOwner(nodeId);
+  const full = resolvePropertyName(node.componentPropertyDefinitions, name);
+  const newProps = {};
+  if (newName !== undefined) newProps.name = newName;
+  if (defaultValue !== undefined) newProps.defaultValue = defaultValue;
+  if (preferredValues !== undefined) newProps.preferredValues = preferredValues;
+  const finalName = node.editComponentProperty(full, newProps);
+  return { id: node.id, propertyName: finalName, componentPropertyDefinitions: node.componentPropertyDefinitions };
+}
+
+async function deleteComponentProperty(params) {
+  const { nodeId, name } = params || {};
+  if (!name) throw new Error("Missing name parameter");
+  const node = await getPropertyOwner(nodeId);
+  const full = resolvePropertyName(node.componentPropertyDefinitions, name);
+  node.deleteComponentProperty(full);
+  return { id: node.id, deleted: full, componentPropertyDefinitions: node.componentPropertyDefinitions };
+}
+
+// Bind a layer inside a component to a component property (propertyName null/"" unbinds)
+async function bindComponentProperty(params) {
+  const { nodeId, field, propertyName, componentId } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  if (!["characters", "visible", "mainComponent"].includes(field)) {
+    throw new Error(`Invalid field: ${field}. Use characters, visible or mainComponent.`);
+  }
+  const node = await getNodeByIdSafe(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (!("componentPropertyReferences" in node)) {
+    throw new Error(`Node type ${node.type} does not support component property references`);
+  }
+  // Find the owning component to resolve the full property name
+  let owner = componentId ? await getNodeByIdSafe(componentId) : node.parent;
+  while (owner && owner.type !== "COMPONENT" && owner.type !== "COMPONENT_SET") owner = owner.parent;
+  if (!owner) throw new Error("Node is not inside a component; pass componentId");
+  if (owner.type === "COMPONENT" && owner.parent && owner.parent.type === "COMPONENT_SET") owner = owner.parent;
+
+  const refs = Object.assign({}, node.componentPropertyReferences || {});
+  if (propertyName === null || propertyName === undefined || propertyName === "") {
+    delete refs[field];
+  } else {
+    refs[field] = resolvePropertyName(owner.componentPropertyDefinitions, propertyName);
+  }
+  node.componentPropertyReferences = refs;
+  return { id: node.id, name: node.name, componentPropertyReferences: node.componentPropertyReferences };
 }
 
 // Set variant properties of a component instance
@@ -3968,7 +4253,13 @@ async function setInstanceVariant(params) {
     throw new Error(`Node does not support variant properties`);
   }
 
-  node.setProperties(properties);
+  // Accept base names for BOOLEAN/TEXT/INSTANCE_SWAP props ("Label" -> "Label#12:0")
+  const existing = node.componentProperties || {};
+  const resolved = {};
+  for (const key of Object.keys(properties)) {
+    resolved[resolvePropertyName(existing, key)] = properties[key];
+  }
+  node.setProperties(resolved);
 
   return {
     id: node.id,

@@ -1,0 +1,78 @@
+import * as fs from "fs";
+import * as path from "path";
+import * as vm from "vm";
+
+/**
+ * Loads src/claude_mcp_plugin/code.js into a vm context with a mocked `figma`
+ * global, so plugin handlers can be exercised through handleCommand().
+ */
+export class MockNode {
+  id: string;
+  type: string;
+  name: string;
+  parent: MockNode | null = null;
+  children: MockNode[] = [];
+  [k: string]: any;
+  constructor(public registry: Map<string, MockNode>, id: string, type: string, props: Record<string, any> = {}) {
+    this.id = id;
+    this.type = type;
+    this.name = props.name ?? `${type} ${id}`;
+    Object.assign(this, props);
+    registry.set(id, this);
+  }
+  private detach() {
+    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+  appendChild(child: MockNode) {
+    child.detach();
+    child.parent = this;
+    this.children.push(child);
+  }
+  insertChild(index: number, child: MockNode) {
+    child.detach();
+    child.parent = this;
+    this.children.splice(index, 0, child);
+  }
+  remove() {
+    this.detach();
+    this.registry.delete(this.id);
+  }
+}
+
+export function createHarness() {
+  const registry = new Map<string, MockNode>();
+  const mk = (id: string, type: string, props: Record<string, any> = {}) => new MockNode(registry, id, type, props);
+  const pageA = mk("0:1", "PAGE", { name: "Current" });
+  const pageB = mk("0:2", "PAGE", { name: "Other" });
+  let counter = 100;
+  const figma: any = {
+    currentPage: pageA,
+    root: { children: [pageA, pageB] },
+    showUI: () => {},
+    on: () => {},
+    ui: { postMessage: () => {}, onmessage: null },
+    clientStorage: { getAsync: async () => undefined, setAsync: async () => {} },
+    getNodeByIdAsync: async (id: string) => registry.get(id) ?? null,
+    // Real Figma drops new components on the *current* page
+    createComponent: () => {
+      const c = mk(`c:${counter++}`, "COMPONENT", { width: 0, height: 0, resize() {} , key: "k"});
+      pageA.appendChild(c);
+      return c;
+    },
+    combineAsVariants: jest.fn((components: MockNode[], parent: MockNode) => {
+      const set = mk(`s:${counter++}`, "COMPONENT_SET", { key: "sk", width: 1, height: 1 });
+      parent.appendChild(set);
+      components.forEach((c) => set.appendChild(c));
+      return set;
+    }),
+  };
+  const sandbox: any = { figma, console, __html__: "", Promise, setTimeout, clearTimeout };
+  vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
+  vm.runInContext(code, sandbox);
+  const run = (command: string, params: any) => sandbox.handleCommand(command, params);
+  // handleCommand is a function declaration; expose via eval for lexical lookups
+  const handle = sandbox.handleCommand ?? ((c: string, p: any) => vm.runInContext("handleCommand", sandbox)(c, p));
+  return { figma, mk, pageA, pageB, registry, run: (c: string, p: any) => handle(c, p) };
+}

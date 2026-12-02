@@ -65,7 +65,9 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `rename_node` | Rename node | Organize layers and components |
 | `delete_node` | Delete elements | Clean up designs |
 | `set_corner_radius` | Rounded corners | Modern UI styles |
-| `set_auto_layout` | Flexbox-like layout | Component spacing |
+| `set_auto_layout` | Flexbox-like layout: direction, padding, spacing, wrap, `counterAxisSpacing`, frame sizing (`primaryAxisSizingMode`/`counterAxisSizingMode`, `layoutSizingHorizontal/Vertical` FIXED\|HUG\|FILL), min/max size | Component spacing, hug-content frames |
+| `set_child_layout` | Child sizing inside an auto layout parent: `layoutSizingHorizontal/Vertical`, `layoutGrow`, `layoutAlign`, `layoutPositioning` (ABSOLUTE), min/max size | Stretch an underline to its label width |
+| `set_stroke_style` | `dashPattern`, `strokeWeight`, per-side weights, `strokeAlign`, cap/join | Dashed wireframe borders, bottom-only borders |
 | `set_effects` | Shadows/blurs | Visual finishing |
 | `set_effect_style_id` | Apply effect styles | Consistent shadows |
 
@@ -95,7 +97,12 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `get_local_components` | Project components | Design system audit |
 | `get_remote_components` | Team libraries | Access shared components |
 | `create_component_instance` | Use components | Consistent UI elements |
-| `set_instance_variant` | Change variant properties | Switch button states |
+| `set_instance_variant` | Change variant, boolean, text and instance-swap property values of an instance (base names resolved) | Switch button states, toggle an icon |
+| `get_component_properties` | List `componentPropertyDefinitions` of a component set/component | Audit variant/boolean/text props |
+| `add_component_property` | Add BOOLEAN / TEXT / INSTANCE_SWAP / VARIANT property | Expose a label or icon toggle |
+| `edit_component_property` | Rename, change default / preferred values | Rename a prop |
+| `delete_component_property` | Remove a property | Clean up |
+| `bind_component_property` | Bind a layer's `characters` / `visible` / `mainComponent` to a property (omit name to unbind) | Text layer -> TEXT prop |
 
 ## FigJam tools
 
@@ -116,6 +123,7 @@ Figma uses two coordinate systems:
 - **Local coordinates** (`localPosition`): Position relative to parent node
 
 **When to use which:**
+- `get_node_info` also returns `layout` (auto layout, padding, spacing, sizing, grow/align, min/max), `strokeInfo` (weights incl. per-side, align, `dashPattern`), `effects` and `component` (property definitions / references) when the node has them
 - `get_node_info` returns both `absoluteBoundingBox` (global) and `localPosition` (local)
 - `move_node` expects local coordinates (same as create operations)
 - To move a node to its current position, use `localPosition.x` and `localPosition.y`
