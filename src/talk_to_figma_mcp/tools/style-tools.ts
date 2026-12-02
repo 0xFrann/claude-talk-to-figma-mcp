@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/websocket";
+import { textStyleBindingsSchema } from "./variable-tools";
 import { coerceJson } from "../utils/schema-helpers";
 
 /**
@@ -23,6 +24,10 @@ export function registerStyleTools(server: McpServer): void {
       lineHeightUnit: z.enum(["PIXELS", "PERCENT", "AUTO"]).optional().describe("Line height unit (PIXELS, PERCENT, or AUTO, defaults to AUTO if no value provided)"),
       textCase: z.enum(["ORIGINAL", "UPPER", "LOWER", "TITLE"]).optional().describe("Text case transformation"),
       textDecoration: z.enum(["NONE", "UNDERLINE", "STRIKETHROUGH"]).optional().describe("Text decoration type"),
+      paragraphSpacing: z.number().min(0).optional().describe("Paragraph spacing in pixels"),
+      variables: textStyleBindingsSchema.optional().describe(
+        "Bind fields to variables (ID or exact name) after creating the style, e.g. {fontFamily: 'font/family/sans', fontSize: 'font/size/md', lineHeight: 'font/line-height/md'}. Fields: fontFamily, fontStyle, fontWeight, fontSize, lineHeight, letterSpacing, paragraphSpacing, paragraphIndent."
+      ),
     },
     async ({
       name,
@@ -35,6 +40,8 @@ export function registerStyleTools(server: McpServer): void {
       lineHeightUnit = "AUTO",
       textCase = "ORIGINAL",
       textDecoration = "NONE",
+      paragraphSpacing,
+      variables,
     }) => {
       try {
         const result = await sendCommandToFigma("create_text_style", {
@@ -48,14 +55,29 @@ export function registerStyleTools(server: McpServer): void {
           lineHeightUnit: lineHeight === undefined ? "AUTO" : lineHeightUnit,
           textCase,
           textDecoration,
+          paragraphSpacing,
+          variables,
         });
 
-        const typedResult = result as { id: string; name: string; key: string };
+        const typedResult = result as {
+          id: string;
+          name: string;
+          key: string;
+          bound?: { field: string; variableName: string | null }[];
+          warnings?: string[];
+        };
+        let text = `✅ Created text style "${typedResult.name}"\nID: ${typedResult.id}\nKey: ${typedResult.key}`;
+        if (typedResult.bound && typedResult.bound.length > 0) {
+          text += `\nBound: ${typedResult.bound.map((b) => `${b.field} → ${b.variableName}`).join(", ")}`;
+        }
+        if (typedResult.warnings && typedResult.warnings.length > 0) {
+          text += `\nWarnings: ${typedResult.warnings.join("; ")}`;
+        }
         return {
           content: [
             {
               type: "text",
-              text: `✅ Created text style "${typedResult.name}"\nID: ${typedResult.id}\nKey: ${typedResult.key}`,
+              text,
             },
           ],
         };

@@ -10,10 +10,10 @@ Complete reference of the tools Claude can use to interact with Figma.
 |---------|---------|---------------|
 | `get_document_info` | Document analysis | Get project overview |
 | `get_selection` | Current selection | What is currently selected |
-| `get_node_info` | Element details | Inspect a specific component |
+| `get_node_info` | Element details (incl. `boundVariables` with variable names, `explicitVariableModes`, `styles`) | Inspect a specific component, verify token bindings |
 | `get_nodes_info` | Multiple elements info | Batch inspection |
 | `scan_text_nodes` | Find all text nodes | Text audit and update |
-| `get_styles` | Document styles | Color and text style audit |
+| `get_styles` | Document styles; text styles include `lineHeight`, `letterSpacing`, `paragraphSpacing`, `fontName` and named `boundVariables` | Color and text style audit |
 | `join_channel` | Connect to Figma | Establish communication |
 | `export_node_as_image` | Export assets | Generate design assets |
 | `get_pages` | List pages | View all document pages |
@@ -107,6 +107,27 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `create_shape_with_text` | Create labeled shape | Flowchart nodes, process boxes, decision diamonds |
 | `create_connector` | Draw connector arrow | Link stickies or shapes with flow arrows |
 | `create_section` | Create section region | Group and organise content areas on the board |
+
+## Variable (design token) and style tools
+
+| Command | Purpose | Usage example |
+|---------|---------|---------------|
+| `get_variables` | List collections, modes and variables, with `description`, `scopes`, `codeSyntax`, `hiddenFromPublishing`. Alias values come back as `{type:"VARIABLE_ALIAS", id, name, collectionName}`. Optional `collectionId` / `collectionName` filter | Audit Semantic → Primitives links |
+| `set_variable` | Create or update a variable. Raw value or alias (`aliasOf: "gray/100"` or `value: {type:"VARIABLE_ALIAS", id}`), per mode (`modeId` / `modeName`), plus `description`, `scopes`, `hiddenFromPublishing`, `codeSyntax: {WEB, ANDROID, iOS}`. Update by `variableId` without repeating the value | `color/surface` = alias of `gray/100` in Claro, `gray/900` in Oscuro |
+| `create_variable_collection` | New collection with named modes (`modes: ["Claro","Oscuro"]`; the first replaces "Mode 1") | Create a themed Semantic collection |
+| `set_variable_mode` | `add` / `rename` / `remove` a mode by `modeId` or `modeName` | Rename "Mode 1" → "Claro", add "Oscuro" |
+| `apply_variable_to_node` | Bind a variable to a node field (`fills/N/color`, `strokes/N/color`, `opacity`, `width`, `itemSpacing`, `padding*`, `padding` shorthand, `cornerRadius`, `strokeWeight`, …; typography fields on text nodes). Checks the variable type | Bind `radius/control` to a button's corner radius |
+| `switch_variable_mode` | Set the explicit mode of a collection on a node | Preview a frame in Oscuro |
+| `create_text_style` | Create a text style; optional `paragraphSpacing` and `variables` (bind fields right away) | `Body/Regular` bound to `font/size/md` |
+| `bind_text_style_variables` | Bind (or unbind with `null`) `fontFamily`, `fontStyle`, `fontWeight`, `fontSize`, `lineHeight`, `letterSpacing`, `paragraphSpacing`, `paragraphIndent` of an existing text style to variables (ID or name). Loads the fonts the variables resolve to | Make text styles follow typography tokens |
+| `create_paint_style` | Create a solid colour style | Legacy colour styles |
+| `create_effect_style` | Create an effect style | Shadows |
+
+Notes:
+- A FLOAT variable bound to `opacity` is read by Figma as a percentage (45 = 45 %), not 0–1 like `node.opacity`. Confirm live before creating `opacity/*` tokens.
+- `fontWeight` takes FLOAT variables (400, 600); `fontFamily` and `fontStyle` take STRING variables (`"Inter"`, `"Semi Bold"`).
+- Modes per collection depend on the Figma plan (Professional 10, Organization 20). `addMode` fails with `Limited to N modes only` above the limit.
+- Variable names cannot contain `.` (Figma rule); use `space/1-5`.
 
 ## Understanding coordinate systems
 

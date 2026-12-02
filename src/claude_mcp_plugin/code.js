@@ -300,6 +300,12 @@ async function handleCommand(command, params) {
       return await applyVariableToNode(params);
     case "switch_variable_mode":
       return await switchVariableMode(params);
+    case "create_variable_collection":
+      return await createVariableCollection(params);
+    case "set_variable_mode":
+      return await setVariableMode(params);
+    case "bind_text_style_variables":
+      return await bindTextStyleVariables(params);
     // ── FigJam commands ──────────────────────────────────────────────────
     case "get_figjam_elements":
       return await getFigJamElements();
@@ -371,6 +377,23 @@ async function getSelection() {
   };
 }
 
+// Add variable binding info to an exported node: live boundVariables / explicit modes of
+// the top node, and alias names everywhere in the tree ({type, id} → {type, id, name, collectionName}).
+async function addVariableInfoToExport(node, doc) {
+  if (!figma.variables) return doc;
+  if (node.boundVariables && Object.keys(node.boundVariables).length > 0) {
+    doc.boundVariables = node.boundVariables;
+  }
+  if (node.explicitVariableModes && Object.keys(node.explicitVariableModes).length > 0) {
+    doc.explicitVariableModes = node.explicitVariableModes;
+  }
+  try {
+    return await annotateVariableAliases(doc);
+  } catch (e) {
+    return doc;
+  }
+}
+
 async function getNodeInfo(nodeId) {
   const node = await getNodeByIdSafe(nodeId);
 
@@ -390,7 +413,7 @@ async function getNodeInfo(nodeId) {
     };
   }
 
-  return response.document;
+  return await addVariableInfoToExport(node, response.document);
 }
 
 async function getNodesInfo(nodeIds) {
@@ -419,7 +442,7 @@ async function getNodesInfo(nodeIds) {
         }
         return {
           nodeId: node.id,
-          document: doc,
+          document: await addVariableInfoToExport(node, doc),
         };
       })
     );
@@ -959,21 +982,43 @@ async function getStyles() {
     effects: await figma.getLocalEffectStylesAsync(),
     grids: await figma.getLocalGridStylesAsync(),
   };
+  const cache = { variables: {}, collections: {} };
+  const annotate = async (value) =>
+    figma.variables ? await annotateVariableAliases(value, cache) : value;
 
-  return {
-    colors: styles.colors.map((style) => ({
+  const colors = [];
+  for (const style of styles.colors) {
+    colors.push({
       id: style.id,
       name: style.name,
       key: style.key,
-      paint: style.paints[0],
-    })),
-    texts: styles.texts.map((style) => ({
+      paint: await annotate(style.paints[0]),
+    });
+  }
+
+  const texts = [];
+  for (const style of styles.texts) {
+    const bound = style.boundVariables || {};
+    texts.push({
       id: style.id,
       name: style.name,
       key: style.key,
+      description: style.description || "",
       fontSize: style.fontSize,
       fontName: style.fontName,
-    })),
+      lineHeight: style.lineHeight,
+      letterSpacing: style.letterSpacing,
+      paragraphSpacing: style.paragraphSpacing,
+      paragraphIndent: style.paragraphIndent,
+      textCase: style.textCase,
+      textDecoration: style.textDecoration,
+      boundVariables: Object.keys(bound).length > 0 ? await annotate(bound) : {},
+    });
+  }
+
+  return {
+    colors: colors,
+    texts: texts,
     effects: styles.effects.map((style) => ({
       id: style.id,
       name: style.name,
@@ -5191,17 +5236,205 @@ async function getAnnotation(params) {
   };
 }
 
-// Get all variable collections and their variables
-async function getVariables() {
-  // Check if Variables API is available
+// ─────────────────────────────────────────────────────────────────────────────
+// Variables (design tokens): collections, modes, aliases, scopes, code syntax
+// ─────────────────────────────────────────────────────────────────────────────
+
+function assertVariablesApi() {
   if (!figma.variables) {
     throw new Error(
       "Variables API is not available. This feature requires Figma with Variables support. " +
       "Ensure enableProposedApi is true in the plugin manifest."
     );
   }
+}
 
-  const collections = await figma.variables.getLocalVariableCollectionsAsync();
+function isVariableAlias(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    value.type === "VARIABLE_ALIAS" &&
+    typeof value.id === "string"
+  );
+}
+
+// Valid values for Variable.scopes (Figma Plugin API VariableScope).
+const VARIABLE_SCOPES = [
+  "ALL_SCOPES", "TEXT_CONTENT", "CORNER_RADIUS", "WIDTH_HEIGHT", "GAP",
+  "ALL_FILLS", "FRAME_FILL", "SHAPE_FILL", "TEXT_FILL", "STROKE_COLOR",
+  "STROKE_FLOAT", "EFFECT_FLOAT", "EFFECT_COLOR", "OPACITY", "COLOR_OPACITY",
+  "FONT_FAMILY", "FONT_STYLE", "FONT_WEIGHT", "FONT_SIZE", "LINE_HEIGHT",
+  "LETTER_SPACING", "PARAGRAPH_SPACING", "PARAGRAPH_INDENT"
+];
+
+const CODE_SYNTAX_PLATFORMS = ["WEB", "ANDROID", "iOS"];
+
+// Fields of a TextStyle (and text node) that accept a variable binding.
+const TEXT_STYLE_BINDABLE_FIELDS = {
+  fontFamily: ["STRING"],
+  fontStyle: ["STRING"],
+  fontWeight: ["FLOAT"],
+  fontSize: ["FLOAT"],
+  lineHeight: ["FLOAT"],
+  letterSpacing: ["FLOAT"],
+  paragraphSpacing: ["FLOAT"],
+  paragraphIndent: ["FLOAT"]
+};
+
+// Node fields accepted by SceneNode.setBoundVariable, with the variable type they take.
+const NODE_BINDABLE_FIELDS = {
+  width: ["FLOAT"], height: ["FLOAT"],
+  minWidth: ["FLOAT"], maxWidth: ["FLOAT"], minHeight: ["FLOAT"], maxHeight: ["FLOAT"],
+  characters: ["STRING"],
+  visible: ["BOOLEAN"],
+  opacity: ["FLOAT"],
+  itemSpacing: ["FLOAT"], counterAxisSpacing: ["FLOAT"],
+  paddingLeft: ["FLOAT"], paddingRight: ["FLOAT"], paddingTop: ["FLOAT"], paddingBottom: ["FLOAT"],
+  cornerRadius: ["FLOAT"],
+  topLeftRadius: ["FLOAT"], topRightRadius: ["FLOAT"], bottomLeftRadius: ["FLOAT"], bottomRightRadius: ["FLOAT"],
+  strokeWeight: ["FLOAT"], strokeTopWeight: ["FLOAT"], strokeRightWeight: ["FLOAT"],
+  strokeBottomWeight: ["FLOAT"], strokeLeftWeight: ["FLOAT"],
+  gridRowGap: ["FLOAT"], gridColumnGap: ["FLOAT"]
+};
+
+// Convenience fields that expand to several bindable fields.
+const NODE_FIELD_SHORTHANDS = {
+  padding: ["paddingLeft", "paddingRight", "paddingTop", "paddingBottom"],
+  paddingHorizontal: ["paddingLeft", "paddingRight"],
+  paddingVertical: ["paddingTop", "paddingBottom"]
+};
+
+// Resolve a collection from { collectionId } or { collectionName }.
+async function findVariableCollection(collectionId, collectionName) {
+  if (collectionId) {
+    const byId = await figma.variables.getVariableCollectionByIdAsync(collectionId);
+    if (!byId) throw new Error(`Variable collection not found: ${collectionId}`);
+    return byId;
+  }
+  if (collectionName) {
+    const collections = await figma.variables.getLocalVariableCollectionsAsync();
+    const byName = collections.find((c) => c.name === collectionName);
+    if (!byName) throw new Error(`Variable collection not found with name: ${collectionName}`);
+    return byName;
+  }
+  throw new Error("Either collectionId or collectionName must be provided");
+}
+
+// Resolve a mode id in a collection from a modeId or a mode name. Defaults to the default mode.
+function resolveModeId(collection, modeId, modeName) {
+  if (modeId) {
+    if (!collection.modes.some((m) => m.modeId === modeId)) {
+      throw new Error(
+        `Mode not found with ID: ${modeId} in collection "${collection.name}". ` +
+        `Available modes: ${collection.modes.map((m) => `${m.name} (${m.modeId})`).join(", ")}`
+      );
+    }
+    return modeId;
+  }
+  if (modeName) {
+    const mode = collection.modes.find((m) => m.name === modeName);
+    if (!mode) {
+      throw new Error(
+        `Mode not found with name: "${modeName}" in collection "${collection.name}". ` +
+        `Available modes: ${collection.modes.map((m) => m.name).join(", ")}`
+      );
+    }
+    return mode.modeId;
+  }
+  return collection.defaultModeId || collection.modes[0].modeId;
+}
+
+// Resolve a variable from an ID ("VariableID:…") or an exact name (optionally scoped to a collection).
+async function resolveVariableRef(ref, collectionName) {
+  if (!ref || typeof ref !== "string") {
+    throw new Error("Missing variable reference (ID or name)");
+  }
+  const byId = await figma.variables.getVariableByIdAsync(ref);
+  if (byId) return byId;
+
+  const all = await figma.variables.getLocalVariablesAsync();
+  let candidates = all.filter((v) => v.name === ref);
+  if (collectionName) {
+    const collections = await figma.variables.getLocalVariableCollectionsAsync();
+    const collection = collections.find((c) => c.name === collectionName);
+    if (!collection) throw new Error(`Variable collection not found with name: ${collectionName}`);
+    candidates = candidates.filter((v) => v.variableCollectionId === collection.id);
+  }
+  if (candidates.length === 0) {
+    throw new Error(`Variable not found: ${ref}${collectionName ? ` in collection "${collectionName}"` : ""}`);
+  }
+  if (candidates.length > 1) {
+    throw new Error(
+      `Variable name "${ref}" is ambiguous (${candidates.length} matches: ${candidates.map((v) => v.id).join(", ")}). ` +
+      "Pass the variable ID or a collection name."
+    );
+  }
+  return candidates[0];
+}
+
+// Add { name, collectionId, collectionName } to every { type: "VARIABLE_ALIAS", id } found in a value tree.
+async function annotateVariableAliases(value, cache) {
+  cache = cache || { variables: {}, collections: {} };
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) out.push(await annotateVariableAliases(item, cache));
+    return out;
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (isVariableAlias(value)) {
+    if (!(value.id in cache.variables)) {
+      let info = null;
+      try {
+        const v = await figma.variables.getVariableByIdAsync(value.id);
+        if (v) {
+          let collectionName;
+          if (!(v.variableCollectionId in cache.collections)) {
+            const c = await figma.variables.getVariableCollectionByIdAsync(v.variableCollectionId);
+            cache.collections[v.variableCollectionId] = c ? c.name : undefined;
+          }
+          collectionName = cache.collections[v.variableCollectionId];
+          info = { name: v.name, collectionId: v.variableCollectionId, collectionName: collectionName, resolvedType: v.resolvedType };
+        }
+      } catch (e) {
+        info = null;
+      }
+      cache.variables[value.id] = info;
+    }
+    const info = cache.variables[value.id];
+    return info
+      ? { type: "VARIABLE_ALIAS", id: value.id, name: info.name, collectionName: info.collectionName, resolvedType: info.resolvedType }
+      : { type: "VARIABLE_ALIAS", id: value.id, missing: true };
+  }
+  const out = {};
+  for (const key of Object.keys(value)) {
+    out[key] = await annotateVariableAliases(value[key], cache);
+  }
+  return out;
+}
+
+function describeVariable(variable) {
+  return {
+    id: variable.id,
+    name: variable.name,
+    resolvedType: variable.resolvedType,
+    description: variable.description || "",
+    scopes: variable.scopes,
+    hiddenFromPublishing: variable.hiddenFromPublishing === true,
+    codeSyntax: variable.codeSyntax || {},
+    valuesByMode: variable.valuesByMode
+  };
+}
+
+// Get all variable collections and their variables (aliases annotated with the target's name)
+async function getVariables(params) {
+  assertVariablesApi();
+  const { collectionId, collectionName } = params || {};
+
+  let collections = await figma.variables.getLocalVariableCollectionsAsync();
+  if (collectionId) collections = collections.filter((c) => c.id === collectionId);
+  if (collectionName) collections = collections.filter((c) => c.name === collectionName);
+
+  const cache = { variables: {}, collections: {} };
   const result = [];
 
   for (const collection of collections) {
@@ -5209,19 +5442,18 @@ async function getVariables() {
     for (const variableId of collection.variableIds) {
       const variable = await figma.variables.getVariableByIdAsync(variableId);
       if (variable) {
-        variables.push({
-          id: variable.id,
-          name: variable.name,
-          resolvedType: variable.resolvedType,
-          valuesByMode: variable.valuesByMode
-        });
+        const described = describeVariable(variable);
+        described.valuesByMode = await annotateVariableAliases(variable.valuesByMode, cache);
+        variables.push(described);
       }
     }
 
     result.push({
       id: collection.id,
       name: collection.name,
+      defaultModeId: collection.defaultModeId,
       modes: collection.modes,
+      hiddenFromPublishing: collection.hiddenFromPublishing === true,
       variableIds: collection.variableIds,
       variables: variables
     });
@@ -5230,85 +5462,30 @@ async function getVariables() {
   return { collections: result };
 }
 
-// Create or update a variable
-async function setVariable(params) {
-  const { collectionId, collectionName, name, resolvedType, value, modeId } = params || {};
-
-  if (!figma.variables) {
-    throw new Error(
-      "Variables API is not available. This feature requires Figma with Variables support."
-    );
-  }
-
-  if (!name) {
-    throw new Error("Missing name parameter");
-  }
-  if (!resolvedType) {
-    throw new Error("Missing resolvedType parameter");
-  }
-  if (value === undefined || value === null) {
-    throw new Error("Missing value parameter");
-  }
-
-  let collection;
-
-  // Find or create collection
-  if (collectionId) {
-    collection = await figma.variables.getVariableCollectionByIdAsync(collectionId);
-    if (!collection) {
-      throw new Error(`Variable collection not found: ${collectionId}`);
-    }
-  } else if (collectionName) {
-    // Search existing collections first
-    const collections = await figma.variables.getLocalVariableCollectionsAsync();
-    collection = collections.find(c => c.name === collectionName);
-    if (!collection) {
-      // Create new collection
-      collection = figma.variables.createVariableCollection(collectionName);
-    }
-  } else {
-    throw new Error("Either collectionId or collectionName must be provided");
-  }
-
-  // Find existing variable by name in collection, or create new one
-  let variable = null;
-  for (const varId of collection.variableIds) {
-    const v = await figma.variables.getVariableByIdAsync(varId);
-    if (v && v.name === name) {
-      variable = v;
-      break;
-    }
-  }
-
-  if (!variable) {
-    variable = figma.variables.createVariable(name, collection, resolvedType);
-  }
-
-  // Determine mode
-  const targetModeId = modeId || collection.modes[0].modeId;
-
-  // Attempt to parse value based on resolvedType if it's a string (MCP/WS serialization fix)
+// Coerce serialized values (MCP/WS sends strings sometimes) to the variable type.
+function coerceVariableValue(value, resolvedType) {
   let finalValue = value;
   if (typeof value === "string") {
+    if (value.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(value);
+        if (isVariableAlias(parsed) || resolvedType === "COLOR") return parsed;
+      } catch (e) {
+        // keep original value
+      }
+    }
     if (resolvedType === "FLOAT") {
       const parsed = parseFloat(value);
       if (!isNaN(parsed)) finalValue = parsed;
     } else if (resolvedType === "BOOLEAN") {
       if (value.toLowerCase() === "true") finalValue = true;
       if (value.toLowerCase() === "false") finalValue = false;
-    } else if (resolvedType === "COLOR") {
-      try {
-        // Try to parse JSON if it's a stringified object
-        if (value.startsWith("{")) {
-          finalValue = JSON.parse(value);
-        }
-      } catch (e) {
-        // Fallback to original value if parsing fails
-      }
     }
   }
+  return finalValue;
+}
 
-  // Validate value type matches resolvedType
+function validateRawVariableValue(finalValue, resolvedType) {
   if (resolvedType === "COLOR") {
     if (typeof finalValue !== "object" || finalValue === null || finalValue.r === undefined) {
       throw new Error("Value does not match resolvedType. Expected COLOR object {r, g, b, a}, got " + typeof finalValue);
@@ -5326,9 +5503,193 @@ async function setVariable(params) {
       throw new Error("Value does not match resolvedType. Expected BOOLEAN, got " + typeof finalValue);
     }
   }
+}
 
-  // Set value for mode
-  variable.setValueForMode(targetModeId, finalValue);
+// Walk alias chain starting at target to make sure it never comes back to `variable` (Figma rejects cycles).
+async function assertNoAliasCycle(variable, target) {
+  const seen = {};
+  const queue = [target];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || seen[current.id]) continue;
+    if (current.id === variable.id) {
+      throw new Error(`Alias cycle: "${target.name}" already resolves to "${variable.name}"`);
+    }
+    seen[current.id] = true;
+    const values = current.valuesByMode || {};
+    for (const modeId of Object.keys(values)) {
+      const v = values[modeId];
+      if (isVariableAlias(v) && !seen[v.id]) {
+        queue.push(await figma.variables.getVariableByIdAsync(v.id));
+      }
+    }
+  }
+}
+
+// Apply description / scopes / hiddenFromPublishing / codeSyntax to a variable.
+function applyVariableMetadata(variable, params) {
+  const { description, scopes, hiddenFromPublishing, codeSyntax } = params;
+  const changed = [];
+
+  if (description !== undefined) {
+    variable.description = String(description);
+    changed.push("description");
+  }
+
+  if (scopes !== undefined) {
+    if (!Array.isArray(scopes)) throw new Error("scopes must be an array");
+    const invalid = scopes.filter((s) => VARIABLE_SCOPES.indexOf(s) === -1);
+    if (invalid.length > 0) {
+      throw new Error(`Invalid scopes: ${invalid.join(", ")}. Valid scopes: ${VARIABLE_SCOPES.join(", ")}`);
+    }
+    if (scopes.indexOf("ALL_SCOPES") !== -1 && scopes.length > 1) {
+      throw new Error("ALL_SCOPES cannot be combined with other scopes");
+    }
+    if (scopes.indexOf("ALL_FILLS") !== -1 && scopes.some((s) => s === "FRAME_FILL" || s === "SHAPE_FILL" || s === "TEXT_FILL")) {
+      throw new Error("ALL_FILLS cannot be combined with FRAME_FILL, SHAPE_FILL or TEXT_FILL");
+    }
+    if (variable.resolvedType === "BOOLEAN") {
+      throw new Error("Scopes cannot be set on BOOLEAN variables");
+    }
+    variable.scopes = scopes;
+    changed.push("scopes");
+  }
+
+  if (hiddenFromPublishing !== undefined) {
+    variable.hiddenFromPublishing = hiddenFromPublishing === true || hiddenFromPublishing === "true";
+    changed.push("hiddenFromPublishing");
+  }
+
+  if (codeSyntax !== undefined) {
+    if (codeSyntax === null || typeof codeSyntax !== "object") {
+      throw new Error("codeSyntax must be an object like { WEB: \"var(--color-surface)\" }");
+    }
+    for (const platform of Object.keys(codeSyntax)) {
+      if (CODE_SYNTAX_PLATFORMS.indexOf(platform) === -1) {
+        throw new Error(`Invalid codeSyntax platform: ${platform}. Valid platforms: ${CODE_SYNTAX_PLATFORMS.join(", ")}`);
+      }
+      const syntax = codeSyntax[platform];
+      if (syntax === null || syntax === "") {
+        variable.removeVariableCodeSyntax(platform);
+      } else {
+        variable.setVariableCodeSyntax(platform, String(syntax));
+      }
+    }
+    changed.push("codeSyntax");
+  }
+
+  return changed;
+}
+
+// Create or update a variable: raw value or alias, per mode, plus metadata.
+async function setVariable(params) {
+  assertVariablesApi();
+  const {
+    variableId,
+    collectionId,
+    collectionName,
+    name,
+    value,
+    modeId,
+    modeName,
+    aliasOf,
+    aliasCollectionName
+  } = params || {};
+  let { resolvedType } = params || {};
+
+  let collection;
+  let variable = null;
+
+  if (variableId) {
+    variable = await figma.variables.getVariableByIdAsync(variableId);
+    if (!variable) throw new Error(`Variable not found with ID: ${variableId}`);
+    collection = await figma.variables.getVariableCollectionByIdAsync(variable.variableCollectionId);
+  } else {
+    if (!name) {
+      throw new Error("Missing name parameter");
+    }
+    if (collectionId) {
+      collection = await figma.variables.getVariableCollectionByIdAsync(collectionId);
+      if (!collection) {
+        throw new Error(`Variable collection not found: ${collectionId}`);
+      }
+    } else if (collectionName) {
+      const collections = await figma.variables.getLocalVariableCollectionsAsync();
+      collection = collections.find((c) => c.name === collectionName);
+      if (!collection) {
+        collection = figma.variables.createVariableCollection(collectionName);
+      }
+    } else {
+      throw new Error("Either collectionId or collectionName must be provided");
+    }
+
+    for (const varId of collection.variableIds) {
+      const v = await figma.variables.getVariableByIdAsync(varId);
+      if (v && v.name === name) {
+        variable = v;
+        break;
+      }
+    }
+  }
+
+  // Work out the value to write: alias (aliasOf or {type:"VARIABLE_ALIAS"}) or a raw value.
+  let aliasTarget = null;
+  let finalValue = value === undefined || value === null ? undefined : coerceVariableValue(value, resolvedType || (variable && variable.resolvedType));
+  if (aliasOf) {
+    aliasTarget = await resolveVariableRef(aliasOf, aliasCollectionName);
+  } else if (isVariableAlias(finalValue)) {
+    aliasTarget = await figma.variables.getVariableByIdAsync(finalValue.id);
+    if (!aliasTarget) throw new Error(`Alias target variable not found with ID: ${finalValue.id}`);
+  }
+
+  const hasMetadata =
+    params.description !== undefined || params.scopes !== undefined ||
+    params.hiddenFromPublishing !== undefined || params.codeSyntax !== undefined;
+
+  if (!aliasTarget && finalValue === undefined && !(variable && hasMetadata)) {
+    throw new Error("Missing value parameter (or aliasOf)");
+  }
+
+  if (!resolvedType) {
+    resolvedType = variable ? variable.resolvedType : aliasTarget ? aliasTarget.resolvedType : undefined;
+  }
+  if (!resolvedType) {
+    throw new Error("Missing resolvedType parameter");
+  }
+  if (variable && variable.resolvedType !== resolvedType) {
+    throw new Error(`Variable "${variable.name}" is ${variable.resolvedType}, not ${resolvedType}`);
+  }
+  if (aliasTarget && aliasTarget.resolvedType !== resolvedType) {
+    throw new Error(
+      `Alias type mismatch: "${aliasTarget.name}" is ${aliasTarget.resolvedType} but the variable is ${resolvedType}`
+    );
+  }
+  if (!aliasTarget && finalValue !== undefined) {
+    validateRawVariableValue(finalValue, resolvedType);
+  }
+
+  const created = !variable;
+  if (!variable) {
+    variable = figma.variables.createVariable(name, collection, resolvedType);
+  }
+
+  const targetModeId = resolveModeId(collection, modeId, modeName);
+  let writtenValue;
+
+  if (aliasTarget) {
+    if (aliasTarget.id === variable.id) {
+      throw new Error("A variable cannot alias itself");
+    }
+    await assertNoAliasCycle(variable, aliasTarget);
+    writtenValue = figma.variables.createVariableAlias(aliasTarget);
+    variable.setValueForMode(targetModeId, writtenValue);
+  } else if (finalValue !== undefined) {
+    writtenValue = finalValue;
+    variable.setValueForMode(targetModeId, finalValue);
+  }
+
+  const metadataChanged = applyVariableMetadata(variable, params);
+  const mode = collection.modes.find((m) => m.modeId === targetModeId);
 
   return {
     variableId: variable.id,
@@ -5336,19 +5697,104 @@ async function setVariable(params) {
     collectionId: collection.id,
     collectionName: collection.name,
     resolvedType: variable.resolvedType,
-    value: finalValue
+    created: created,
+    modeId: targetModeId,
+    modeName: mode ? mode.name : undefined,
+    value: writtenValue,
+    aliasOf: aliasTarget ? { id: aliasTarget.id, name: aliasTarget.name } : undefined,
+    metadataChanged: metadataChanged
+  };
+}
+
+// Create a variable collection with named modes ("Mode 1" is renamed to the first name).
+async function createVariableCollection(params) {
+  assertVariablesApi();
+  const { name, modes } = params || {};
+  if (!name) throw new Error("Missing name parameter");
+
+  const existing = (await figma.variables.getLocalVariableCollectionsAsync()).find((c) => c.name === name);
+  if (existing) {
+    throw new Error(`Variable collection "${name}" already exists (ID: ${existing.id}). Use set_variable_mode to change its modes.`);
+  }
+
+  const modeNames = Array.isArray(modes) ? modes.filter((m) => typeof m === "string" && m.length > 0) : [];
+  const collection = figma.variables.createVariableCollection(name);
+
+  if (modeNames.length > 0) {
+    collection.renameMode(collection.modes[0].modeId, modeNames[0]);
+    for (let i = 1; i < modeNames.length; i++) {
+      try {
+        collection.addMode(modeNames[i]);
+      } catch (error) {
+        throw new Error(
+          `Created collection "${name}" (ID: ${collection.id}) but could not add mode "${modeNames[i]}": ` +
+          `${error.message || error}. The number of modes per collection depends on the Figma plan.`
+        );
+      }
+    }
+  }
+
+  return {
+    id: collection.id,
+    name: collection.name,
+    defaultModeId: collection.defaultModeId,
+    modes: collection.modes
+  };
+}
+
+// Add, rename or remove a mode in a collection.
+async function setVariableMode(params) {
+  assertVariablesApi();
+  const { collectionId, collectionName, action, modeId, modeName, newName } = params || {};
+  if (!action) throw new Error("Missing action parameter (add, rename or remove)");
+
+  const collection = await findVariableCollection(collectionId, collectionName);
+  let affectedModeId;
+
+  if (action === "add") {
+    const nameToAdd = newName || modeName;
+    if (!nameToAdd) throw new Error("Missing newName (or modeName) for the new mode");
+    if (collection.modes.some((m) => m.name === nameToAdd)) {
+      throw new Error(`Mode "${nameToAdd}" already exists in collection "${collection.name}"`);
+    }
+    try {
+      affectedModeId = collection.addMode(nameToAdd);
+    } catch (error) {
+      throw new Error(
+        `Could not add mode "${nameToAdd}" to "${collection.name}": ${error.message || error}. ` +
+        "The number of modes per collection depends on the Figma plan."
+      );
+    }
+  } else if (action === "rename") {
+    if (!newName) throw new Error("Missing newName parameter");
+    if (!modeId && !modeName) throw new Error("Missing modeId or modeName of the mode to rename");
+    affectedModeId = resolveModeId(collection, modeId, modeName);
+    collection.renameMode(affectedModeId, newName);
+  } else if (action === "remove") {
+    if (!modeId && !modeName) throw new Error("Missing modeId or modeName of the mode to remove");
+    affectedModeId = resolveModeId(collection, modeId, modeName);
+    if (collection.modes.length <= 1) {
+      throw new Error(`Cannot remove the only mode of collection "${collection.name}"`);
+    }
+    collection.removeMode(affectedModeId);
+  } else {
+    throw new Error(`Invalid action: ${action}. Use add, rename or remove.`);
+  }
+
+  return {
+    collectionId: collection.id,
+    collectionName: collection.name,
+    action: action,
+    modeId: affectedModeId,
+    defaultModeId: collection.defaultModeId,
+    modes: collection.modes
   };
 }
 
 // Apply a variable binding to a node property
 async function applyVariableToNode(params) {
+  assertVariablesApi();
   const { nodeId, variableId, field } = params || {};
-
-  if (!figma.variables) {
-    throw new Error(
-      "Variables API is not available. This feature requires Figma with Variables support."
-    );
-  }
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -5365,10 +5811,7 @@ async function applyVariableToNode(params) {
     throw new Error(`Node not found with ID: ${nodeId}`);
   }
 
-  const variable = await figma.variables.getVariableByIdAsync(variableId);
-  if (!variable) {
-    throw new Error(`Variable not found with ID: ${variableId}`);
-  }
+  const variable = await resolveVariableRef(variableId);
 
   // Apply the variable binding
   if (!("setBoundVariable" in node)) {
@@ -5377,7 +5820,11 @@ async function applyVariableToNode(params) {
 
   // Handle paint-level bindings (fills/N/color, strokes/N/color)
   const paintMatch = field.match(/^(fills|strokes)\/(\d+)\/color$/);
+  let boundFields = [field];
   if (paintMatch) {
+    if (variable.resolvedType !== "COLOR") {
+      throw new Error(`Field "${field}" needs a COLOR variable, "${variable.name}" is ${variable.resolvedType}`);
+    }
     const paintProp = paintMatch[1];
     const paintIndex = parseInt(paintMatch[2], 10);
 
@@ -5388,13 +5835,38 @@ async function applyVariableToNode(params) {
     if (paintIndex >= paints.length) {
       throw new Error(`${paintProp} index ${paintIndex} out of range (node has ${paints.length} ${paintProp})`);
     }
-    const paint = Object.assign({}, paints[paintIndex]);
-    paint.boundVariables = Object.assign({}, paint.boundVariables || {});
-    paint.boundVariables.color = { type: "VARIABLE_ALIAS", id: variable.id };
-    paints[paintIndex] = paint;
+    if (figma.variables.setBoundVariableForPaint) {
+      paints[paintIndex] = figma.variables.setBoundVariableForPaint(paints[paintIndex], "color", variable);
+    } else {
+      const paint = Object.assign({}, paints[paintIndex]);
+      paint.boundVariables = Object.assign({}, paint.boundVariables || {});
+      paint.boundVariables.color = { type: "VARIABLE_ALIAS", id: variable.id };
+      paints[paintIndex] = paint;
+    }
     node[paintProp] = paints;
   } else {
-    node.setBoundVariable(field, variable);
+    boundFields = NODE_FIELD_SHORTHANDS[field] || [field];
+    const isTextField = node.type === "TEXT" && field in TEXT_STYLE_BINDABLE_FIELDS;
+    const accepted = isTextField ? TEXT_STYLE_BINDABLE_FIELDS[field] : NODE_BINDABLE_FIELDS[boundFields[0]];
+    if (!accepted) {
+      throw new Error(
+        `Field "${field}" cannot be bound to a variable. Bindable fields: fills/N/color, strokes/N/color, ` +
+        `${Object.keys(NODE_BINDABLE_FIELDS).concat(Object.keys(NODE_FIELD_SHORTHANDS)).join(", ")}` +
+        `, and on text nodes ${Object.keys(TEXT_STYLE_BINDABLE_FIELDS).join(", ")}`
+      );
+    }
+    if (accepted.indexOf(variable.resolvedType) === -1) {
+      throw new Error(`Field "${field}" needs a ${accepted.join(" or ")} variable, "${variable.name}" is ${variable.resolvedType}`);
+    }
+    if (isTextField && node.fontName !== figma.mixed) {
+      await figma.loadFontAsync(node.fontName);
+    }
+    for (const f of boundFields) {
+      if (!isTextField && !(f in node)) {
+        throw new Error(`Node type ${node.type} does not have field "${f}"`);
+      }
+      node.setBoundVariable(f, variable);
+    }
   }
 
   return {
@@ -5402,19 +5874,15 @@ async function applyVariableToNode(params) {
     nodeName: node.name,
     variableId: variable.id,
     variableName: variable.name,
-    field: field
+    field: field,
+    boundFields: boundFields
   };
 }
 
 // Switch variable mode on a node for a collection
 async function switchVariableMode(params) {
+  assertVariablesApi();
   const { nodeId, collectionId, modeId } = params || {};
-
-  if (!figma.variables) {
-    throw new Error(
-      "Variables API is not available. This feature requires Figma with Variables support."
-    );
-  }
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -5454,6 +5922,140 @@ async function switchVariableMode(params) {
     collectionName: collection.name,
     modeId: mode.modeId,
     modeName: mode.name
+  };
+}
+
+// Find a local text style by ID or exact name.
+async function findTextStyle(styleId, styleName) {
+  if (styleId) {
+    const style = await figma.getStyleByIdAsync(styleId);
+    if (!style || style.type !== "TEXT") throw new Error(`Text style not found with ID: ${styleId}`);
+    return style;
+  }
+  if (styleName) {
+    const styles = await figma.getLocalTextStylesAsync();
+    const style = styles.find((s) => s.name === styleName);
+    if (!style) throw new Error(`Text style not found with name: ${styleName}`);
+    return style;
+  }
+  throw new Error("Either styleId or styleName must be provided");
+}
+
+// Every value a variable can resolve to, following aliases (one level per hop, all modes).
+async function collectResolvedVariableValues(variable, depth) {
+  depth = depth || 0;
+  if (!variable || depth > 10) return [];
+  const out = [];
+  const values = variable.valuesByMode || {};
+  for (const modeId of Object.keys(values)) {
+    const v = values[modeId];
+    if (isVariableAlias(v)) {
+      const target = await figma.variables.getVariableByIdAsync(v.id);
+      const nested = await collectResolvedVariableValues(target, depth + 1);
+      for (const n of nested) out.push(n);
+    } else {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function fontWeightToStyle(weight) {
+  const map = { 100: "Thin", 200: "ExtraLight", 300: "Light", 400: "Regular", 500: "Medium", 600: "SemiBold", 700: "Bold", 800: "ExtraBold", 900: "Black" };
+  return map[Math.round(Number(weight) / 100) * 100];
+}
+
+// Load every font the style may resolve to once the bindings are applied. Figma needs
+// the font loaded before a text style's font properties can change.
+async function loadFontsForTextStyleBindings(style, bindings) {
+  const families = [];
+  const styles = [];
+  const warnings = [];
+  const current = style.fontName;
+  if (current && current !== figma.mixed) {
+    families.push(current.family);
+    styles.push(current.style);
+  }
+  for (const field of Object.keys(bindings)) {
+    const variable = bindings[field];
+    if (!variable) continue;
+    const values = await collectResolvedVariableValues(variable);
+    for (const value of values) {
+      if (field === "fontFamily" && typeof value === "string") families.push(value);
+      if (field === "fontStyle" && typeof value === "string") styles.push(value);
+      if (field === "fontWeight") {
+        const s = fontWeightToStyle(value);
+        if (s) styles.push(s);
+      }
+    }
+  }
+  const tried = {};
+  for (const family of families) {
+    for (const fontStyle of styles) {
+      const key = family + "|" + fontStyle;
+      if (tried[key]) continue;
+      tried[key] = true;
+      try {
+        await figma.loadFontAsync({ family: family, style: fontStyle });
+      } catch (error) {
+        // Only the current font is mandatory; other combinations may legitimately not exist.
+        if (current && current !== figma.mixed && family === current.family && fontStyle === current.style) {
+          throw new Error(`Could not load font ${family} ${fontStyle}: ${error.message || error}`);
+        }
+        warnings.push(`Font not available: ${family} ${fontStyle}`);
+      }
+    }
+  }
+  return warnings;
+}
+
+// Bind (or unbind with null) variables to a text style's typography fields.
+async function applyTextStyleBindings(style, rawBindings, collectionName) {
+  if (!rawBindings || typeof rawBindings !== "object") {
+    throw new Error("bindings must be an object like { fontSize: \"VariableID:1:2\" }");
+  }
+  const bindings = {};
+  for (const field of Object.keys(rawBindings)) {
+    const accepted = TEXT_STYLE_BINDABLE_FIELDS[field];
+    if (!accepted) {
+      throw new Error(`Field "${field}" cannot be bound on a text style. Bindable fields: ${Object.keys(TEXT_STYLE_BINDABLE_FIELDS).join(", ")}`);
+    }
+    const ref = rawBindings[field];
+    if (ref === null || ref === "") {
+      bindings[field] = null;
+      continue;
+    }
+    const variable = await resolveVariableRef(ref, collectionName);
+    if (accepted.indexOf(variable.resolvedType) === -1) {
+      throw new Error(`Field "${field}" needs a ${accepted.join(" or ")} variable, "${variable.name}" is ${variable.resolvedType}`);
+    }
+    bindings[field] = variable;
+  }
+
+  const warnings = await loadFontsForTextStyleBindings(style, bindings);
+
+  // Bind family before style/weight so the resolved font exists when the style is applied.
+  const order = ["fontFamily", "fontStyle", "fontWeight", "fontSize", "lineHeight", "letterSpacing", "paragraphSpacing", "paragraphIndent"];
+  const bound = [];
+  for (const field of order) {
+    if (!(field in bindings)) continue;
+    style.setBoundVariable(field, bindings[field]);
+    bound.push({ field: field, variableId: bindings[field] ? bindings[field].id : null, variableName: bindings[field] ? bindings[field].name : null });
+  }
+  return { bound: bound, warnings: warnings };
+}
+
+async function bindTextStyleVariables(params) {
+  assertVariablesApi();
+  const { styleId, styleName, bindings, collectionName } = params || {};
+  const style = await findTextStyle(styleId, styleName);
+  const result = await applyTextStyleBindings(style, bindings, collectionName);
+  return {
+    styleId: style.id,
+    styleName: style.name,
+    bound: result.bound,
+    warnings: result.warnings,
+    boundVariables: await annotateVariableAliases(style.boundVariables || {})
   };
 }
 
@@ -6158,6 +6760,8 @@ async function createTextStyle(params) {
     lineHeightUnit = "PIXELS",
     textCase = "ORIGINAL",
     textDecoration = "NONE",
+    paragraphSpacing,
+    variables,
   } = params || {};
 
   const style = figma.createTextStyle();
@@ -6180,8 +6784,24 @@ async function createTextStyle(params) {
     }
   }
 
+  if (paragraphSpacing !== undefined) {
+    style.paragraphSpacing = paragraphSpacing;
+  }
+
   style.textCase = textCase;
   style.textDecoration = textDecoration;
+
+  if (variables && Object.keys(variables).length > 0) {
+    assertVariablesApi();
+    const result = await applyTextStyleBindings(style, variables);
+    return {
+      id: style.id,
+      name: style.name,
+      key: style.key,
+      bound: result.bound,
+      warnings: result.warnings,
+    };
+  }
 
   return { id: style.id, name: style.name, key: style.key };
 }
