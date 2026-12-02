@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/websocket";
-import { coerceJson } from "../utils/schema-helpers";
+import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 
 /**
  * Register creation tools to the MCP server
