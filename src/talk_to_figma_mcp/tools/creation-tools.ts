@@ -106,6 +106,7 @@ export function registerCreationTools(server: McpServer): void {
         .optional()
         .describe("Stroke color in RGBA format"),
       strokeWeight: z.coerce.number().positive().optional().describe("Stroke weight"),
+      clipsContent: coerceBoolean.optional().describe("Clip children to the frame bounds / rounded corners (Figma default for new frames: true)"),
     },
     async ({
       x,
@@ -117,9 +118,11 @@ export function registerCreationTools(server: McpServer): void {
       fillColor,
       strokeColor,
       strokeWeight,
+      clipsContent,
     }) => {
       try {
         const result = await sendCommandToFigma("create_frame", {
+          clipsContent,
           x,
           y,
           width,

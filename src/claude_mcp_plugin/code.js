@@ -455,6 +455,12 @@ async function getSelection() {
   };
 }
 
+// figma.mixed is a symbol and cannot be serialised ("Cannot unwrap symbol"):
+// report it as the string "mixed" in every result that reads a possibly-mixed value.
+function unmix(v) {
+  return typeof v === "symbol" ? "mixed" : v;
+}
+
 // Read-only snapshot of layout / stroke / effect / component-property data
 // that JSON_REST_V1 export omits or names differently.
 function readNodeExtras(node) {
@@ -464,7 +470,7 @@ function readNodeExtras(node) {
       if (k in node) {
         let v;
         try { v = node[k]; } catch (e) { continue; }
-        if (v !== undefined && typeof v !== "symbol") target[k] = v;
+        if (v !== undefined) target[k] = unmix(v);
       }
     }
   };
@@ -483,6 +489,11 @@ function readNodeExtras(node) {
     "strokeRightWeight", "strokeAlign", "dashPattern", "strokeCap", "strokeJoin"
   ]);
   if (Object.keys(strokeInfo).length > 0) extras.strokeInfo = strokeInfo;
+  if ("clipsContent" in node) extras.clipsContent = node.clipsContent;
+  if ("cornerRadius" in node) extras.cornerRadius = unmix(node.cornerRadius);
+  if (node.type === "TEXT") {
+    extras.fontSize = unmix(node.fontSize);
+  }
   if ("effects" in node && Array.isArray(node.effects)) extras.effects = node.effects;
   const component = {};
   if (node.type === "COMPONENT" || node.type === "COMPONENT_SET") {
@@ -647,6 +658,7 @@ async function createFrame(params) {
     fillColor,
     strokeColor,
     strokeWeight,
+    clipsContent,
   } = params || {};
 
   const frame = figma.createFrame();
@@ -671,6 +683,8 @@ async function createFrame(params) {
   if (strokeWeight !== undefined) {
     frame.strokeWeight = strokeWeight;
   }
+
+  if (clipsContent !== undefined) frame.clipsContent = clipsContent;
 
   // If parentId is provided, append to that node, otherwise append to current page
   var targetParent = figma.currentPage;
@@ -714,7 +728,8 @@ async function createFrame(params) {
     height: frame.height,
     fills: frame.fills,
     strokes: frame.strokes,
-    strokeWeight: frame.strokeWeight,
+    strokeWeight: unmix(frame.strokeWeight),
+    clipsContent: frame.clipsContent,
     parentId: frame.parent ? frame.parent.id : undefined,
   };
 }
@@ -902,7 +917,7 @@ async function setStrokeColor(params) {
     id: node.id,
     name: node.name,
     strokes: node.strokes,
-    strokeWeight: "strokeWeight" in node ? node.strokeWeight : undefined,
+    strokeWeight: "strokeWeight" in node ? unmix(node.strokeWeight) : undefined,
   };
 }
 
@@ -1500,7 +1515,7 @@ async function setCornerRadius(params) {
   return {
     id: node.id,
     name: node.name,
-    cornerRadius: "cornerRadius" in node ? node.cornerRadius : undefined,
+    cornerRadius: "cornerRadius" in node ? unmix(node.cornerRadius) : undefined,
     topLeftRadius: "topLeftRadius" in node ? node.topLeftRadius : undefined,
     topRightRadius: "topRightRadius" in node ? node.topRightRadius : undefined,
     bottomRightRadius:
@@ -2531,7 +2546,8 @@ async function setAutoLayout(params) {
     layoutSizingHorizontal,
     layoutSizingVertical,
     layoutWrap,
-    strokesIncludedInLayout
+    strokesIncludedInLayout,
+    clipsContent
   } = params || {};
 
   if (!nodeId) {
@@ -2550,6 +2566,11 @@ async function setAutoLayout(params) {
 
   if (!layoutMode && node.layoutMode === "NONE") {
     throw new Error("Missing layoutMode parameter (node has no auto layout yet)");
+  }
+
+  if (clipsContent !== undefined) {
+    if (!("clipsContent" in node)) throw new Error(`Node type ${node.type} does not support clipsContent`);
+    node.clipsContent = clipsContent;
   }
 
   // Configure layout mode
@@ -2615,7 +2636,8 @@ async function setAutoLayout(params) {
     layoutSizingHorizontal: node.layoutSizingHorizontal,
     layoutSizingVertical: node.layoutSizingVertical,
     layoutWrap: node.layoutWrap,
-    strokesIncludedInLayout: node.strokesIncludedInLayout
+    strokesIncludedInLayout: node.strokesIncludedInLayout,
+    clipsContent: "clipsContent" in node ? node.clipsContent : undefined
   };
 }
 
@@ -2691,7 +2713,7 @@ async function setStrokeStyle(params) {
     "dashPattern", "strokeWeight", "strokeTopWeight", "strokeBottomWeight",
     "strokeLeftWeight", "strokeRightWeight", "strokeAlign", "strokeCap", "strokeJoin"
   ]) {
-    if (k in node) result[k] = node[k];
+    if (k in node) result[k] = unmix(node[k]);
   }
   return result;
 }
@@ -2747,7 +2769,7 @@ async function setFontSize(params) {
     return {
       id: node.id,
       name: node.name,
-      fontSize: node.fontSize
+      fontSize: unmix(node.fontSize)
     };
   } catch (error) {
     throw new Error(`Error setting font size: ${error.message}`);
@@ -4910,7 +4932,7 @@ async function rotateNode(params) {
 
 // Set node properties (visibility, lock, opacity)
 async function setNodeProperties(params) {
-  const { nodeId, visible, locked, opacity } = params || {};
+  const { nodeId, visible, locked, opacity, clipsContent } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -4936,12 +4958,20 @@ async function setNodeProperties(params) {
     node.opacity = opacity;
   }
 
+  if (clipsContent !== undefined) {
+    if (!("clipsContent" in node)) {
+      throw new Error(`Node type ${node.type} does not support clipsContent`);
+    }
+    node.clipsContent = clipsContent;
+  }
+
   return {
     id: node.id,
     name: node.name,
     visible: node.visible,
     locked: node.locked,
-    opacity: "opacity" in node ? node.opacity : undefined
+    opacity: "opacity" in node ? node.opacity : undefined,
+    clipsContent: "clipsContent" in node ? node.clipsContent : undefined
   };
 }
 
