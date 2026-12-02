@@ -15,6 +15,7 @@ import { SERVER_CONFIG } from "./config/config";
 // Import utilities
 import { logger } from "./utils/logger";
 import { connectToFigma } from "./utils/websocket";
+import { ensureSocketServer } from "./utils/socket-autostart";
 
 // Import tools registration function from tools/index.ts
 import { registerTools } from "./tools";
@@ -36,13 +37,18 @@ async function main() {
     // Register all prompts with the server
     registerPrompts(server);
     
-    // Try to connect to Figma socket server
-    try {
-      connectToFigma();
-    } catch (error) {
-      logger.warn(`Could not connect to Figma initially: ${error instanceof Error ? error.message : String(error)}`);
-      logger.warn('Will try to connect when the first command is sent');
-    }
+    // Start the socket relay if nothing is listening (e.g. after a reboot),
+    // then connect to it. connectToFigma keeps retrying on its own.
+    ensureSocketServer()
+      .catch((error) => logger.warn(`Socket autostart failed: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => {
+        try {
+          connectToFigma();
+        } catch (error) {
+          logger.warn(`Could not connect to Figma initially: ${error instanceof Error ? error.message : String(error)}`);
+          logger.warn('Will try to connect when the first command is sent');
+        }
+      });
 
     // Start the MCP server with stdio transport
     const transport = new StdioServerTransport();

@@ -361,6 +361,7 @@
             manualDisconnect: false,
             reconnectAttempts: 0,
             reconnectTimer: null,
+            waitingForServer: false,
             initialized: false,
           };
 
@@ -486,10 +487,12 @@
           const port = this.state.serverPort;
           const channel = this.state.channel;
           const attempt = this.state.reconnectAttempts;
-          this.setStatus(
-            "connecting",
-            attempt > 0 ? `Reconnecting… (${attempt}/${MAX_RECONNECT_ATTEMPTS})` : "Connecting…"
-          );
+          if (!this.state.waitingForServer) {
+            this.setStatus(
+              "connecting",
+              attempt > 0 ? `Reconnecting… (${attempt}/${MAX_RECONNECT_ATTEMPTS})` : "Connecting…"
+            );
+          }
 
           let socket;
           try {
@@ -515,8 +518,9 @@
             }
 
             if (data.type === "system" && data.message && data.message.result) {
-              const wasReconnect = this.state.reconnectAttempts > 0;
+              const wasReconnect = this.state.reconnectAttempts > 0 || this.state.waitingForServer;
               this.state.reconnectAttempts = 0;
+              this.state.waitingForServer = false;
               this.setStatus("connected", `Connected · port ${port}`);
               this.post({
                 type: "notify",
@@ -549,9 +553,12 @@
         }
 
         scheduleReconnect() {
-          if (this.state.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            this.state.reconnectAttempts = 0;
-            this.setStatus("error", "Connection lost — is the socket server running? Reload to retry.");
+          if (this.state.waitingForServer || this.state.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            // Server is down (e.g. after a reboot). Keep polling quietly so the plugin
+            // connects by itself as soon as Claude starts the MCP (which starts the relay).
+            this.state.waitingForServer = true;
+            this.setStatus("error", "Socket server not running. Open Claude (it starts it) or run `bun socket`. Retrying…");
+            this.state.reconnectTimer = setTimeout(() => this.connect(), 5000);
             return;
           }
           this.state.reconnectAttempts++;
@@ -564,6 +571,7 @@
         reload() {
           clearTimeout(this.state.reconnectTimer);
           this.state.reconnectAttempts = 0;
+          this.state.waitingForServer = false;
           const old = this.state.socket;
           this.state.socket = null;
           if (old) {
@@ -577,6 +585,7 @@
         disconnect() {
           clearTimeout(this.state.reconnectTimer);
           this.state.reconnectAttempts = 0;
+          this.state.waitingForServer = false;
           this.state.manualDisconnect = true;
           if (this.state.socket) {
             this.setStatus("connecting", "Disconnecting…");
