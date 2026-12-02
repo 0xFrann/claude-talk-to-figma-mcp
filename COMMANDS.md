@@ -70,7 +70,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `set_child_layout` | Child sizing inside an auto layout parent: `layoutSizingHorizontal/Vertical`, `layoutGrow`, `layoutAlign`, `layoutPositioning` (ABSOLUTE), min/max size | Stretch an underline to its label width |
 | `set_stroke_style` | `dashPattern`, `strokeWeight`, per-side weights, `strokeAlign`, cap/join; possibly-mixed values (e.g. `strokeWeight` with per-side weights) are returned as `"mixed"` | Dashed wireframe borders, bottom-only borders |
 | `set_effects` | Shadows/blurs | Visual finishing |
-| `set_effect_style_id` | Apply effect styles | Consistent shadows |
+| `set_effect_style_id` | Apply effect styles (uses `setEffectStyleIdAsync`, works with dynamic-page documents) | Consistent shadows |
 
 ## Text tools
 
