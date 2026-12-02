@@ -4,477 +4,626 @@
     <meta charset="utf-8" />
     <title>Claude MCP Plugin</title>
     <style>
+      :root {
+        --bg: #FDF8FF;
+        --fg: #400B55;
+        --muted: #8A6A97;
+        --surface: #F3E6FA;
+        --border: #E5CFF0;
+        --accent: #732392;
+        --accent-fg: #fff;
+        --ok: #2E9E3F;
+        --warn: #D89614;
+        --err: #E0533A;
+        --hover: rgba(115, 35, 146, 0.10);
+        --logo-bg: rgba(0, 0, 0, 0.06);
+        --logo-fg: #6E6E6E;
+      }
+      body.dark {
+        --bg: #2C2C2C;
+        --fg: #FFFFFF;
+        --muted: #ABABAB;
+        --surface: #383838;
+        --border: #444444;
+        --accent: #5467F7;
+        --accent-fg: #fff;
+        --ok: #4CC35E;
+        --warn: #F0B03A;
+        --err: #F87359;
+        --hover: rgba(255, 255, 255, 0.10);
+        --logo-bg: rgba(255, 255, 255, 0.08);
+        --logo-fg: #C8C8C8;
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
         margin: 0;
         font-size: 12px;
-        padding: 16px;
-        color: #400B55;
-        background-color: #FDF8FF;
+        color: var(--fg);
+        background: var(--bg);
+        overflow: hidden;
+        user-select: none;
       }
-      .dark {
-        color: #fff;
-        background-color: #2c2c2c;
+      .hidden { display: none !important; }
+      button { font: inherit; color: inherit; }
+
+      /* ── Shared bits ─────────────────────────────────────────── */
+      .logo {
+        position: relative;
+        flex: none;
+        width: 22px;
+        height: 22px;
       }
-      .mcp-plugin__mode {
+      .logo svg { display: block; }
+      .logo .dot {
         position: absolute;
-        bottom: -8px;
-        right: -4px;
-        cursor: pointer;
-        transition: ease 0.2s;
-        display: flex;
+        right: -2px;
+        bottom: -2px;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        border: 2px solid var(--bg);
+        background: var(--muted);
+      }
+      .status-dot {
+        flex: none;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+      [data-status="connected"] .dot,
+      [data-status="connected"] .status-dot { background: var(--ok); }
+      [data-status="connecting"] .dot,
+      [data-status="connecting"] .status-dot { background: var(--warn); animation: pulse 1s ease-in-out infinite; }
+      [data-status="error"] .dot,
+      [data-status="error"] .status-dot,
+      [data-status="idle"] .dot,
+      [data-status="idle"] .status-dot { background: var(--err); }
+      @keyframes pulse { 50% { opacity: 0.35; } }
+
+      .icon-btn {
+        flex: none;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        font-size: 10px;
-        opacity: 0.4;
+        cursor: pointer;
+        opacity: 0.75;
       }
-      .mcp-plugin__mode:hover {
-        opacity: 1;
+      .icon-btn:hover { background: var(--hover); opacity: 1; }
+      .icon-btn svg { width: 16px; height: 16px; fill: currentColor; }
+      .icon-btn.attention { color: var(--err); opacity: 1; }
+
+      .channel-id {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        cursor: pointer;
+        border-radius: 4px;
       }
-      .mcp-plugin {
-        position: relative;
-        display: flex;
-        flex-direction: column;
-        gap: 24px;
+      .channel-id:hover { background: var(--hover); }
+      .channel-id.copied { color: var(--ok); }
+
+      .progress-line {
+        height: 3px;
+        border-radius: 3px;
+        background: var(--border);
+        overflow: hidden;
+      }
+      .progress-line > div {
         height: 100%;
-      }
-      .mcp-plugin__header {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-      .mcp-plugin__header-title {
-        font-size: 14px;
-        margin: 0;
-      }
-      .mcp-plugin__header-description {
-        font-size: 12px;
-        margin: 0;
-      }
-      .dark .mcp-plugin__header-description {
-        color: #CCCCCC;
-      }
-      .mcp-plugin__content {
-        display: flex;
-        flex-direction: column;
-        gap: 16px;
-      }
-      .mcp-plugin__connection-status {
-        padding: 8px;
-        border-radius: 4px;
-        height: 32px;
-        line-height: 1.35;
-      }
-      .mcp-plugin__content-activity {
-        display: flex;
-      }
-      .mcp-plugin__connection-status.connected {
-        background: #D8FFBB;
-        color: #223005;
-      }
-      .mcp-plugin__connection-status.disconnected {
-        background-color: #FFC8BD;
-        color: #280B06;
-      }
-      .mcp-plugin__connection-status.info {
-        background-color: #BBFFFD;
-        color: #0B4240;
-      }
-      .mcp-plugin__channel-name {
-        font-weight: bold;
-        text-decoration: underline;
-        cursor: pointer;
-        position: relative;
-      }
-      .mcp-plugin__channel-name:hover {
-        text-decoration: none;
-      }
-      .mcp-plugin__channel-name::after {
-        content: "Click to copy";
-        position: absolute;
-        bottom: 16px;
-        left: 50%;
-        transform: translateX(-50%);
-        background-color: #223005;
-        color: #fff;
-        padding: 4px 8px;
-        border-radius: 4px;
-        font-size: 10px;
-        font-weight: normal;
-        white-space: nowrap;
-        opacity: 0;
-        visibility: hidden;
-        transition: opacity 0.2s, visibility 0.2s;
-        pointer-events: none;
-        z-index: 100;
-      }
-      .dark .mcp-plugin__channel-name::after {
-        background-color: #2c2c2c;
-      }
-      .mcp-plugin__channel-name:hover::after {
-        opacity: 1;
-        visibility: visible;
-      }
-      .mcp-plugin__button {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        height: 32px;
-        width: 96px;
-        border: 1px solid #732392; 
-        background-color: #732392;
-        color: #fff;
-        border-radius: 4px;
-        font-size: 12px;
-        cursor: pointer;
-        transition: ease 0.2s;
-        margin-left: auto;
-      }
-      .dark .mcp-plugin__button {
-        border-color: #5467F7;
-        background-color: #5467F7;
-        color: #ffffff;
-      }
-      .mcp-plugin__button:hover {
-        background-color: transparent;
-        color: #732392;
-      }
-      .dark .mcp-plugin__button:hover {
-        background-color: transparent;
-        color: #ffffff;
-        border-color: #5467F7;
-      }
-      .mcp-plugin__button--secondary {
-        background-color: transparent;
-        color: #732392;
-      }
-      .dark .mcp-plugin__button--secondary {
-        background-color: transparent;
-        color: #fff;
-        border-color: #5467F7;
-      }
-      .mcp-plugin__button--secondary:hover {
-        background-color: #732392;
-        color: #fff;
-      }
-      .dark .mcp-plugin__button--secondary:hover {
-        background-color: #5467F7;
-        color: #ffffff;
-        border-color: #5467F7;
-      }
-      .mcp-plugin__button:disabled {
-        display: none;
-      }
-      .hidden {
-        display: none !important;
-      }
-      .mcp-plugin__progress {
-        display: flex;
-        flex-direction: column;
-        width: calc(100% - 112px);
-        gap: 4px;
-      }
-      .mcp-plugin__progress-bar {
-        width: 100%; 
-        height: 4px; 
-        background-color: #EDD0F8; 
-        border-radius: 4px;
-      }
-      .dark .mcp-plugin__progress-bar {
-        background-color: #575757;
-      }
-      .mcp-plugin__progress-bar-fill {
-        width: 0%; 
-        height: 4px; 
-        background-color: #732392; 
-        border-radius: 4px; 
+        width: 0%;
+        background: var(--accent);
         transition: width 0.3s;
       }
-      .dark .mcp-plugin__progress-bar-fill {
-        background-color: #5467F7;
+
+      /* ── Expanded panel ──────────────────────────────────────── */
+      .panel {
+        height: 100%;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
       }
-      .mcp-plugin__progress-indicators {
+      .panel__top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .panel__title {
+        flex: 1;
+        min-width: 0;
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .panel__status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        min-height: 16px;
+      }
+      .panel__status-text { flex: 1; }
+      .card {
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .card__label {
         display: flex;
         justify-content: space-between;
-        gap: 16px;
+        align-items: center;
         font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
       }
-      .dark .mcp-plugin__progress-indicators {
-        color: #ABABAB;
+      .link-btn {
+        border: 0;
+        padding: 0;
+        background: none;
+        font-size: 10px;
+        color: var(--muted);
+        cursor: pointer;
+        text-transform: none;
+        letter-spacing: 0;
+        text-decoration: underline;
       }
-      #progress-status {
-        display: none;
+      .link-btn:hover { color: var(--fg); }
+      .card .channel-id {
+        align-self: flex-start;
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        padding: 0 4px;
+        margin-left: -4px;
       }
-      .operation-error {
-        color: #f87359ff;
+      .card .channel-id.empty { color: var(--muted); font-weight: 400; font-size: 13px; cursor: default; }
+      .card .channel-id.empty:hover { background: none; }
+      .card__hint { font-size: 10px; color: var(--muted); }
+      .panel__footer {
+        margin-top: auto;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .progress {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 10px;
+        color: var(--muted);
+      }
+      .progress__meta {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .progress__msg {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+      .progress.error .progress__msg { color: var(--err); }
+      .btn {
+        margin-left: auto;
+        flex: none;
+        height: 30px;
+        min-width: 96px;
+        padding: 0 14px;
+        border-radius: 6px;
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: var(--accent-fg);
+        cursor: pointer;
+      }
+      .btn:hover { filter: brightness(1.1); }
+      .btn--secondary { background: transparent; color: var(--fg); }
+      .btn--secondary:hover { background: var(--hover); filter: none; }
+
+      /* ── Minimized pill ──────────────────────────────────────── */
+      .mini {
+        position: relative;
+        height: 100%;
+        /* Matches Figma's title bar: 24px hit boxes 8px from each edge */
+        padding: 0 8px;
+        display: flex;
+        align-items: center;
+        gap: 0;
+      }
+      .mini .logo {
+        width: 24px;
+        height: 24px;
+        margin-right: auto;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .mini .logo .dot { right: 1px; bottom: 1px; width: 8px; height: 8px; }
+      .mini .icon-btn svg { width: 14px; height: 14px; }
+      .logo-btn {
+        padding: 0;
+        border: 0;
+        background: none;
+        cursor: pointer;
+      }
+      .logo-btn.copied svg { opacity: 0.6; }
+      .mini .progress-line {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        border-radius: 0;
+        background: transparent;
       }
     </style>
   </head>
   <body class="dark">
-    <div class="container mcp-plugin">
-      <div class="mcp-plugin__mode">
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="20"
-          height="20"
-          fill="#400b55"
-          class="mcp-plugin__mode-moon hidden"
-          viewBox="0 -960 960 960"><path d="M483.11-116q-76.3 0-143.05-28.93-66.76-28.93-116.48-78.65t-78.65-116.48Q116-406.81 116-483.11q0-125.27 75.12-223.93 75.11-98.65 198.19-129.65-10.08 96.31 20.34 181.27 30.43 84.96 97.12 151.65 64.69 64.69 151.65 94.62 86.96 29.92 178.27 19.84-29.38 121.08-128.85 197.19Q608.38-116 483.11-116m-.11-52q88 0 164-45t115-122.11q-83-5.01-158.5-39.56T469-468.3q-60-60.08-94-134.89T335-762q-77 41-122 116.18-45 75.19-45 162.82 0 131.25 91.88 223.12Q351.75-168 483-168m-14-300.38"/></svg>
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="20"
-          height="20"
-          fill="#fff"
-          class="mcp-plugin__mode-sun"
-          viewBox="0 -960 960 960">
-            <path d="M454-794.31V-902h52v107.69zM454-58v-107.69h52V-58zm340.31-396v-52H902v52zM58-454v-52h107.69v52zm660.31-227.15-37.16-37.16L759-798.38 798.38-759zM202-162.62 162.62-202l79.07-76.85 37.16 37.16zm557 0-77.85-79.07 37.16-37.16L798.38-202zM241.69-681.15 162.62-759 202-798.38l76.85 80.07zm82.54 356.92Q260-388.46 260-480t64.23-155.77T480-700t155.77 64.23T700-480t-64.23 155.77T480-260t-155.77-64.23M599-360.5q49-49.5 49-119.75 0-70.24-48.75-119-48.76-48.75-119-48.75Q410-648 361-599.25q-49 48.76-49 119 0 70.25 48.75 119.75 48.76 49.5 119 49.5Q550-311 599-360.5M481-481"/></svg>
-      </div>
-      <div class="header mcp-plugin__header">
-        <h1 class="mcp-plugin__header-title">🤖🎨 Claude Talk to Figma</h1>
-        <p class="mcp-plugin__header-description">AI agents reading and modifing Figma designs</p>
-      </div>
-      <div class="content mcp-plugin__content">   
-        <div id="connection-status" class="disconnected mcp-plugin__connection-status">
-          Disconnected from server…<br>Try to reconnect clicking the button
+    <!-- Reusable icons -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <symbol id="i-reload" viewBox="0 -960 960 960"><path d="M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67"/></symbol>
+      <symbol id="i-min" viewBox="0 -960 960 960"><path d="M240-440v-80h480v80z"/></symbol>
+      <symbol id="i-max" viewBox="0 -960 960 960"><path d="M200-200v-240h80v160h160v80zm480-320v-160H520v-80h240v240z"/></symbol>
+      <symbol id="i-close" viewBox="0 -960 960 960"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224z"/></symbol>
+      <symbol id="i-sun" viewBox="0 -960 960 960"><path d="M480-360q50 0 85-35t35-85-35-85-85-35-85 35-35 85 35 85 85 35m0 80q-83 0-141.5-58.5T280-480t58.5-141.5T480-680t141.5 58.5T680-480t-58.5 141.5T480-280M200-440H40v-80h160zm720 0H760v-80h160zM440-760v-160h80v160zm0 720v-160h80v160zM256-650l-101-97 57-59 96 100zm492 496-97-101 53-55 101 97zm-98-550 97-101 59 57-100 96zM154-212l101-97 55 53-97 101z"/></symbol>
+      <symbol id="i-moon" viewBox="0 -960 960 960"><path d="M480-120q-150 0-255-105T120-480t105-255 255-105q14 0 27.5 1t26.5 3q-41 29-65.5 75.5T444-660q0 90 63 153t153 63q55 0 101-24.5t75-65.5q2 13 3 26.5t1 27.5q0 150-105 255T480-120"/></symbol>
+      <symbol id="i-logo" viewBox="0 0 22 22">
+        <rect width="22" height="22" rx="6" style="fill: var(--logo-bg)"/>
+        <path d="M11 4.5l1.6 4.9 4.9 1.6-4.9 1.6L11 17.5l-1.6-4.9L4.5 11l4.9-1.6z" style="fill: var(--logo-fg)"/>
+      </symbol>
+    </svg>
+
+    <div id="app" data-status="idle">
+      <!-- Expanded -->
+      <div id="view-expanded" class="panel">
+        <div class="panel__top">
+          <div class="logo"><svg width="22" height="22"><use href="#i-logo"/></svg></div>
+          <h1 class="panel__title">Claude Talk to Figma</h1>
+          <button class="icon-btn" data-action="theme" title="Toggle light/dark">
+            <svg class="theme-sun"><use href="#i-sun"/></svg>
+            <svg class="theme-moon hidden"><use href="#i-moon"/></svg>
+          </button>
+          <button class="icon-btn" data-action="reload" title="Reload connection (same channel ID)"><svg><use href="#i-reload"/></svg></button>
+          <button class="icon-btn" data-action="minimize" title="Minimize"><svg><use href="#i-min"/></svg></button>
         </div>
-        <div class="mcp-plugin__content-activity">
-          <div id="progress-container" class="hidden mcp-plugin__progress">
-            <div class="mcp-plugin__progress-bar">
-              <div id="progress-bar" class="mcp-plugin__progress-bar-fill"></div>
-            </div>
-            <div class="mcp-plugin__progress-indicators">
-              <div id="progress-status">Not started</div>
-              <div id="progress-message" class="mcp-plugin__progress-message">No operation in progress</div>
-              <div id="progress-percentage">0%</div>
+
+        <div class="panel__status">
+          <span class="status-dot"></span>
+          <span class="panel__status-text" id="status-text">Not connected</span>
+        </div>
+
+        <div class="card">
+          <div class="card__label">
+            <span>Channel ID</span>
+            <button class="link-btn" data-action="new-channel" title="Generate a new channel ID and reconnect">New ID</button>
+          </div>
+          <span class="channel-id empty" id="channel-expanded" title="Click to copy">—</span>
+          <span class="card__hint" id="channel-hint">Click the ID to copy it, then give it to Claude.</span>
+        </div>
+
+        <div class="panel__footer">
+          <div id="progress" class="progress hidden">
+            <div class="progress-line"><div id="progress-bar"></div></div>
+            <div class="progress__meta">
+              <span class="progress__msg" id="progress-message">No operation in progress</span>
+              <span id="progress-percentage">0%</span>
             </div>
           </div>
-          <button id="btn-connect" class="mcp-plugin__button mcp-plugin__button--primary">Connect</button>
-          <button id="btn-disconnect" class="mcp-plugin__button mcp-plugin__button--secondary" disabled>
-            Disconnect
-          </button>
+          <button id="btn-connect" class="btn">Connect</button>
+          <button id="btn-disconnect" class="btn btn--secondary hidden">Disconnect</button>
         </div>
+      </div>
+
+      <!-- Minimized: icon + status · reload · expand -->
+      <div id="view-mini" class="mini hidden">
+        <button class="logo logo-btn" id="mini-logo" title="Click to copy channel ID"><svg width="18" height="18"><use href="#i-logo"/></svg><span class="dot"></span></button>
+        <button class="icon-btn" data-action="reload" title="Reload connection (same channel ID)"><svg><use href="#i-reload"/></svg></button>
+        <button class="icon-btn" data-action="maximize" title="Expand"><svg><use href="#i-max"/></svg></button>
+        <div class="progress-line hidden" id="progress-mini"><div id="progress-bar-mini"></div></div>
       </div>
     </div>
 
     <script>
       /**
-       * ClaudeMCPPlugin Class
-       * Managed WebSocket connection, Figma communication, and UI state.
+       * ClaudeMCPPlugin
+       * WebSocket connection, Figma bridge and UI state.
+       *
+       * The channel ID is persisted per Figma file (via code.js clientStorage), so
+       * reloading the connection or closing/reopening the plugin rejoins the same
+       * channel and the agent keeps working without being given a new ID.
        */
+      const MAX_RECONNECT_ATTEMPTS = 5;
+      const CHANNEL_RE = /^[a-z0-9]{8}$/;
+
       class ClaudeMCPPlugin {
         constructor() {
           this.state = {
-            connected: false,
+            status: "idle", // idle | connecting | connected | error
             socket: null,
             serverPort: 3055,
-            pendingRequests: new Map(),
             channel: null,
+            minimized: false,
+            manualDisconnect: false,
+            reconnectAttempts: 0,
+            reconnectTimer: null,
+            initialized: false,
           };
 
-          // Cache DOM elements
           this.ui = {
+            app: document.getElementById("app"),
+            expanded: document.getElementById("view-expanded"),
+            mini: document.getElementById("view-mini"),
+            statusText: document.getElementById("status-text"),
+            channelExpanded: document.getElementById("channel-expanded"),
+            miniLogo: document.getElementById("mini-logo"),
+            channelHint: document.getElementById("channel-hint"),
             connectBtn: document.getElementById("btn-connect"),
             disconnectBtn: document.getElementById("btn-disconnect"),
-            connectionStatus: document.getElementById("connection-status"),
-            progressContainer: document.getElementById("progress-container"),
+            progress: document.getElementById("progress"),
             progressBar: document.getElementById("progress-bar"),
             progressMessage: document.getElementById("progress-message"),
-            progressStatus: document.getElementById("progress-status"),
             progressPercentage: document.getElementById("progress-percentage"),
-            modeToggle: document.querySelector(".mcp-plugin__mode"),
-            modeSun: document.querySelector(".mcp-plugin__mode-sun"),
-            modeMoon: document.querySelector(".mcp-plugin__mode-moon"),
+            progressMini: document.getElementById("progress-mini"),
+            progressBarMini: document.getElementById("progress-bar-mini"),
+            themeSun: document.querySelector(".theme-sun"),
+            themeMoon: document.querySelector(".theme-moon"),
           };
 
           this.init();
         }
 
         init() {
-          // Event Listeners
-          this.ui.connectBtn.addEventListener("click", () => this.connect());
+          this.ui.connectBtn.addEventListener("click", () => this.reload());
           this.ui.disconnectBtn.addEventListener("click", () => this.disconnect());
 
-          // Clipboard feature using event delegation
-          this.ui.connectionStatus.addEventListener("click", (e) => {
-            if (e.target.classList.contains("mcp-plugin__channel-name")) {
-              this.copyToClipboard(`Connect to Figma, channel ${e.target.textContent}`);
+          // Copy only the channel ID
+          [this.ui.channelExpanded, this.ui.miniLogo].forEach((el) =>
+            el.addEventListener("click", () => {
+              if (this.state.channel) this.copyToClipboard(this.state.channel, el);
+            })
+          );
+
+          document.addEventListener("click", (e) => {
+            const btn = e.target.closest("[data-action]");
+            if (!btn) return;
+            switch (btn.dataset.action) {
+              case "theme": this.toggleMode(); break;
+              case "reload": this.reload(); break;
+              case "minimize": this.setMinimized(true); break;
+              case "maximize": this.setMinimized(false); break;
+              case "close": this.post({ type: "close-plugin" }); break;
+              case "new-channel": this.newChannel(); break;
             }
           });
 
-          // Mode toggle
-          this.ui.modeToggle.addEventListener("click", () => this.toggleMode());
-
-          // Figma messages
           window.onmessage = (event) => this.handleFigmaMessage(event.data.pluginMessage);
+
+          // Ask code.js for the persisted channel/prefs. Fallback if it never answers.
+          this.post({ type: "ui-ready" });
+          setTimeout(() => {
+            if (!this.state.initialized) this.applyInit({});
+          }, 1500);
+
+          this.render();
         }
 
-        /**
-         * Update the connection status UI
-         */
-        updateStatus(isConnected, message) {
-          this.state.connected = isConnected;
-          this.ui.connectionStatus.innerHTML =
-            message ||
-            (isConnected
-              ? "Connected to Claude MCP server"
-              : "Not connected to Claude MCP server");
-          
-          this.ui.connectionStatus.className = `mcp-plugin__connection-status ${
-            isConnected ? "connected" : (message && message.includes("Connecting") ? "info" : "disconnected")
-          }`;
-
-          this.ui.connectBtn.disabled = isConnected;
-          this.ui.disconnectBtn.disabled = !isConnected;
+        post(pluginMessage) {
+          parent.postMessage({ pluginMessage }, "*");
         }
 
-        /**
-         * Connect to WebSocket server
-         */
-        async connect(port = 3055) {
+        applyInit(msg) {
+          if (this.state.initialized) return;
+          this.state.initialized = true;
+          if (msg.theme === "light") this.setTheme(false, false);
+          if (msg.minimized) this.setMinimized(true, false);
+          this.state.channel = CHANNEL_RE.test(msg.channel || "") ? msg.channel : this.generateChannelName();
+          this.post({ type: "save-channel", channel: this.state.channel });
+          this.render();
+          this.connect();
+        }
+
+        /* ── View state ─────────────────────────────────────────── */
+
+        setStatus(status, text) {
+          this.state.status = status;
+          this.state.statusText = text;
+          this.render();
+        }
+
+        render() {
+          const { status, channel, minimized } = this.state;
+          this.ui.app.dataset.status = status;
+          this.ui.expanded.classList.toggle("hidden", minimized);
+          this.ui.mini.classList.toggle("hidden", !minimized);
+
+          this.ui.statusText.textContent = this.state.statusText || "Not connected";
+
+          const idText = channel || "—";
+          this.ui.channelExpanded.textContent = idText;
+          this.ui.channelExpanded.classList.toggle("empty", !channel);
+
+          const connected = status === "connected";
+          this.ui.connectBtn.classList.toggle("hidden", connected || status === "connecting");
+          this.ui.disconnectBtn.classList.toggle("hidden", !connected && status !== "connecting");
+          this.ui.connectBtn.textContent = status === "error" ? "Reconnect" : "Connect";
+
+          // Reload buttons get a red tint when the connection needs attention
+          document.querySelectorAll('[data-action="reload"]').forEach((b) =>
+            b.classList.toggle("attention", status === "error" || status === "idle")
+          );
+
+          this.ui.miniLogo.title = `${this.state.statusText || status}\nChannel ${idText} · click to copy`;
+        }
+
+        setMinimized(minimized, persist = true) {
+          this.state.minimized = minimized;
+          if (persist) this.post({ type: "set-minimized", minimized });
+          this.render();
+        }
+
+        /* ── Connection ─────────────────────────────────────────── */
+
+        connect() {
+          if (this.state.socket) return;
+          clearTimeout(this.state.reconnectTimer);
+          this.state.manualDisconnect = false;
+
+          const port = this.state.serverPort;
+          const channel = this.state.channel;
+          const attempt = this.state.reconnectAttempts;
+          this.setStatus(
+            "connecting",
+            attempt > 0 ? `Reconnecting… (${attempt}/${MAX_RECONNECT_ATTEMPTS})` : "Connecting…"
+          );
+
+          let socket;
           try {
-            if (this.state.connected && this.state.socket) {
-              this.updateStatus(true, "Already connected to server");
+            socket = new WebSocket(`ws://localhost:${port}`);
+          } catch (error) {
+            this.setStatus("error", `Connection error: ${error.message || "unknown"}`);
+            return;
+          }
+          this.state.socket = socket;
+
+          socket.onopen = () => {
+            socket.send(JSON.stringify({ type: "join", channel }));
+          };
+
+          socket.onmessage = (event) => {
+            if (socket !== this.state.socket) return;
+            let data;
+            try {
+              data = JSON.parse(event.data);
+            } catch (error) {
+              console.error("Error parsing message:", error);
               return;
             }
 
-            this.updateStatus(false, "Connecting...");
-            this.ui.connectionStatus.className = "mcp-plugin__connection-status info";
-            
-            this.state.serverPort = port;
-            this.state.socket = new WebSocket(`ws://localhost:${port}`);
+            if (data.type === "system" && data.message && data.message.result) {
+              const wasReconnect = this.state.reconnectAttempts > 0;
+              this.state.reconnectAttempts = 0;
+              this.setStatus("connected", `Connected · port ${port}`);
+              this.post({
+                type: "notify",
+                message: wasReconnect ? `Reconnected to channel ${channel}` : `Connected · channel ${channel}`,
+              });
+            } else if (data.type === "error") {
+              console.error("Server error:", data.message);
+              this.state.manualDisconnect = true; // don't retry on protocol errors
+              this.setStatus("error", `Error: ${data.message}`);
+              socket.close();
+            }
 
-            this.state.socket.onopen = () => {
-              const channelName = this.generateChannelName();
-              console.log("Joining channel:", channelName);
-              this.state.channel = channelName;
+            this.handleSocketMessage(data);
+          };
 
-              this.state.socket.send(
-                JSON.stringify({
-                  type: "join",
-                  channel: channelName.trim(),
-                })
-              );
-            };
-
-            this.state.socket.onmessage = (event) => {
-              try {
-                const data = JSON.parse(event.data);
-                console.log("Received message:", data);
-
-                if (data.type === "system") {
-                  if (data.message && data.message.result) {
-                    this.state.connected = true;
-                    const channelName = data.channel;
-                    this.updateStatus(
-                      true,
-                      `Connected on port ${port}!<br>Copy the channel ID: <span class="mcp-plugin__channel-name" title="Click to copy">${channelName}</span>`
-                    );
-
-                    parent.postMessage(
-                      {
-                        pluginMessage: {
-                          type: "notify",
-                          message: `Connected on port ${port}. In channel: ${channelName}`,
-                        },
-                      },
-                      "*"
-                    );
-                  }
-                } else if (data.type === "error") {
-                  console.error("Error:", data.message);
-                  this.updateStatus(false, `Error: ${data.message}`);
-                  this.state.socket.close();
-                }
-
-                this.handleSocketMessage(data);
-              } catch (error) {
-                console.error("Error parsing message:", error);
-              }
-            };
-
-            this.state.socket.onclose = () => {
-              this.state.connected = false;
-              this.state.socket = null;
-              this.updateStatus(false, "Disconnected from server…<br>Try to reconnect clicking the button");
-            };
-
-            this.state.socket.onerror = (error) => {
-              console.error("WebSocket error:", error);
-              this.updateStatus(false, "Connection error");
-              this.state.connected = false;
-              this.state.socket = null;
-            };
-          } catch (error) {
-            console.error("Connection error:", error);
-            this.updateStatus(
-              false,
-              `Connection error: ${error.message || "Unknown error"}`
-            );
-          }
-        }
-
-        /**
-         * Disconnect from WebSocket server
-         */
-        disconnect() {
-          if (this.state.socket) {
-            this.updateStatus(false, "Disconnecting...");
-            this.ui.connectionStatus.className = "mcp-plugin__connection-status info";
-            this.state.socket.close();
+          socket.onclose = () => {
+            if (socket !== this.state.socket) return; // superseded by a reload
             this.state.socket = null;
-            this.state.connected = false;
-          }
+            if (this.state.manualDisconnect) {
+              if (this.state.status !== "error") this.setStatus("idle", "Disconnected");
+              return;
+            }
+            this.scheduleReconnect();
+          };
+
+          socket.onerror = (error) => {
+            console.error("WebSocket error:", error);
+            // onclose follows and handles retry/status
+          };
         }
 
-        /**
-         * Handle messages from the WebSocket server
-         */
-        async handleSocketMessage(payload) {
-          const data = payload.message;
-          if (!data) return;
-          console.log("handleSocketMessage", data);
-
-          // If it's a response to a previous request
-          if (data.id && this.state.pendingRequests.has(data.id)) {
-            const { resolve, reject } = this.state.pendingRequests.get(data.id);
-            this.state.pendingRequests.delete(data.id);
-
-            if (data.error) reject(new Error(data.error));
-            else resolve(data.result);
+        scheduleReconnect() {
+          if (this.state.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            this.state.reconnectAttempts = 0;
+            this.setStatus("error", "Connection lost — is the socket server running? Reload to retry.");
             return;
           }
+          this.state.reconnectAttempts++;
+          const delay = Math.min(1000 * 2 ** (this.state.reconnectAttempts - 1), 8000);
+          this.setStatus("connecting", `Reconnecting… (${this.state.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
+          this.state.reconnectTimer = setTimeout(() => this.connect(), delay);
+        }
 
-          // If it's a new command
+        /** Tear down the socket (if any) and connect again with the same channel ID. */
+        reload() {
+          clearTimeout(this.state.reconnectTimer);
+          this.state.reconnectAttempts = 0;
+          const old = this.state.socket;
+          this.state.socket = null;
+          if (old) {
+            old.onclose = old.onmessage = old.onerror = null;
+            try { old.close(); } catch (e) {}
+          }
+          this.resetProgress();
+          this.connect();
+        }
+
+        disconnect() {
+          clearTimeout(this.state.reconnectTimer);
+          this.state.reconnectAttempts = 0;
+          this.state.manualDisconnect = true;
+          if (this.state.socket) {
+            this.setStatus("connecting", "Disconnecting…");
+            this.state.socket.close();
+          } else {
+            this.setStatus("idle", "Disconnected");
+          }
+        }
+
+        newChannel() {
+          this.state.channel = this.generateChannelName();
+          this.post({ type: "save-channel", channel: this.state.channel });
+          this.reload();
+        }
+
+        /* ── Bridge ─────────────────────────────────────────────── */
+
+        handleSocketMessage(payload) {
+          const data = payload.message;
+          if (!data || typeof data !== "object") return;
+
           if (data.command) {
             try {
-              parent.postMessage(
-                {
-                  pluginMessage: {
-                    type: "execute-command",
-                    id: data.id,
-                    command: data.command,
-                    params: data.params,
-                  },
-                },
-                "*"
-              );
+              this.post({
+                type: "execute-command",
+                id: data.id,
+                command: data.command,
+                params: data.params,
+              });
             } catch (error) {
               this.sendErrorResponse(data.id, error.message || "Error executing command");
             }
           }
         }
 
-        /**
-         * Handle messages from Figma
-         */
         handleFigmaMessage(message) {
           if (!message) return;
-          console.log("Received message from plugin:", message);
 
           switch (message.type) {
+            case "init":
+              this.applyInit(message);
+              break;
             case "connection-status":
-              this.updateStatus(message.connected, message.message);
+              this.setStatus(message.connected ? "connected" : "idle", message.message);
+              break;
+            case "reload":
+              this.reload();
               break;
             case "auto-connect":
               this.connect();
@@ -495,146 +644,103 @@
           }
         }
 
-        /**
-         * Send success response to server
-         */
+        sendToServer(obj) {
+          const { socket, status } = this.state;
+          if (status !== "connected" || !socket || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify(obj));
+        }
+
         sendSuccessResponse(id, result) {
-          if (!this.state.connected || !this.state.socket) return;
-          this.state.socket.send(
-            JSON.stringify({
-              id,
-              type: "message",
-              channel: this.state.channel,
-              message: { id, result },
-            })
-          );
+          this.sendToServer({ id, type: "message", channel: this.state.channel, message: { id, result } });
         }
 
-        /**
-         * Send error response to server
-         */
         sendErrorResponse(id, errorMessage) {
-          if (!this.state.connected || !this.state.socket) return;
-          this.state.socket.send(
-            JSON.stringify({
-              id,
-              type: "message",
-              channel: this.state.channel,
-              message: { id, error: errorMessage },
-            })
-          );
+          this.sendToServer({ id, type: "message", channel: this.state.channel, message: { id, error: errorMessage } });
         }
 
-        /**
-         * Update Progress UI
-         */
+        sendProgressUpdate(data) {
+          this.sendToServer({
+            id: data.commandId,
+            type: "progress_update",
+            channel: this.state.channel,
+            message: { id: data.commandId, type: "progress_update", data },
+          });
+        }
+
+        /* ── Progress ───────────────────────────────────────────── */
+
         updateProgress(data) {
-          this.ui.progressContainer.classList.remove("hidden");
           const progress = data.progress || 0;
+          clearTimeout(this.progressHideTimer);
+          this.ui.progress.classList.remove("hidden", "error");
+          this.ui.progressMini.classList.remove("hidden");
           this.ui.progressBar.style.width = `${progress}%`;
+          this.ui.progressBarMini.style.width = `${progress}%`;
           this.ui.progressPercentage.textContent = `${progress}%`;
           this.ui.progressMessage.textContent = data.message || "Operation in progress";
+          this.ui.progressMessage.title = this.ui.progressMessage.textContent;
 
-          if (data.status === 'started' || data.status === 'in_progress') {
-            this.ui.progressStatus.textContent = data.status === 'started' ? "Started" : "In Progress";
-            this.ui.progressStatus.className = "";
-          } else if (data.status === 'completed') {
-            this.ui.progressStatus.textContent = "Completed";
-            this.ui.progressStatus.className = "operation-complete";
-            setTimeout(() => this.ui.progressContainer.classList.add("hidden"), 5000);
-          } else if (data.status === 'error') {
-            this.ui.progressStatus.textContent = "Error";
-            this.ui.progressStatus.className = "operation-error";
+          if (data.status === "completed") {
+            this.progressHideTimer = setTimeout(() => this.resetProgress(), 5000);
+          } else if (data.status === "error") {
+            this.ui.progress.classList.add("error");
           }
         }
 
-        /**
-         * Relay progress update to server
-         */
-        sendProgressUpdate(data) {
-          if (!this.state.connected || !this.state.socket) return;
-          this.state.socket.send(
-            JSON.stringify({
-              id: data.commandId,
-              type: "progress_update",
-              channel: this.state.channel,
-              message: {
-                id: data.commandId,
-                type: "progress_update",
-                data: data
-              }
-            })
-          );
+        resetProgress() {
+          clearTimeout(this.progressHideTimer);
+          this.ui.progress.classList.add("hidden");
+          this.ui.progressMini.classList.add("hidden");
+          this.ui.progressBar.style.width = "0%";
+          this.ui.progressBarMini.style.width = "0%";
         }
 
-        /**
-         * Copy text to clipboard and notify
-         */
-        async copyToClipboard(text) {
+        /* ── Utils ──────────────────────────────────────────────── */
+
+        async copyToClipboard(text, el) {
+          let ok = false;
           try {
-            // Try modern API first
             if (navigator.clipboard && navigator.clipboard.writeText) {
               await navigator.clipboard.writeText(text);
-              this.notifyCopied(text);
-            } else {
-              throw new Error("Clipboard API not available");
+              ok = true;
             }
-          } catch (err) {
-            // Fallback to execCommand('copy')
+          } catch (e) {}
+
+          if (!ok) {
             try {
-              const textArea = document.createElement("textarea");
-              textArea.value = text;
-              textArea.style.position = "fixed";
-              textArea.style.left = "-9999px";
-              textArea.style.top = "0";
-              document.body.appendChild(textArea);
-              textArea.focus();
-              textArea.select();
-              const successful = document.execCommand('copy');
-              document.body.removeChild(textArea);
-              if (successful) {
-                this.notifyCopied(text);
-              } else {
-                throw new Error("execCommand('copy') failed");
-              }
-            } catch (fallbackErr) {
-              console.error("All copy methods failed:", fallbackErr);
+              const ta = document.createElement("textarea");
+              ta.value = text;
+              ta.style.position = "fixed";
+              ta.style.left = "-9999px";
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              ok = document.execCommand("copy");
+              document.body.removeChild(ta);
+            } catch (e) {
+              console.error("All copy methods failed:", e);
+            }
+          }
+
+          if (ok) {
+            this.post({ type: "notify", message: `Channel ID copied: ${text}`, timeout: 1500 });
+            if (el) {
+              el.classList.add("copied");
+              clearTimeout(el._copiedTimer);
+              el._copiedTimer = setTimeout(() => el.classList.remove("copied"), 1200);
             }
           }
         }
 
-        /**
-         * Toggle between dark and light mode
-         */
         toggleMode() {
-          const isDark = document.body.classList.toggle("dark");
-          
-          if (isDark) {
-            this.ui.modeSun.classList.remove("hidden");
-            this.ui.modeMoon.classList.add("hidden");
-          } else {
-            this.ui.modeSun.classList.add("hidden");
-            this.ui.modeMoon.classList.remove("hidden");
-          }
+          this.setTheme(!document.body.classList.contains("dark"));
         }
 
-        /**
-         * Notify Figma about clipboard success
-         */
-        notifyCopied(text) {
-          parent.postMessage({
-            pluginMessage: {
-              type: "notify",
-              message: `Channel ID copied: ${text}`,
-            },
-          }, "*");
-        }
-
-        /**
-         * Utils
-         */
-        generateId() {
-          return Date.now().toString(36) + Math.random().toString(36).substr(2, 5);
+        setTheme(dark, persist = true) {
+          document.body.classList.toggle("dark", dark);
+          this.ui.themeSun.classList.toggle("hidden", !dark);
+          this.ui.themeMoon.classList.toggle("hidden", dark);
+          if (persist) this.post({ type: "set-theme", theme: dark ? "dark" : "light" });
         }
 
         generateChannelName() {
@@ -645,7 +751,6 @@
         }
       }
 
-      // Initialize the plugin
       const plugin = new ClaudeMCPPlugin();
     </script>
   </body>

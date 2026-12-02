@@ -60,17 +60,86 @@ function sendProgressUpdate(commandId, commandType, status, progress, totalItems
   return update;
 }
 
-// Show UI
-figma.showUI(__html__, { width: 300, height: 220 });
+// ─── UI window ─────────────────────────────────────────────────────────────
+// Sizes for the expanded panel and the minimized floating pill.
+const UI_SIZE = {
+  expanded: { width: 300, height: 216 },
+  minimized: { width: 88, height: 32 },
+};
+
+// Channel IDs are persisted per file so closing/reopening the plugin (or
+// reloading it) rejoins the same channel and the agent doesn't need a new ID.
+const FILE_KEY = figma.fileKey || "default";
+
+async function loadUiPrefs() {
+  try {
+    const prefs = (await figma.clientStorage.getAsync("ui-prefs")) || {};
+    const channels = (await figma.clientStorage.getAsync("channels")) || {};
+    return {
+      minimized: !!prefs.minimized,
+      theme: prefs.theme === "light" ? "light" : "dark",
+      channel: typeof channels[FILE_KEY] === "string" ? channels[FILE_KEY] : null,
+    };
+  } catch (e) {
+    return { minimized: false, theme: "dark", channel: null };
+  }
+}
+
+async function saveUiPref(key, value) {
+  try {
+    const prefs = (await figma.clientStorage.getAsync("ui-prefs")) || {};
+    prefs[key] = value;
+    await figma.clientStorage.setAsync("ui-prefs", prefs);
+  } catch (e) {
+    console.warn("Could not save UI pref", key, e);
+  }
+}
+
+async function saveChannel(channel) {
+  try {
+    const channels = (await figma.clientStorage.getAsync("channels")) || {};
+    channels[FILE_KEY] = channel;
+    await figma.clientStorage.setAsync("channels", channels);
+  } catch (e) {
+    console.warn("Could not save channel", e);
+  }
+}
+
+let uiPrefsPromise = loadUiPrefs();
+
+
+// Show UI (size depends on the last minimized state, resized once prefs load)
+figma.showUI(__html__, { width: UI_SIZE.expanded.width, height: UI_SIZE.expanded.height });
+uiPrefsPromise.then((prefs) => {
+  if (prefs.minimized) figma.ui.resize(UI_SIZE.minimized.width, UI_SIZE.minimized.height);
+});
 
 // Plugin commands from UI
 figma.ui.onmessage = async (msg) => {
   switch (msg.type) {
+    case "ui-ready": {
+      // UI finished loading: hand it the persisted channel + prefs; it auto-connects.
+      const prefs = await uiPrefsPromise;
+      figma.ui.postMessage(Object.assign({ type: "init", fileKey: FILE_KEY }, prefs));
+      break;
+    }
+    case "set-minimized": {
+      const size = msg.minimized ? UI_SIZE.minimized : UI_SIZE.expanded;
+      figma.ui.resize(size.width, size.height);
+      saveUiPref("minimized", !!msg.minimized);
+      break;
+    }
+    case "set-theme":
+      saveUiPref("theme", msg.theme === "light" ? "light" : "dark");
+      break;
+    case "save-channel":
+      if (typeof msg.channel === "string") saveChannel(msg.channel);
+      break;
     case "update-settings":
       updateSettings(msg);
       break;
     case "notify":
-      figma.notify(msg.message);
+      figma.notify(msg.message, msg.timeout ? { timeout: msg.timeout } : undefined);
       break;
     case "close-plugin":
       figma.closePlugin();
@@ -95,11 +164,6 @@ figma.ui.onmessage = async (msg) => {
       break;
   }
 };
-
-// Listen for plugin commands from menu
-figma.on("run", ({ command }) => {
-  figma.ui.postMessage({ type: "auto-connect" });
-});
 
 // Update plugin settings
 function updateSettings(settings) {
