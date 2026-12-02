@@ -3287,8 +3287,13 @@ async function setEffectStyleId(params) {
 
       console.log(`Effect style found, applying to node...`);
 
-      // Apply the effect style to the node
-      node.effectStyleId = effectStyleId;
+      // Apply the effect style to the node. Dynamic-page documents reject the sync
+      // setter, so prefer setEffectStyleIdAsync and fall back only if it is missing.
+      if (typeof node.setEffectStyleIdAsync === "function") {
+        await node.setEffectStyleIdAsync(effectStyleId);
+      } else {
+        node.effectStyleId = effectStyleId;
+      }
 
       return {
         id: node.id,
