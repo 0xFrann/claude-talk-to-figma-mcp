@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/websocket";
 import { coerceJson } from "../utils/schema-helpers";
+import type { FigmaCommand } from "../types";
 
 /**
  * Register component-related tools to the MCP server
@@ -128,10 +129,10 @@ export function registerComponentTools(server: McpServer): void {
   // Set Instance Variant Tool
   server.tool(
     "set_instance_variant",
-    "Change the variant properties of a component instance without recreating it. This preserves instance overrides and is more efficient than delete + create workflow.",
+    "Change the variant and component property values (variant, boolean, text, instance swap) of a component instance without recreating it. This preserves instance overrides and is more efficient than delete + create workflow.",
     {
       nodeId: z.string().describe("The ID of the instance node to modify"),
-      properties: coerceJson(z.record(z.string())).describe("Variant properties to set as key-value pairs (e.g., { \"State\": \"Hover\", \"Size\": \"Large\" })"),
+      properties: coerceJson(z.record(z.union([z.string(), z.boolean()]))).describe("Properties to set as key-value pairs: variant values as strings (e.g., { \"State\": \"Hover\" }), BOOLEAN props as true/false, TEXT props as strings, INSTANCE_SWAP as a component node id. Base names (\"Label\") are resolved to Figma's \"Label#12:0\" keys."),
     },
     async ({ nodeId, properties }) => {
       try {
@@ -139,7 +140,7 @@ export function registerComponentTools(server: McpServer): void {
           nodeId,
           properties,
         });
-        const typedResult = result as { id: string; name: string; properties: Record<string, string> };
+        const typedResult = result as { id: string; name: string; properties: Record<string, unknown> };
         return {
           content: [
             {
@@ -334,5 +335,84 @@ export function registerComponentTools(server: McpServer): void {
         };
       }
     }
+  );
+
+  // Component property management
+  const propTool = (
+    name: FigmaCommand,
+    description: string,
+    shape: z.ZodRawShape,
+    label: string
+  ) =>
+    server.tool(name, description, shape, async (args: any) => {
+      try {
+        const result = await sendCommandToFigma(name, args);
+        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return {
+          content: [
+            { type: "text", text: `Error ${label}: ${error instanceof Error ? error.message : String(error)}` },
+          ],
+        };
+      }
+    });
+
+  propTool(
+    "get_component_properties",
+    "List the component property definitions (VARIANT, BOOLEAN, TEXT, INSTANCE_SWAP) of a component set or standalone component.",
+    { nodeId: z.string().describe("ID of a COMPONENT_SET or COMPONENT (not a variant child)") },
+    "getting component properties"
+  );
+
+  propTool(
+    "add_component_property",
+    "Add a component property (BOOLEAN, TEXT, INSTANCE_SWAP or VARIANT) to a component set or component. Returns the full property name (e.g. \"Label#12:0\"). Use bind_component_property to connect a layer to it.",
+    {
+      nodeId: z.string().describe("ID of the COMPONENT_SET or COMPONENT"),
+      name: z.string().describe("Property name"),
+      type: z.enum(["BOOLEAN", "TEXT", "INSTANCE_SWAP", "VARIANT"]).describe("Property type (VARIANT only on component sets)"),
+      defaultValue: z.union([z.string(), z.boolean()]).describe("Default: boolean for BOOLEAN, string for TEXT/VARIANT, component node id for INSTANCE_SWAP"),
+      preferredValues: coerceJson(
+        z.array(z.object({ type: z.enum(["COMPONENT", "COMPONENT_SET"]), key: z.string() }))
+      ).optional().describe("Preferred instances (INSTANCE_SWAP only)"),
+    },
+    "adding component property"
+  );
+
+  propTool(
+    "edit_component_property",
+    "Rename a component property and/or change its default value / preferred values. Name may be the base name or the full \"Name#id\" key.",
+    {
+      nodeId: z.string().describe("ID of the COMPONENT_SET or COMPONENT"),
+      name: z.string().describe("Existing property name"),
+      newName: z.string().optional().describe("New property name"),
+      defaultValue: z.union([z.string(), z.boolean()]).optional().describe("New default value"),
+      preferredValues: coerceJson(
+        z.array(z.object({ type: z.enum(["COMPONENT", "COMPONENT_SET"]), key: z.string() }))
+      ).optional().describe("New preferred values (INSTANCE_SWAP only)"),
+    },
+    "editing component property"
+  );
+
+  propTool(
+    "delete_component_property",
+    "Delete a component property (BOOLEAN, TEXT, INSTANCE_SWAP or VARIANT) from a component set or component.",
+    {
+      nodeId: z.string().describe("ID of the COMPONENT_SET or COMPONENT"),
+      name: z.string().describe("Property name (base name or full \"Name#id\" key)"),
+    },
+    "deleting component property"
+  );
+
+  propTool(
+    "bind_component_property",
+    "Bind a layer inside a component to a component property: characters (text layer -> TEXT prop), visible (any layer -> BOOLEAN prop) or mainComponent (instance -> INSTANCE_SWAP prop). Omit propertyName to unbind.",
+    {
+      nodeId: z.string().describe("ID of the layer inside the component"),
+      field: z.enum(["characters", "visible", "mainComponent"]).describe("Which layer property to bind"),
+      propertyName: z.string().optional().describe("Component property name (base name or full key); omit to unbind"),
+      componentId: z.string().optional().describe("Owning component/set ID (auto-detected from ancestors when omitted)"),
+    },
+    "binding component property"
   );
 }

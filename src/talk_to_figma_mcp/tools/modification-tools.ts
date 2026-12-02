@@ -308,43 +308,39 @@ export function registerModificationTools(server: McpServer): void {
   // Auto Layout Tool
   server.tool(
     "set_auto_layout",
-    "Configure auto layout properties for a node in Figma",
+    "Configure auto layout properties for a frame in Figma, including the frame's own sizing (hug/fill/fixed), wrap and min/max size. Only provided properties change. For sizing a child inside an auto layout parent use set_child_layout.",
     {
       nodeId: z.string().describe("The ID of the node to configure auto layout"),
-      layoutMode: z.enum(["HORIZONTAL", "VERTICAL", "NONE"]).describe("Layout direction"),
+      layoutMode: z.enum(["HORIZONTAL", "VERTICAL", "NONE"]).optional().describe("Layout direction (optional if the frame already has auto layout)"),
       paddingTop: z.coerce.number().optional().describe("Top padding in pixels"),
       paddingBottom: z.coerce.number().optional().describe("Bottom padding in pixels"),
       paddingLeft: z.coerce.number().optional().describe("Left padding in pixels"),
       paddingRight: z.coerce.number().optional().describe("Right padding in pixels"),
       itemSpacing: z.coerce.number().optional().describe("Spacing between items in pixels"),
+      counterAxisSpacing: z.coerce.number().optional().describe("Spacing between wrapped rows/columns (needs layoutWrap WRAP)"),
       primaryAxisAlignItems: z.enum(["MIN", "CENTER", "MAX", "SPACE_BETWEEN"]).optional().describe("Alignment along primary axis"),
-      counterAxisAlignItems: z.enum(["MIN", "CENTER", "MAX"]).optional().describe("Alignment along counter axis"),
-      layoutWrap: z.enum(["WRAP", "NO_WRAP"]).optional().describe("Whether items wrap to new lines"),
-      strokesIncludedInLayout: coerceBoolean.optional().describe("Whether strokes are included in layout calculations")
+      counterAxisAlignItems: z.enum(["MIN", "CENTER", "MAX", "BASELINE"]).optional().describe("Alignment along counter axis"),
+      primaryAxisSizingMode: z.enum(["FIXED", "AUTO"]).optional().describe("Frame size along the primary axis: FIXED or AUTO (hug contents)"),
+      counterAxisSizingMode: z.enum(["FIXED", "AUTO"]).optional().describe("Frame size along the counter axis: FIXED or AUTO (hug contents)"),
+      layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing of this frame (FILL requires an auto layout parent)"),
+      layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing of this frame (FILL requires an auto layout parent)"),
+      layoutWrap: z.enum(["WRAP", "NO_WRAP"]).optional().describe("Whether items wrap to new lines (HORIZONTAL only)"),
+      strokesIncludedInLayout: coerceBoolean.optional().describe("Whether strokes are included in layout calculations"),
+      minWidth: z.coerce.number().nullable().optional().describe("Minimum width (null clears)"),
+      maxWidth: z.coerce.number().nullable().optional().describe("Maximum width (null clears)"),
+      minHeight: z.coerce.number().nullable().optional().describe("Minimum height (null clears)"),
+      maxHeight: z.coerce.number().nullable().optional().describe("Maximum height (null clears)")
     },
-    async ({ nodeId, layoutMode, paddingTop, paddingBottom, paddingLeft, paddingRight,
-             itemSpacing, primaryAxisAlignItems, counterAxisAlignItems, layoutWrap, strokesIncludedInLayout }) => {
+    async (args) => {
       try {
-        const result = await sendCommandToFigma("set_auto_layout", {
-          nodeId,
-          layoutMode,
-          paddingTop,
-          paddingBottom,
-          paddingLeft,
-          paddingRight,
-          itemSpacing,
-          primaryAxisAlignItems,
-          counterAxisAlignItems,
-          layoutWrap,
-          strokesIncludedInLayout
-        });
+        const result = await sendCommandToFigma("set_auto_layout", args);
 
         const typedResult = result as { name: string };
         return {
           content: [
             {
               type: "text",
-              text: `Applied auto layout to node "${typedResult.name}" with mode: ${layoutMode}`
+              text: `Applied auto layout to node "${typedResult.name}": ${JSON.stringify(result)}`
             }
           ]
         };
@@ -354,6 +350,72 @@ export function registerModificationTools(server: McpServer): void {
             {
               type: "text",
               text: `Error setting auto layout: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Child layout (sizing inside an auto layout parent)
+  server.tool(
+    "set_child_layout",
+    "Set how a node sizes/positions itself inside an auto layout parent: layoutSizingHorizontal/Vertical (FIXED | HUG | FILL), layoutGrow, layoutAlign, layoutPositioning (ABSOLUTE to opt out of the flow) and min/max size. Only provided properties change. Use FILL to make e.g. an underline stretch to its parent's width.",
+    {
+      nodeId: z.string().describe("The ID of the child node"),
+      layoutSizingHorizontal: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Horizontal sizing"),
+      layoutSizingVertical: z.enum(["FIXED", "HUG", "FILL"]).optional().describe("Vertical sizing"),
+      layoutGrow: z.coerce.number().min(0).optional().describe("0 = fixed, 1 = fill the parent's primary axis"),
+      layoutAlign: z.enum(["INHERIT", "STRETCH", "MIN", "CENTER", "MAX"]).optional().describe("Counter-axis alignment (STRETCH = fill the counter axis)"),
+      layoutPositioning: z.enum(["AUTO", "ABSOLUTE"]).optional().describe("ABSOLUTE takes the node out of the auto layout flow"),
+      minWidth: z.coerce.number().nullable().optional().describe("Minimum width (null clears)"),
+      maxWidth: z.coerce.number().nullable().optional().describe("Maximum width (null clears)"),
+      minHeight: z.coerce.number().nullable().optional().describe("Minimum height (null clears)"),
+      maxHeight: z.coerce.number().nullable().optional().describe("Maximum height (null clears)")
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("set_child_layout", args);
+        return { content: [{ type: "text", text: `Updated child layout: ${JSON.stringify(result)}` }] };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error setting child layout: ${error instanceof Error ? error.message : String(error)}`
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Stroke style (dash pattern, per-side weights)
+  server.tool(
+    "set_stroke_style",
+    "Set stroke style on a node: dashPattern (e.g. [4,4] dashed, [] solid), strokeWeight, per-side weights (frames/rectangles), strokeAlign, cap and join. Colour is set with set_stroke_color. Only provided properties change.",
+    {
+      nodeId: z.string().describe("The ID of the node to modify"),
+      dashPattern: coerceJson(z.array(z.number().min(0))).optional().describe("Dash/gap lengths, e.g. [4, 4]. [] for a solid line"),
+      strokeWeight: z.coerce.number().min(0).optional().describe("Uniform stroke weight"),
+      strokeTopWeight: z.coerce.number().min(0).optional().describe("Top stroke weight"),
+      strokeBottomWeight: z.coerce.number().min(0).optional().describe("Bottom stroke weight"),
+      strokeLeftWeight: z.coerce.number().min(0).optional().describe("Left stroke weight"),
+      strokeRightWeight: z.coerce.number().min(0).optional().describe("Right stroke weight"),
+      strokeAlign: z.enum(["INSIDE", "OUTSIDE", "CENTER"]).optional().describe("Stroke alignment"),
+      strokeCap: z.enum(["NONE", "ROUND", "SQUARE", "ARROW_LINES", "ARROW_EQUILATERAL"]).optional().describe("Stroke cap"),
+      strokeJoin: z.enum(["MITER", "BEVEL", "ROUND"]).optional().describe("Stroke join")
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("set_stroke_style", args);
+        return { content: [{ type: "text", text: `Updated stroke style: ${JSON.stringify(result)}` }] };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error setting stroke style: ${error instanceof Error ? error.message : String(error)}`
             }
           ]
         };
