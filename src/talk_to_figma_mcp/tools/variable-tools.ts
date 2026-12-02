@@ -1,6 +1,47 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/websocket";
+import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
+
+const VARIABLE_SCOPES = [
+  "ALL_SCOPES", "TEXT_CONTENT", "CORNER_RADIUS", "WIDTH_HEIGHT", "GAP",
+  "ALL_FILLS", "FRAME_FILL", "SHAPE_FILL", "TEXT_FILL", "STROKE_COLOR",
+  "STROKE_FLOAT", "EFFECT_FLOAT", "EFFECT_COLOR", "OPACITY", "COLOR_OPACITY",
+  "FONT_FAMILY", "FONT_STYLE", "FONT_WEIGHT", "FONT_SIZE", "LINE_HEIGHT",
+  "LETTER_SPACING", "PARAGRAPH_SPACING", "PARAGRAPH_INDENT",
+] as const;
+
+export const TEXT_STYLE_BINDABLE_FIELDS = [
+  "fontFamily", "fontStyle", "fontWeight", "fontSize",
+  "lineHeight", "letterSpacing", "paragraphSpacing", "paragraphIndent",
+] as const;
+
+/** Map of text style field → variable ID or exact name (null unbinds). */
+export const textStyleBindingsSchema = coerceJson(
+  z.record(z.enum(TEXT_STYLE_BINDABLE_FIELDS), z.string().nullable())
+);
+
+function errorResult(prefix: string, error: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${prefix}: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    ],
+  };
+}
+
+function jsonResult(summary: string, data: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${summary}\n${JSON.stringify(data, null, 2)}`,
+      },
+    ],
+  };
+}
 
 /**
  * Register variable tools to the MCP server
@@ -11,11 +52,14 @@ export function registerVariableTools(server: McpServer): void {
   // Get Variables Tool
   server.tool(
     "get_variables",
-    "List all variable collections and their variables in the current Figma file. Returns collections with their modes and variables.",
-    {},
-    async () => {
+    "List all variable collections and their variables in the current Figma file. Returns collections with their modes and variables, including description, scopes, codeSyntax and hiddenFromPublishing. Alias values are returned as {type:\"VARIABLE_ALIAS\", id, name, collectionName}.",
+    {
+      collectionId: z.string().optional().describe("Only return this collection"),
+      collectionName: z.string().optional().describe("Only return the collection with this name"),
+    },
+    async ({ collectionId, collectionName }) => {
       try {
-        const result = await sendCommandToFigma("get_variables", {});
+        const result = await sendCommandToFigma("get_variables", { collectionId, collectionName });
         const typedResult = result as { collections: any[] };
         return {
           content: [
@@ -41,43 +85,140 @@ export function registerVariableTools(server: McpServer): void {
   // Set Variable Tool
   server.tool(
     "set_variable",
-    "Create or update a variable in a Figma variable collection. Creates the collection if collectionName is provided and it doesn't exist.",
+    "Create or update a variable in a Figma variable collection. Creates the collection if collectionName is provided and it doesn't exist. " +
+      "The value can be raw (COLOR/FLOAT/STRING/BOOLEAN) or an alias of another variable (aliasOf, or value {type:\"VARIABLE_ALIAS\", id}). " +
+      "Pick the mode with modeId or modeName (default mode if omitted). Also sets description, scopes, hiddenFromPublishing and codeSyntax.",
     {
+      variableId: z.string().optional().describe("ID of an existing variable to update (instead of collection + name)"),
       collectionId: z.string().optional().describe("ID of an existing variable collection"),
       collectionName: z.string().optional().describe("Name for a new collection (used if collectionId not provided)"),
-      name: z.string().describe("Variable name"),
-      resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).describe("Variable type"),
-      value: z.any().describe("Variable value. COLOR: {r,g,b,a} (0-1). FLOAT: number. STRING: string. BOOLEAN: boolean."),
+      name: z.string().optional().describe("Variable name, e.g. 'color/surface' (required unless variableId is given)"),
+      resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional().describe("Variable type. Required to create a variable with a raw value; inferred from the existing variable or the alias target otherwise."),
+      value: z.any().optional().describe("Variable value. COLOR: {r,g,b,a} (0-1). FLOAT: number. STRING: string. BOOLEAN: boolean. Or an alias {type:\"VARIABLE_ALIAS\", id:\"VariableID:…\"}."),
+      aliasOf: z.string().optional().describe("Make the value an alias of this variable: its ID (VariableID:…) or exact name, e.g. 'gray/100'. Must have the same type."),
+      aliasCollectionName: z.string().optional().describe("Collection to look up aliasOf by name in (needed when the name exists in several collections)"),
       modeId: z.string().optional().describe("Mode ID to set the value for (uses default mode if omitted)"),
+      modeName: z.string().optional().describe("Mode name to set the value for, e.g. 'Oscuro' (alternative to modeId)"),
+      description: z.string().optional().describe("Variable description"),
+      scopes: coerceJson(z.array(z.enum(VARIABLE_SCOPES))).optional().describe("Where the variable can be applied, e.g. ['FRAME_FILL','SHAPE_FILL'] or ['GAP']. ALL_SCOPES cannot be combined with others. Not supported for BOOLEAN."),
+      hiddenFromPublishing: coerceBoolean.optional().describe("Hide the variable from library publishing (typical for primitives)"),
+      codeSyntax: coerceJson(
+        z.object({
+          WEB: z.string().nullable().optional(),
+          ANDROID: z.string().nullable().optional(),
+          iOS: z.string().nullable().optional(),
+        })
+      ).optional().describe("Code syntax per platform, e.g. {WEB: 'var(--color-surface)'}. null or '' removes it."),
     },
-    async ({ collectionId, collectionName, name, resolvedType, value, modeId }) => {
+    async (params) => {
       try {
-        const result = await sendCommandToFigma("set_variable", {
-          collectionId,
-          collectionName,
-          name,
-          resolvedType,
-          value,
-          modeId,
-        });
-        const typedResult = result as { variableId: string; variableName: string; collectionName: string };
+        const result = await sendCommandToFigma("set_variable", params);
+        const typedResult = result as {
+          variableId: string;
+          variableName: string;
+          collectionName: string;
+          modeName?: string;
+          aliasOf?: { id: string; name: string };
+          metadataChanged?: string[];
+        };
+        let text = `Set variable "${typedResult.variableName}" in collection "${typedResult.collectionName}" (ID: ${typedResult.variableId})`;
+        if (typedResult.aliasOf) {
+          text += ` as alias of "${typedResult.aliasOf.name}" (${typedResult.aliasOf.id})`;
+        }
+        if (typedResult.modeName) {
+          text += ` in mode "${typedResult.modeName}"`;
+        }
+        if (typedResult.metadataChanged && typedResult.metadataChanged.length > 0) {
+          text += `; updated ${typedResult.metadataChanged.join(", ")}`;
+        }
         return {
           content: [
             {
               type: "text",
-              text: `Set variable "${typedResult.variableName}" in collection "${typedResult.collectionName}" (ID: ${typedResult.variableId})`,
+              text,
             },
           ],
         };
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error setting variable: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
+        return errorResult("Error setting variable", error);
+      }
+    }
+  );
+
+  // Create Variable Collection Tool
+  server.tool(
+    "create_variable_collection",
+    "Create a variable collection with named modes, e.g. name 'Semantic', modes ['Claro','Oscuro']. The first name replaces Figma's default 'Mode 1'. Mode count is limited by the Figma plan (Professional 10, Organization 20).",
+    {
+      name: z.string().describe("Collection name"),
+      modes: coerceJson(z.array(z.string().min(1))).optional().describe("Mode names in order; the first becomes the default mode"),
+    },
+    async ({ name, modes }) => {
+      try {
+        const result = (await sendCommandToFigma("create_variable_collection", { name, modes })) as {
+          id: string;
+          name: string;
         };
+        return jsonResult(`Created variable collection "${result.name}" (ID: ${result.id})`, result);
+      } catch (error) {
+        return errorResult("Error creating variable collection", error);
+      }
+    }
+  );
+
+  // Set Variable Mode Tool
+  server.tool(
+    "set_variable_mode",
+    "Add, rename or remove a mode in a variable collection. add: newName. rename: modeId or modeName + newName (e.g. rename 'Mode 1' to 'Claro'). remove: modeId or modeName (the last mode cannot be removed).",
+    {
+      collectionId: z.string().optional().describe("ID of the variable collection"),
+      collectionName: z.string().optional().describe("Name of the variable collection (alternative to collectionId)"),
+      action: z.enum(["add", "rename", "remove"]).describe("What to do with the mode"),
+      modeId: z.string().optional().describe("Mode ID to rename or remove"),
+      modeName: z.string().optional().describe("Mode name to rename or remove (alternative to modeId)"),
+      newName: z.string().optional().describe("Name of the new mode (add) or new name (rename)"),
+    },
+    async (params) => {
+      try {
+        const result = (await sendCommandToFigma("set_variable_mode", params)) as {
+          collectionName: string;
+          action: string;
+          modeId: string;
+          modes: { modeId: string; name: string }[];
+        };
+        const verb = { add: "Added", rename: "Renamed", remove: "Removed" }[result.action] || result.action;
+        return jsonResult(`${verb} mode ${result.modeId} in collection "${result.collectionName}"`, result);
+      } catch (error) {
+        return errorResult("Error setting variable mode", error);
+      }
+    }
+  );
+
+  // Bind Text Style Variables Tool
+  server.tool(
+    "bind_text_style_variables",
+    "Bind variables to the typography fields of an existing local text style, so the style follows the tokens. " +
+      "Fields: fontFamily (STRING), fontStyle (STRING, e.g. 'Semi Bold'), fontWeight (FLOAT, e.g. 600), fontSize, lineHeight, letterSpacing, paragraphSpacing, paragraphIndent (FLOAT). " +
+      "Values are variable IDs or exact names; null removes the binding. Fonts the variables resolve to are loaded first.",
+    {
+      styleId: z.string().optional().describe("ID of the text style (S:…)"),
+      styleName: z.string().optional().describe("Exact name of the text style, e.g. 'Body/Regular' (alternative to styleId)"),
+      bindings: textStyleBindingsSchema.describe("Map of field to variable ID or name, e.g. {fontSize: 'font/size/md', lineHeight: 'VariableID:1:23'}"),
+      collectionName: z.string().optional().describe("Collection to look variable names up in (needed when a name exists in several collections)"),
+    },
+    async (params) => {
+      try {
+        const result = (await sendCommandToFigma("bind_text_style_variables", params)) as {
+          styleName: string;
+          bound: { field: string; variableName: string | null }[];
+          warnings?: string[];
+        };
+        const summary = result.bound
+          .map((b) => (b.variableName ? `${b.field} → ${b.variableName}` : `${b.field} unbound`))
+          .join(", ");
+        return jsonResult(`Bound text style "${result.styleName}": ${summary}`, result);
+      } catch (error) {
+        return errorResult("Error binding text style variables", error);
       }
     }
   );
@@ -85,11 +226,18 @@ export function registerVariableTools(server: McpServer): void {
   // Apply Variable to Node Tool
   server.tool(
     "apply_variable_to_node",
-    "Bind a variable to a node property in Figma. Call once per field — for multiple fields, call multiple times.",
+    "Bind a variable to a node property in Figma. Call once per field — for multiple fields, call multiple times. " +
+      "Paint fields need a COLOR variable; other fields need FLOAT (BOOLEAN for visible, STRING for characters). " +
+      "Note: Figma is expected to read a FLOAT variable bound to opacity as a percentage (45 = 45%), unlike the 0-1 node.opacity; check get_node_info after binding.",
     {
       nodeId: z.string().describe("The ID of the node to bind the variable to"),
-      variableId: z.string().describe("The ID of the variable to bind"),
-      field: z.string().describe("The node property field to bind (e.g., 'fills/0/color', 'opacity', 'width', 'height')"),
+      variableId: z.string().describe("The ID (or exact name) of the variable to bind"),
+      field: z.string().describe(
+        "The node property to bind: 'fills/N/color', 'strokes/N/color', opacity, width, height, minWidth, maxWidth, minHeight, maxHeight, " +
+          "itemSpacing, counterAxisSpacing, paddingLeft/Right/Top/Bottom, padding (all 4), paddingHorizontal, paddingVertical, cornerRadius, " +
+          "topLeftRadius etc., strokeWeight, strokeTopWeight etc., visible, characters, gridRowGap, gridColumnGap; on text nodes also " +
+          "fontFamily, fontStyle, fontWeight, fontSize, lineHeight, letterSpacing, paragraphSpacing, paragraphIndent"
+      ),
     },
     async ({ nodeId, variableId, field }) => {
       try {
@@ -98,12 +246,16 @@ export function registerVariableTools(server: McpServer): void {
           variableId,
           field,
         });
-        const typedResult = result as { nodeName: string; variableName: string; field: string };
+        const typedResult = result as { nodeName: string; variableName: string; field: string; boundFields?: string[] };
+        const expanded =
+          typedResult.boundFields && typedResult.boundFields.length > 1
+            ? ` (${typedResult.boundFields.join(", ")})`
+            : "";
         return {
           content: [
             {
               type: "text",
-              text: `Bound variable "${typedResult.variableName}" to field "${typedResult.field}" on node "${typedResult.nodeName}"`,
+              text: `Bound variable "${typedResult.variableName}" to field "${typedResult.field}"${expanded} on node "${typedResult.nodeName}"`,
             },
           ],
         };

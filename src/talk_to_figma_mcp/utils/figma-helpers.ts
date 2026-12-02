@@ -40,8 +40,7 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
     filtered.fills = node.fills.map((fill: any) => {
       const processedFill = { ...fill };
 
-      // Remove boundVariables and imageRef
-      delete processedFill.boundVariables;
+      // Keep boundVariables (variable bindings); remove imageRef
       delete processedFill.imageRef;
 
       // Process gradientStops if present
@@ -70,14 +69,28 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
   if (node.strokes && node.strokes.length > 0) {
     filtered.strokes = node.strokes.map((stroke: any) => {
       const processedStroke = { ...stroke };
-      // Remove boundVariables
-      delete processedStroke.boundVariables;
       // Convert color to hex if present
       if (processedStroke.color) {
         processedStroke.color = rgbaToHex(processedStroke.color);
       }
       return processedStroke;
     });
+  }
+
+  if (node.boundVariables && Object.keys(node.boundVariables).length > 0) {
+    filtered.boundVariables = node.boundVariables;
+  }
+
+  if (node.explicitVariableModes && Object.keys(node.explicitVariableModes).length > 0) {
+    filtered.explicitVariableModes = node.explicitVariableModes;
+  }
+
+  if (node.styles && Object.keys(node.styles).length > 0) {
+    filtered.styles = node.styles;
+  }
+
+  if (node.opacity !== undefined && node.opacity !== 1) {
+    filtered.opacity = node.opacity;
   }
 
   if (node.cornerRadius !== undefined) {
