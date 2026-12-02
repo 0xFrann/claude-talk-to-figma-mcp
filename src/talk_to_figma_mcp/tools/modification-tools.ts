@@ -329,7 +329,8 @@ export function registerModificationTools(server: McpServer): void {
       minWidth: z.coerce.number().nullable().optional().describe("Minimum width (null clears)"),
       maxWidth: z.coerce.number().nullable().optional().describe("Maximum width (null clears)"),
       minHeight: z.coerce.number().nullable().optional().describe("Minimum height (null clears)"),
-      maxHeight: z.coerce.number().nullable().optional().describe("Maximum height (null clears)")
+      maxHeight: z.coerce.number().nullable().optional().describe("Maximum height (null clears)"),
+      clipsContent: coerceBoolean.optional().describe("Clip children to the frame bounds / rounded corners")
     },
     async (args) => {
       try {
@@ -564,20 +565,23 @@ export function registerModificationTools(server: McpServer): void {
       visible: coerceBoolean.optional().describe("Set node visibility (true = visible, false = hidden)"),
       locked: coerceBoolean.optional().describe("Set node lock state (true = locked, false = unlocked)"),
       opacity: z.coerce.number().min(0).max(1).optional().describe("Set node opacity (0 = fully transparent, 1 = fully opaque)"),
+      clipsContent: coerceBoolean.optional().describe("Clip children to the frame/component bounds and rounded corners (frames, components, instances)"),
     },
-    async ({ nodeId, visible, locked, opacity }) => {
+    async ({ nodeId, visible, locked, opacity, clipsContent }) => {
       try {
         const result = await sendCommandToFigma("set_node_properties", {
           nodeId,
           visible,
           locked,
           opacity,
+          clipsContent,
         });
         const typedResult = result as { name: string; visible: boolean; locked: boolean; opacity: number };
         const changes: string[] = [];
         if (visible !== undefined) changes.push(`visible=${typedResult.visible}`);
         if (locked !== undefined) changes.push(`locked=${typedResult.locked}`);
         if (opacity !== undefined) changes.push(`opacity=${typedResult.opacity}`);
+        if (clipsContent !== undefined) changes.push(`clipsContent=${(result as { clipsContent?: boolean }).clipsContent}`);
         return {
           content: [
             {

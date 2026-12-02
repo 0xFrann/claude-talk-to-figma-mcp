@@ -122,7 +122,7 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
   }
 
   // Plugin-provided extras (see readNodeExtras in code.js)
-  for (const key of ["layout", "strokeInfo", "effects", "component"]) {
+  for (const key of ["layout", "strokeInfo", "effects", "component", "clipsContent"]) {
     if (node[key] !== undefined) {
       filtered[key] = node[key];
     }

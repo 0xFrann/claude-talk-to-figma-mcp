@@ -42,7 +42,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
 | `create_rectangle` | Basic shapes | Buttons, backgrounds |
-| `create_frame` | Layout containers | Page sections, cards |
+| `create_frame` | Layout containers; optional `clipsContent` | Page sections, cards |
 | `create_text` | Text elements | Headings, labels |
 | `create_ellipse` | Circles/ovals | Profile pictures, icons |
 | `create_polygon` | Polygon shapes | Custom geometric elements |
@@ -65,9 +65,10 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `rename_node` | Rename node | Organize layers and components |
 | `delete_node` | Delete elements | Clean up designs |
 | `set_corner_radius` | Rounded corners | Modern UI styles |
-| `set_auto_layout` | Flexbox-like layout: direction, padding, spacing, wrap, `counterAxisSpacing`, frame sizing (`primaryAxisSizingMode`/`counterAxisSizingMode`, `layoutSizingHorizontal/Vertical` FIXED\|HUG\|FILL), min/max size | Component spacing, hug-content frames |
+| `set_node_properties` | `visible`, `locked`, `opacity`, `clipsContent` (clip children to frame/component bounds and rounded corners) | Clip a selected segment fill to a rounded border |
+| `set_auto_layout` | Flexbox-like layout: direction, padding, spacing, wrap, `counterAxisSpacing`, frame sizing (`primaryAxisSizingMode`/`counterAxisSizingMode`, `layoutSizingHorizontal/Vertical` FIXED\|HUG\|FILL), min/max size, `clipsContent` | Component spacing, hug-content frames |
 | `set_child_layout` | Child sizing inside an auto layout parent: `layoutSizingHorizontal/Vertical`, `layoutGrow`, `layoutAlign`, `layoutPositioning` (ABSOLUTE), min/max size | Stretch an underline to its label width |
-| `set_stroke_style` | `dashPattern`, `strokeWeight`, per-side weights, `strokeAlign`, cap/join | Dashed wireframe borders, bottom-only borders |
+| `set_stroke_style` | `dashPattern`, `strokeWeight`, per-side weights, `strokeAlign`, cap/join; possibly-mixed values (e.g. `strokeWeight` with per-side weights) are returned as `"mixed"` | Dashed wireframe borders, bottom-only borders |
 | `set_effects` | Shadows/blurs | Visual finishing |
 | `set_effect_style_id` | Apply effect styles | Consistent shadows |
 
