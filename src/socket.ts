@@ -509,7 +509,7 @@ function handleConnection(ws: ServerWebSocket<any>) {
 const server = Bun.serve({
   port: 3055,
   // uncomment this to allow connections in windows wsl
-  // hostname: "0.0.0.0",
+  hostname: "127.0.0.1", // local patch: only this Mac
   fetch(req: Request, server: Server) {
     const url = new URL(req.url);
 
