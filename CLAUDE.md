@@ -15,3 +15,4 @@
 - MCP server: `src/talk_to_figma_mcp` → `dist/talk_to_figma_mcp/server.js` (run by Claude with node).
 - Socket relay: `src/socket.ts` → `dist/socket.js` (needs Bun). The MCP server autostarts it if nothing listens on port 3055 (`FIGMA_SOCKET_AUTOSTART=0` to disable).
 - Figma plugin: `src/claude_mcp_plugin` (no build step; reopen the plugin in Figma to load changes).
+- Plugin autolaunch (macOS): when a command gets "No Figma plugin connected", the MCP server focuses the channel's file (`figma://file/<fileKey>`, else cycles tabs by name), clicks Plugins → Development → Claude Talk to Figma Plugin, waits for it to rejoin and retries once. File per channel is learned from `ping` and stored in `~/.claude-talk-to-figma/files.json`. Needs Accessibility permission for the app running the MCP; `FIGMA_PLUGIN_AUTOLAUNCH=0` to disable. See `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`.

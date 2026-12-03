@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from "uuid";
 import { logger } from "./logger";
 import { serverUrl, defaultPort, WS_URL, reconnectInterval } from "../config/config";
 import { FigmaCommand, FigmaResponse, CommandProgressUpdate, PendingRequest, ProgressMessage } from "../types";
+import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } from "./plugin-autolaunch";
 
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
@@ -200,7 +201,7 @@ export async function joinChannel(channelName: string): Promise<void> {
   }
 
   try {
-    await sendCommandToFigma("join", { channel: channelName });
+    await sendRaw("join", { channel: channelName });
     currentChannel = channelName;
 
     try {
@@ -235,7 +236,67 @@ export function getCurrentChannel(): string | null {
  * @param timeoutMs - Timeout in milliseconds before failing
  * @returns A promise that resolves with the Figma response
  */
-export function sendCommandToFigma(
+export async function sendCommandToFigma(
+  command: FigmaCommand,
+  params: unknown = {},
+  timeoutMs: number = 300000
+): Promise<unknown> {
+  try {
+    const result = await sendRaw(command, params, timeoutMs);
+    if (command === "ping" && currentChannel) rememberFile(currentChannel, result);
+    return result;
+  } catch (error) {
+    if (command === "join" || !currentChannel || !isPluginMissingError(error) || !autolaunchEnabled()) {
+      throw error;
+    }
+    await ensurePlugin(currentChannel, error as Error);
+    const result = await sendRaw(command, params, timeoutMs);
+    if (command === "ping") rememberFile(currentChannel, result);
+    return result;
+  }
+}
+
+// One relaunch at a time; concurrent commands wait on the same attempt.
+let pluginLaunch: Promise<void> | null = null;
+
+/**
+ * The plugin isn't on the channel (e.g. Figma restarted overnight): open it in
+ * the right file and wait until it answers a ping on this channel.
+ */
+function ensurePlugin(channel: string, original: Error): Promise<void> {
+  if (!pluginLaunch) {
+    pluginLaunch = (async () => {
+      let summary: string;
+      try {
+        summary = await launchPlugin(channel);
+      } catch (e) {
+        throw new Error(
+          `${original.message}. Tried to reopen the Figma plugin automatically but failed: ` +
+            `${e instanceof Error ? e.message : String(e)}. Open the plugin in Figma manually.`
+        );
+      }
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          rememberFile(channel, await sendRaw("ping", {}, 5000));
+          logger.info(`Plugin autolaunch: plugin is back on channel ${channel}`);
+          return;
+        } catch {
+          // not yet
+        }
+      }
+      throw new Error(
+        `${original.message}. Reopened the Figma plugin (${summary}) but it did not join channel ` +
+          `"${channel}" within 30s — it may be on a different channel or file. Check the plugin in Figma.`
+      );
+    })().finally(() => {
+      pluginLaunch = null;
+    });
+  }
+  return pluginLaunch;
+}
+
+function sendRaw(
   command: FigmaCommand,
   params: unknown = {},
   timeoutMs: number = 300000

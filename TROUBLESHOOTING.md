@@ -24,6 +24,20 @@ Guide to resolving the most common errors.
 2. Select `manifest.json` from the `src/claude_mcp_plugin/` folder
 3. Restart Figma if necessary
 
+### "No Figma plugin connected to this channel"
+
+Figma doesn't reopen plugins after it restarts (e.g. macOS installed an update and rebooted overnight).
+
+On macOS the MCP server reopens the plugin by itself: it focuses the file that belongs to the channel (remembered in `~/.claude-talk-to-figma/files.json` after the first successful connection), runs **Plugins → Development → Claude Talk to Figma Plugin**, waits for it to rejoin the channel and retries the command once.
+
+If that fails:
+- Give the app that runs Claude (Terminal, Orca, Claude Desktop…) Accessibility permission: System Settings → Privacy & Security → Accessibility.
+- The Mac must be logged in; the screen can't be at the login window.
+- Make sure the file is still open in a Figma tab, or that Figma can open it from its link.
+- Disable with `FIGMA_PLUGIN_AUTOLAUNCH=0`. If your plugin has a different name in the Development menu, set `FIGMA_PLUGIN_MENU_NAME`.
+
+To prevent overnight reboots: System Settings → General → Software Update → Automatic Updates → turn off "Install macOS updates".
+
 ### "MCP not available"
 
 **Claude Desktop:**

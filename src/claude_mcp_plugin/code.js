@@ -189,7 +189,9 @@ async function getNodeByIdSafe(nodeId) {
 async function handleCommand(command, params) {
   switch (command) {
     case "ping":
-      return { status: "ok" };
+      // fileKey/fileName let the MCP server reopen the plugin in the right tab
+      // after Figma restarts (see plugin-autolaunch.ts).
+      return { status: "ok", fileKey: figma.fileKey || null, fileName: figma.root.name };
     case "get_document_info":
       return await getDocumentInfo();
     case "get_selection":
