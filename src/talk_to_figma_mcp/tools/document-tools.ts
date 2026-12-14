@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sendCommandToFigma, joinChannel } from "../utils/websocket.js";
-import { filterFigmaNode } from "../utils/figma-helpers.js";
+import { sendCommandToFigma, joinChannel } from "../utils/websocket";
+import { filterFigmaNode } from "../utils/figma-helpers";
 import { coerceJson } from "../utils/schema-helpers";
 
 /**
@@ -77,7 +77,7 @@ export function registerDocumentTools(server: McpServer): void {
     },
     async ({ nodeId, depth }) => {
       try {
-        const result = await sendCommandToFigma("get_node_info", { nodeId });
+        const result = await sendCommandToFigma("get_node_info", { nodeId, depth: depth ?? 1 });
         const filtered = filterFigmaNode(result, depth ?? 1);
         const coordinateNote = filtered.absoluteBoundingBox && filtered.localPosition
           ? "absoluteBoundingBox contains global coordinates (relative to canvas). localPosition contains local coordinates (relative to parent, use these for move_node)."
@@ -106,6 +106,38 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
+  // Node Children Tool (lightweight, paged)
+  server.tool(
+    "get_node_children",
+    "List the direct children of a node (id, name, type, local x/y, size, visible, childCount) without exporting the subtree. Paged; use it to navigate big pages/sections before get_node_info. Omit nodeId for the current page; \"0:0\" lists the pages.",
+    {
+      nodeId: z.string().optional().describe("Node ID (any node incl. a PAGE). Omit or empty for the current page; \"0:0\" lists the document's pages."),
+      offset: z.number().int().min(0).optional().describe("Index of the first child to return (default 0)"),
+      limit: z.number().int().min(1).max(1000).optional().describe("Max children to return (default 200, max 1000)"),
+    },
+    async ({ nodeId, offset, limit }) => {
+      try {
+        const result = await sendCommandToFigma("get_node_children", {
+          nodeId: nodeId ?? "",
+          offset: offset ?? 0,
+          limit: limit ?? 200,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error getting node children: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
   // Nodes Info Tool
   server.tool(
     "get_nodes_info",
@@ -116,7 +148,7 @@ export function registerDocumentTools(server: McpServer): void {
     },
     async ({ nodeIds, depth }) => {
       try {
-        const results = await sendCommandToFigma('get_nodes_info', { nodeIds }) as any[];
+        const results = await sendCommandToFigma('get_nodes_info', { nodeIds, depth: depth ?? 1 }) as any[];
         return {
           content: [
             {
@@ -231,8 +263,9 @@ export function registerDocumentTools(server: McpServer): void {
     "Scan all text nodes in the selected Figma node",
     {
       nodeId: z.string().describe("ID of the node to scan"),
+      maxResults: z.number().int().min(1).optional().describe("Maximum number of text nodes to return (default 2000). When reached, the result has truncated: true; scan a smaller node to get the rest."),
     },
-    async ({ nodeId }) => {
+    async ({ nodeId, maxResults }) => {
       try {
         // Initial response to indicate we're starting the process
         const initialStatus = {
@@ -244,7 +277,8 @@ export function registerDocumentTools(server: McpServer): void {
         const result = await sendCommandToFigma("scan_text_nodes", {
           nodeId,
           useChunking: true,  // Enable chunking on the plugin side
-          chunkSize: 10       // Process 10 nodes at a time
+          chunkSize: 10,      // Process 10 nodes at a time
+          ...(maxResults !== undefined ? { maxResults } : {}),
         });
 
         // If the result indicates chunking was used, format the response accordingly
@@ -260,7 +294,7 @@ export function registerDocumentTools(server: McpServer): void {
           const summaryText = `
           Scan completed:
           - Found ${typedResult.totalNodes} text nodes
-          - Processed in ${typedResult.chunks} chunks
+          - Processed in ${typedResult.chunks} chunks${(result as any).truncated ? `\n          - TRUNCATED at maxResults=${(result as any).maxResults}: scan a smaller node for the rest` : ""}
           `;
 
           return {

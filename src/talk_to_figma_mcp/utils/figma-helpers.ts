@@ -77,6 +77,23 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
     });
   }
 
+  // Flags set by the plugin's lite serializer / pruning
+  if (node.visible === false) {
+    filtered.visible = false;
+  }
+  if (node.childCount !== undefined) {
+    filtered.childCount = node.childCount;
+  }
+  if (node.serializedBy !== undefined) {
+    filtered.serializedBy = node.serializedBy;
+  }
+  if (node.descendantCountExceeds !== undefined) {
+    filtered.descendantCountExceeds = node.descendantCountExceeds;
+  }
+  if (node.truncated !== undefined) {
+    filtered.truncated = node.truncated;
+  }
+
   if (node.boundVariables && Object.keys(node.boundVariables).length > 0) {
     filtered.boundVariables = node.boundVariables;
   }

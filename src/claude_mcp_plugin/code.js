@@ -200,12 +200,14 @@ async function handleCommand(command, params) {
       if (!params || !params.nodeId) {
         throw new Error("Missing nodeId parameter");
       }
-      return await getNodeInfo(params.nodeId);
+      return await getNodeInfo(params.nodeId, params.depth);
     case "get_nodes_info":
       if (!params || !params.nodeIds || !Array.isArray(params.nodeIds)) {
         throw new Error("Missing or invalid nodeIds parameter");
       }
-      return await getNodesInfo(params.nodeIds);
+      return await getNodesInfo(params.nodeIds, params.depth);
+    case "get_node_children":
+      return await getNodeChildren(params);
     case "create_rectangle":
       return await createRectangle(params);
     case "create_frame":
@@ -526,31 +528,205 @@ async function addVariableInfoToExport(node, doc) {
   }
 }
 
-async function getNodeInfo(nodeId) {
+// ── Large-node read protection ──────────────────────────────────────────────
+// exportAsync(JSON_REST_V1) serialises the WHOLE subtree, so depth must be applied
+// here (before serialising), and huge subtrees must not be exported at all.
+const READ_DESCENDANT_LIMIT = 1500; // above this many descendants use the lite serializer
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB: larger replies would drop the websocket
+
+function normalizeDepth(depth) {
+  return typeof depth === "number" && depth >= 0 ? depth : Infinity;
+}
+
+// Count descendants, stopping as soon as the count exceeds `cap` (returns cap + 1).
+function countDescendantsCapped(node, cap) {
+  let count = 0;
+  const stack = [node];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    let kids = null;
+    try { kids = "children" in n ? n.children : null; } catch (e) { kids = null; }
+    if (!kids) continue;
+    for (let i = 0; i < kids.length; i++) {
+      count++;
+      if (count > cap) return cap + 1;
+      stack.push(kids[i]);
+    }
+  }
+  return count;
+}
+
+function childStub(child) {
+  return { id: child.id, name: child.name, type: child.type };
+}
+
+// Prune an exported REST doc to `depth` levels (same shape filterFigmaNode gives deeper levels).
+function pruneExportedDoc(doc, depth, level) {
+  if (!doc || !doc.children) return doc;
+  if (level >= depth) {
+    doc.children = doc.children.filter((c) => c.type !== "VECTOR").map(childStub);
+  } else {
+    doc.children.forEach((c) => pruneExportedDoc(c, depth, level + 1));
+  }
+  return doc;
+}
+
+function liteColor(c, a) {
+  return { r: c.r, g: c.g, b: c.b, a: a };
+}
+
+function litePaint(paint) {
+  const out = { type: paint.type };
+  if (paint.visible === false) out.visible = false;
+  if (paint.opacity !== undefined && paint.opacity !== 1) out.opacity = paint.opacity;
+  if (paint.blendMode) out.blendMode = paint.blendMode;
+  if (paint.type === "SOLID" && paint.color) {
+    out.color = liteColor(paint.color, paint.opacity !== undefined ? paint.opacity : 1);
+  } else if (paint.gradientStops) {
+    out.gradientStops = paint.gradientStops.map((st) => ({
+      color: liteColor(st.color, st.color.a !== undefined ? st.color.a : 1),
+      position: st.position,
+    }));
+  } else if (paint.type === "IMAGE") {
+    if (paint.scaleMode) out.scaleMode = paint.scaleMode;
+  }
+  if (paint.boundVariables && Object.keys(paint.boundVariables).length > 0) {
+    out.boundVariables = paint.boundVariables;
+  }
+  return out;
+}
+
+function liteBox(node) {
+  const b = node.absoluteBoundingBox;
+  if (b) return { x: b.x, y: b.y, width: b.width, height: b.height };
+  const t = node.absoluteTransform;
+  if (t && typeof node.width === "number" && typeof node.height === "number") {
+    return { x: t[0][2], y: t[1][2], width: node.width, height: node.height };
+  }
+  return null;
+}
+
+function liteTextStyle(node) {
+  const fontSize = node.fontSize;
+  const style = {};
+  const fn = node.fontName;
+  if (fn && typeof fn === "object") {
+    style.fontFamily = fn.family;
+    style.fontStyle = fn.style;
+  }
+  style.fontWeight = unmix(node.fontWeight);
+  style.fontSize = unmix(fontSize);
+  style.textAlignHorizontal = unmix(node.textAlignHorizontal);
+  const ls = node.letterSpacing;
+  if (ls && typeof ls === "object") {
+    style.letterSpacing = ls.unit === "PERCENT" && typeof fontSize === "number" ? ls.value * fontSize / 100 : ls.value;
+  }
+  const lh = node.lineHeight;
+  if (lh && typeof lh === "object" && lh.unit !== "AUTO") {
+    style.lineHeightPx = lh.unit === "PERCENT" && typeof fontSize === "number" ? lh.value * fontSize / 100 : lh.value;
+  }
+  return style;
+}
+
+// REST-like document built by hand, walking only `depth` levels. No exportAsync.
+async function liteSerialize(node, depth, level) {
+  const doc = { id: node.id, name: node.name, type: node.type };
+  if (node.visible === false) doc.visible = false;
+  const fills = node.fills;
+  if (Array.isArray(fills) && fills.length > 0) doc.fills = fills.map(litePaint);
+  const strokes = node.strokes;
+  if (Array.isArray(strokes) && strokes.length > 0) doc.strokes = strokes.map(litePaint);
+  if (node.boundVariables && Object.keys(node.boundVariables).length > 0) {
+    doc.boundVariables = node.boundVariables;
+  }
+  if (typeof node.opacity === "number") doc.opacity = node.opacity;
+  if (node.cornerRadius !== undefined && node.cornerRadius !== 0) doc.cornerRadius = unmix(node.cornerRadius);
+  const box = liteBox(node);
+  if (box) doc.absoluteBoundingBox = box;
+  if ("x" in node && "y" in node) doc.localPosition = { x: node.x, y: node.y };
+  if (node.type === "TEXT") {
+    doc.characters = node.characters;
+    doc.style = liteTextStyle(node);
+  }
+  try { Object.assign(doc, readNodeExtras(node)); } catch (e) { /* PAGE/DOCUMENT have no extras */ }
+
+  let kids = null;
+  if (node.type === "PAGE" && typeof node.loadAsync === "function") {
+    try { await node.loadAsync(); } catch (e) { /* ignore */ }
+  }
+  try { kids = "children" in node ? node.children : null; } catch (e) { kids = null; }
+  if (kids) {
+    doc.childCount = kids.length;
+    if (level >= depth) {
+      doc.children = kids.filter((c) => c.type !== "VECTOR").map(childStub);
+    } else {
+      doc.children = [];
+      for (let i = 0; i < kids.length; i++) {
+        if (kids[i].type === "VECTOR") continue;
+        doc.children.push(await liteSerialize(kids[i], depth, level + 1));
+      }
+    }
+  }
+  return doc;
+}
+
+// Read one node as a REST-like doc, depth-limited before serialising.
+async function readNodeDoc(node, depth) {
+  const d = normalizeDepth(depth);
+  const alwaysLite = node.type === "PAGE" || node.type === "DOCUMENT";
+  if (node.type === "PAGE" && typeof node.loadAsync === "function") {
+    try { await node.loadAsync(); } catch (e) { /* ignore */ }
+  }
+  const count = node.type === "DOCUMENT" ? 0 : countDescendantsCapped(node, READ_DESCENDANT_LIMIT);
+  const exceeds = count > READ_DESCENDANT_LIMIT;
+  let doc;
+  if (alwaysLite || exceeds) {
+    doc = await liteSerialize(node, d, 0);
+    doc.serializedBy = "lite";
+    if (exceeds) doc.descendantCountExceeds = READ_DESCENDANT_LIMIT;
+    return doc; // liteSerialize already added localPosition and extras
+  }
+  const response = await node.exportAsync({
+    format: "JSON_REST_V1",
+  });
+  doc = pruneExportedDoc(response.document, d, 0);
+  // Add local coordinates if node supports positioning
+  if ("x" in node && "y" in node) {
+    doc.localPosition = {
+      x: node.x,
+      y: node.y
+    };
+  }
+  Object.assign(doc, readNodeExtras(node));
+  return doc;
+}
+
+// Throw a clear error instead of sending a message the relay would reject (and drop the socket on).
+function guardResponseSize(result, command, target) {
+  const size = JSON.stringify(result).length;
+  if (size > MAX_RESPONSE_BYTES) {
+    const mb = (size / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `Response too large (${mb} MB) for ${command} on ${target}. Use a lower depth, get_node_children (paged), or read child frames by id.`
+    );
+  }
+  return result;
+}
+
+async function getNodeInfo(nodeId, depth) {
   const node = await getNodeByIdSafe(nodeId);
 
   if (!node) {
     throw new Error(`Node not found with ID: ${nodeId}`);
   }
 
-  const response = await node.exportAsync({
-    format: "JSON_REST_V1",
-  });
-
-  // Add local coordinates if node supports positioning
-  if ("x" in node && "y" in node) {
-    response.document.localPosition = {
-      x: node.x,
-      y: node.y
-    };
-  }
-
-  Object.assign(response.document, readNodeExtras(node));
-
-  return await addVariableInfoToExport(node, response.document);
+  const doc = await readNodeDoc(node, depth);
+  const result = await addVariableInfoToExport(node, doc);
+  return guardResponseSize(result, "get_node_info", nodeId);
 }
 
-async function getNodesInfo(nodeIds) {
+async function getNodesInfo(nodeIds, depth) {
+  let responses;
   try {
     // Load all nodes in parallel
     const nodes = await Promise.all(
@@ -560,32 +736,71 @@ async function getNodesInfo(nodeIds) {
     // Filter out any null values (nodes that weren't found)
     const validNodes = nodes.filter((node) => node !== null);
 
-    // Export all valid nodes in parallel
-    const responses = await Promise.all(
+    // Read all valid nodes in parallel
+    responses = await Promise.all(
       validNodes.map(async (node) => {
-        const response = await node.exportAsync({
-          format: "JSON_REST_V1",
-        });
-        const doc = response.document;
-        // Add local coordinates if node supports positioning
-        if ("x" in node && "y" in node) {
-          doc.localPosition = {
-            x: node.x,
-            y: node.y
-          };
-        }
-        Object.assign(doc, readNodeExtras(node));
+        const doc = await readNodeDoc(node, depth);
         return {
           nodeId: node.id,
           document: await addVariableInfoToExport(node, doc),
         };
       })
     );
-
-    return responses;
   } catch (error) {
     throw new Error(`Error getting nodes info: ${error.message}`);
   }
+  return guardResponseSize(responses, "get_nodes_info", nodeIds.join(","));
+}
+
+const CHILDREN_DEFAULT_LIMIT = 200;
+const CHILDREN_MAX_LIMIT = 1000;
+
+function round2(v) {
+  return typeof v === "number" ? Math.round(v * 100) / 100 : undefined;
+}
+
+// Lightweight, paged list of a node's direct children (no export, no recursion).
+async function getNodeChildren(params) {
+  const p = params || {};
+  let node;
+  if (!p.nodeId) {
+    node = figma.currentPage;
+  } else if (p.nodeId === "0:0") {
+    node = figma.root;
+  } else {
+    node = await getNodeByIdSafe(p.nodeId);
+  }
+  if (!node) throw new Error(`Node not found with ID: ${p.nodeId}`);
+  if (node.type === "PAGE" && typeof node.loadAsync === "function") {
+    await node.loadAsync();
+  }
+  const offset = Math.max(0, Math.floor(Number(p.offset)) || 0);
+  let limit = Math.floor(Number(p.limit)) || CHILDREN_DEFAULT_LIMIT;
+  limit = Math.min(Math.max(limit, 1), CHILDREN_MAX_LIMIT);
+  const all = "children" in node && node.children ? node.children : [];
+  const slice = all.slice(offset, offset + limit).map((c) => {
+    const item = { id: c.id, name: c.name, type: c.type };
+    const x = round2(c.x), y = round2(c.y), w = round2(c.width), h = round2(c.height);
+    if (x !== undefined) item.x = x;
+    if (y !== undefined) item.y = y;
+    if (w !== undefined) item.width = w;
+    if (h !== undefined) item.height = h;
+    item.visible = c.visible !== false;
+    let n = 0;
+    try { n = "children" in c && c.children ? c.children.length : 0; } catch (e) { n = 0; }
+    if (n > 0) item.childCount = n;
+    return item;
+  });
+  return {
+    nodeId: node.id,
+    name: node.name,
+    type: node.type,
+    total: all.length,
+    offset: offset,
+    limit: limit,
+    hasMore: offset + slice.length < all.length,
+    children: slice,
+  };
 }
 
 async function createRectangle(params) {
@@ -1852,9 +2067,12 @@ async function cloneNode(params) {
   };
 }
 
+const SCAN_DEFAULT_MAX_RESULTS = 2000;
+
 async function scanTextNodes(params) {
   console.log(`Starting to scan text nodes from node ID: ${params.nodeId}`);
   const { nodeId, useChunking = true, chunkSize = 10, commandId = generateCommandId() } = params || {};
+  const maxResults = typeof (params && params.maxResults) === "number" && params.maxResults > 0 ? Math.floor(params.maxResults) : SCAN_DEFAULT_MAX_RESULTS;
 
   const node = await getNodeByIdSafe(nodeId);
 
@@ -1890,7 +2108,8 @@ async function scanTextNodes(params) {
         null
       );
 
-      await findTextNodes(node, [], 0, textNodes);
+      await findTextNodes(node, [], 0, textNodes, maxResults);
+      const truncatedScan = textNodes.length >= maxResults;
 
       // Send completed progress update
       sendProgressUpdate(
@@ -1904,13 +2123,15 @@ async function scanTextNodes(params) {
         { textNodes }
       );
 
-      return {
+      return guardResponseSize({
         success: true,
         message: `Scanned ${textNodes.length} text nodes.`,
         count: textNodes.length,
+        truncated: truncatedScan,
+        maxResults: maxResults,
         textNodes: textNodes,
         commandId
-      };
+      }, "scan_text_nodes", nodeId);
     } catch (error) {
       console.error("Error scanning text nodes:", error);
 
@@ -1977,8 +2198,9 @@ async function scanTextNodes(params) {
   const allTextNodes = [];
   let processedNodes = 0;
   let chunksProcessed = 0;
+  let scanTruncated = false;
 
-  for (let i = 0; i < totalNodes; i += chunkSize) {
+  for (let i = 0; i < totalNodes && !scanTruncated; i += chunkSize) {
     const chunkEnd = Math.min(i + chunkSize, totalNodes);
     console.log(`Processing chunk ${chunksProcessed + 1}/${totalChunks} (nodes ${i} to ${chunkEnd - 1})`);
 
@@ -2003,6 +2225,10 @@ async function scanTextNodes(params) {
 
     // Process each node in this chunk
     for (const nodeInfo of chunkNodes) {
+      if (allTextNodes.length + chunkTextNodes.length >= maxResults) {
+        scanTruncated = true;
+        break;
+      }
       if (nodeInfo.node.type === "TEXT") {
         try {
           const textNodeInfo = await processTextNode(nodeInfo.node, nodeInfo.parentPath, nodeInfo.depth);
@@ -2064,15 +2290,18 @@ async function scanTextNodes(params) {
     }
   );
 
-  return {
+  return guardResponseSize({
     success: true,
     message: `Chunked scan complete. Found ${allTextNodes.length} text nodes.`,
+    count: allTextNodes.length,
+    truncated: scanTruncated,
+    maxResults: maxResults,
     totalNodes: allTextNodes.length,
     processedNodes: processedNodes,
     chunks: chunksProcessed,
     textNodes: allTextNodes,
     commandId
-  };
+  }, "scan_text_nodes", nodeId);
 }
 
 // Helper function to collect all nodes that need to be processed
@@ -2168,9 +2397,10 @@ function delay(ms) {
 }
 
 // Keep the original findTextNodes for backward compatibility
-async function findTextNodes(node, parentPath = [], depth = 0, textNodes = []) {
-  // Skip invisible nodes
+async function findTextNodes(node, parentPath = [], depth = 0, textNodes = [], maxResults = Infinity) {
+  // Skip invisible nodes; stop once enough results are collected
   if (node.visible === false) return;
+  if (textNodes.length >= maxResults) return;
 
   // Get the path to this node including its name
   const nodePath = [...parentPath, node.name || `Unnamed ${node.type}`];
@@ -2240,7 +2470,8 @@ async function findTextNodes(node, parentPath = [], depth = 0, textNodes = []) {
   // Recursively process children of container nodes
   if ("children" in node) {
     for (const child of node.children) {
-      await findTextNodes(child, nodePath, depth + 1, textNodes);
+      if (textNodes.length >= maxResults) break;
+      await findTextNodes(child, nodePath, depth + 1, textNodes, maxResults);
     }
   }
 }
