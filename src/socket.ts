@@ -384,7 +384,7 @@ function handleResponseFromPlugin(data: any, channelName: string): void {
 
 // ─── Cleanup ───────────────────────────────────────────────────────────────
 
-function cleanupClient(ws: ServerWebSocket<any>, clientChannels: string[] = []): void {
+function cleanupClient(ws: ServerWebSocket<any>, clientChannels: string[] = [], closeReason: string = ""): void {
   const isPlugin = pluginClients.has(ws);
 
   // If the disconnecting client is the plugin, flush the in-flight command
@@ -414,7 +414,7 @@ function cleanupClient(ws: ServerWebSocket<any>, clientChannels: string[] = []):
           try {
             entry.ws.send(JSON.stringify({
               type: "broadcast",
-              message: { id: requestId, error: "Figma plugin disconnected while processing command" },
+              message: { id: requestId, error: "Figma plugin disconnected while processing command" + (/too big/i.test(closeReason) ? " (message too big)" : "") },
               sender: "User",
               channel: channelName,
             }));
@@ -575,6 +575,9 @@ const server = Bun.serve({
     });
   },
   websocket: {
+    // Backstop: Bun's default (16 MB) closes the plugin socket (Code 1006, "Received too big message").
+    // The plugin itself refuses to send replies above 8 MB.
+    maxPayloadLength: 64 * 1024 * 1024,
     open: handleConnection,
     message(ws: ServerWebSocket<any>, message: string | Buffer) {
       try {
@@ -863,7 +866,7 @@ const server = Bun.serve({
       });
 
       // Clean up queue & routing state for this client
-      cleanupClient(ws, clientChannels);
+      cleanupClient(ws, clientChannels, reason);
 
       // Clean up session deduplication entry (only if this ws is the current holder)
       if (ws.data?.sessionId) {
