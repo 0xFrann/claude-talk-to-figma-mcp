@@ -11,7 +11,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `get_document_info` | Document analysis | Get project overview |
 | `get_selection` | Current selection | What is currently selected |
 | `get_node_info` | Element details (incl. `boundVariables` with variable names, `explicitVariableModes`, `styles`) | Inspect a specific component, verify token bindings |
-| `get_nodes_info` | Multiple elements info | Batch inspection |
+| `get_node_children` | Lightweight paged list of a node's direct children (`id`, `name`, `type`, local `x`/`y`, size, `visible`, `childCount`). `nodeId` any node incl. a page; omit for the current page, `0:0` lists pages; `offset`, `limit` (default 200, max 1000). No export, no recursion | Navigate big pages/sections before reading them |
+| `get_nodes_info` | Multiple elements info (also depth-limited) | Batch inspection |
 | `scan_text_nodes` | Find all text nodes | Text audit and update |
 | `get_styles` | Document styles; text styles include `lineHeight`, `letterSpacing`, `paragraphSpacing`, `fontName` and named `boundVariables` | Color and text style audit |
 | `join_channel` | Connect to Figma | Establish communication |
@@ -146,6 +147,9 @@ Figma uses two coordinate systems:
 
 **When to use which:**
 - `get_node_info` also returns `layout` (auto layout, padding, spacing, sizing, grow/align, min/max), `strokeInfo` (weights incl. per-side, align, `dashPattern`), `effects` and `component` (property definitions / references) when the node has them
+- `depth` (default 1) of `get_node_info` / `get_nodes_info` now limits the work in the plugin: children beyond `depth` are `{id,name,type}` stubs and are never exported. Above 1500 descendants (and always for pages) the plugin skips `exportAsync` and builds a lighter doc (`serializedBy: "lite"`, `descendantCountExceeds`, `childCount`)
+- Replies above 8 MB (`get_node_info`, `get_nodes_info`, `scan_text_nodes`) fail with a clear `Response too large` error instead of dropping the plugin connection; use a lower depth or `get_node_children`
+- `scan_text_nodes` takes `maxResults` (default 2000) and returns `truncated: true` when it stops early
 - `get_node_info` returns both `absoluteBoundingBox` (global) and `localPosition` (local)
 - `move_node` expects local coordinates (same as create operations)
 - To move a node to its current position, use `localPosition.x` and `localPosition.y`
