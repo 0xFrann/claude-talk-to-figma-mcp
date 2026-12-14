@@ -102,6 +102,108 @@ describe("plugin: depth applied before serializing", () => {
   });
 });
 
+function chain(h: ReturnType<typeof createHarness>, prefix: string, len: number) {
+  const root = h.mk(`${prefix}:0`, "FRAME", { x: 0, y: 0, width: 1, height: 1 });
+  let cur = root;
+  for (let i = 1; i <= len; i++) {
+    const c = h.mk(`${prefix}:${i}`, "FRAME", { x: 0, y: 0, width: 1, height: 1 });
+    cur.appendChild(c);
+    cur = c;
+  }
+  return root;
+}
+
+function countNodes(doc: any): number {
+  return 1 + (doc.children || []).reduce((n: number, c: any) => n + (c.fills !== undefined || c.localPosition ? countNodes(c) : 0), 0);
+}
+
+describe("plugin: node budget enforced during the walk", () => {
+  it("lite path with depth 50 stops at the budget with stubs and truncated flag", async () => {
+    const h = createHarness();
+    // 100 branches x 30 deep = 3000 nodes > budget 2000 and > limit 1500
+    const root = h.mk("9:0", "FRAME", { x: 0, y: 0, width: 1, height: 1 });
+    for (let b = 0; b < 100; b++) {
+      let cur: any = root;
+      for (let d = 0; d < 30; d++) {
+        const c = h.mk(`9:${b}-${d}`, "FRAME", { x: 0, y: 0, width: 1, height: 1 });
+        cur.appendChild(c);
+        cur = c;
+      }
+    }
+    const doc = await h.run("get_node_info", { nodeId: "9:0", depth: 50 });
+    expect(doc.serializedBy).toBe("lite");
+    expect(doc.truncated).toBe(true);
+    expect(doc.truncatedReason).toMatch(/node budget 2000 reached; use get_node_children/);
+    let full = 0, stubs = 0;
+    const walk = (d: any) => {
+      if (d.localPosition) full++; else stubs++;
+      (d.children || []).forEach(walk);
+    };
+    walk(doc);
+    expect(full).toBe(2000);
+    expect(stubs).toBeGreaterThan(0);
+  });
+
+  it("export path prunes with the budget too (never keeps more than the budget)", async () => {
+    const h = createHarness();
+    const root = h.mk("1:1", "FRAME", {});
+    for (let i = 0; i < 1200; i++) root.appendChild(h.mk(`k${i}`, "FRAME", {}));
+    // exported doc has 1 + 1200 + 1200 = 2401 nodes (> budget 2000, descendants of the mock < limit 1500)
+    const kids = Array.from({ length: 1200 }, (_, i) => ({ id: `k${i}`, type: "FRAME", name: "k", children: [{ id: `g${i}`, type: "TEXT", name: "g", fills: [] }], fills: [] }));
+    root.exportAsync = async () => ({ document: { id: "1:1", type: "FRAME", children: kids, fills: [] } });
+    const doc = await h.run("get_node_info", { nodeId: "1:1", depth: 50 });
+    expect(doc.serializedBy).toBeUndefined();
+    expect(doc.truncated).toBe(true);
+    expect(doc.truncatedReason).toMatch(/node budget 2000/);
+    const kept = (d: any): number => 1 + (d.children || []).reduce((n: number, c: any) => n + (c.fills !== undefined ? kept(c) : 0), 0);
+    expect(kept(doc)).toBe(2000);
+  });
+
+  it("budget is shared across get_nodes_info (export path)", async () => {
+    const h = createHarness();
+    const mk = (id: string) => {
+      const n = h.mk(`${id}:0`, "FRAME", {});
+      n.exportAsync = async () => ({ document: { id: `${id}:0`, type: "FRAME", fills: [], children: Array.from({ length: 1200 }, (_, i) => ({ id: `${id}${i}`, type: "FRAME", name: "x", fills: [] })) } });
+    };
+    mk("a"); mk("b");
+    const res = await h.run("get_nodes_info", { nodeIds: ["a:0", "b:0"], depth: 5 });
+    const full = res.reduce((n: number, r: any) => n + 1 + r.document.children.filter((c: any) => c.fills !== undefined).length, 0);
+    expect(full).toBe(2000); // 2 roots + 1998 children across both
+    expect(res.some((r: any) => r.document.truncated)).toBe(true);
+  });
+
+  it("budget is shared across lite reads in one get_nodes_info", async () => {
+    const h = createHarness();
+    const mkBig = (p: string) => {
+      const r = h.mk(`${p}:0`, "FRAME", { x: 0, y: 0, width: 1, height: 1 });
+      for (let i = 0; i < 1600; i++) r.appendChild(h.mk(`${p}:${i + 1}`, "FRAME", { x: 0, y: 0, width: 1, height: 1 }));
+      return r;
+    };
+    mkBig("p"); mkBig("q");
+    const res = await h.run("get_nodes_info", { nodeIds: ["p:0", "q:0"], depth: 3 });
+    const full = res.reduce((n: number, r: any) => n + 1 + r.document.children.filter((c: any) => c.localPosition).length, 0);
+    expect(full).toBe(2000);
+    expect(res.every((r: any) => r.document.truncated || r.document.children.every((c: any) => c.localPosition))).toBe(true);
+    expect(res.some((r: any) => r.document.truncated)).toBe(true);
+  });
+
+  it("descendant counter stops at the cap on a huge tree", async () => {
+    const h = createHarness();
+    const root = h.mk("8:0", "FRAME", {});
+    let touched = 0;
+    const kids: any[] = [];
+    for (let i = 0; i < 5000; i++) kids.push(h.mk(`8:${i + 1}`, "FRAME", {}));
+    kids.forEach((k) => {
+      Object.defineProperty(k, "children", { get() { touched++; return []; }, configurable: true });
+      root.appendChild(k);
+    });
+    root.exportAsync = jest.fn();
+    await h.run("get_node_info", { nodeId: "8:0", depth: 0 });
+    expect(root.exportAsync).not.toHaveBeenCalled();
+    expect(touched).toBeLessThan(1600 + 5000 * 0 + 1); // never walks beyond ~limit
+  });
+});
+
 describe("plugin: response size guard", () => {
   it("throws a clear error above 8 MB instead of returning", async () => {
     const h = createHarness();
@@ -182,6 +284,39 @@ describe("plugin: scan_text_nodes maxResults", () => {
   });
 });
 
+describe("plugin: scan_text_nodes highlight is opt-in", () => {
+  it("does not touch fills or wait by default", async () => {
+    const h = createHarness();
+    const root = h.mk("3:1", "FRAME", {});
+    const writes: any[] = [];
+    for (let i = 0; i < 5; i++) {
+      const t = h.mk(`3:${10 + i}`, "TEXT", { characters: "x", fontSize: 10, fontName: { family: "Inter", style: "Regular" } });
+      let fills: any[] = [{ type: "SOLID", color: { r: 0, g: 0, b: 0 } }];
+      Object.defineProperty(t, "fills", { get: () => fills, set: (v) => { writes.push(v); fills = v; } });
+      root.appendChild(t);
+    }
+    const t0 = Date.now();
+    await h.run("scan_text_nodes", { nodeId: "3:1", useChunking: true, chunkSize: 2 });
+    await h.run("scan_text_nodes", { nodeId: "3:1", useChunking: false });
+    expect(writes).toHaveLength(0);
+    expect(Date.now() - t0).toBeLessThan(100);
+  });
+
+  it("highlight:true changes fills and restores them", async () => {
+    const h = createHarness();
+    const root = h.mk("3:1", "FRAME", {});
+    const t = h.mk("3:2", "TEXT", { characters: "x", fontSize: 10, fontName: { family: "Inter", style: "Regular" } });
+    const orig = [{ type: "SOLID", color: { r: 0, g: 0, b: 0 } }];
+    let fills: any[] = orig;
+    const writes: any[] = [];
+    Object.defineProperty(t, "fills", { get: () => fills, set: (v) => { writes.push(v); fills = v; } });
+    root.appendChild(t);
+    await h.run("scan_text_nodes", { nodeId: "3:1", useChunking: false, highlight: true });
+    expect(writes).toHaveLength(2);
+    expect(fills).toEqual(orig);
+  });
+});
+
 describe("MCP: depth reaches the plugin", () => {
   function makeServer() {
     const server = new McpServer({ name: "t", version: "1" }, { capabilities: { tools: {} } });
@@ -221,6 +356,8 @@ describe("MCP: depth reaches the plugin", () => {
     await call("get_node_children", { nodeId: "1:1", offset: 5, limit: 10 });
     expect(mockSend).toHaveBeenLastCalledWith("get_node_children", { nodeId: "1:1", offset: 5, limit: 10 });
     await call("scan_text_nodes", { nodeId: "1:1", maxResults: 7 });
-    expect(mockSend).toHaveBeenLastCalledWith("scan_text_nodes", expect.objectContaining({ nodeId: "1:1", maxResults: 7 }));
+    expect(mockSend).toHaveBeenLastCalledWith("scan_text_nodes", expect.objectContaining({ nodeId: "1:1", maxResults: 7, highlight: false }));
+    await call("scan_text_nodes", { nodeId: "1:1", highlight: true });
+    expect(mockSend).toHaveBeenLastCalledWith("scan_text_nodes", expect.objectContaining({ highlight: true }));
   });
 });

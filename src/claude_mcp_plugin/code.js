@@ -532,6 +532,7 @@ async function addVariableInfoToExport(node, doc) {
 // exportAsync(JSON_REST_V1) serialises the WHOLE subtree, so depth must be applied
 // here (before serialising), and huge subtrees must not be exported at all.
 const READ_DESCENDANT_LIMIT = 1500; // above this many descendants use the lite serializer
+const READ_NODE_BUDGET = 2000; // max serialized nodes per read call, enforced DURING the walk
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB: larger replies would drop the websocket
 
 function normalizeDepth(depth) {
@@ -561,12 +562,38 @@ function childStub(child) {
 }
 
 // Prune an exported REST doc to `depth` levels (same shape filterFigmaNode gives deeper levels).
-function pruneExportedDoc(doc, depth, level) {
-  if (!doc || !doc.children) return doc;
+// `ctx` = { budget: {left}, truncated }: once the shared budget is spent, remaining children become stubs.
+function pruneExportedDoc(doc, depth, level, ctx) {
+  if (!doc) return doc;
+  if (level === 0) ctx.budget.left--;
+  if (!doc.children) return doc;
   if (level >= depth) {
     doc.children = doc.children.filter((c) => c.type !== "VECTOR").map(childStub);
   } else {
-    doc.children.forEach((c) => pruneExportedDoc(c, depth, level + 1));
+    const kept = [];
+    for (let i = 0; i < doc.children.length; i++) {
+      const c = doc.children[i];
+      if (ctx.budget.left <= 0) {
+        kept.push(childStub(c));
+        ctx.truncated = true;
+        continue;
+      }
+      ctx.budget.left--;
+      kept.push(pruneExportedDoc(c, depth, level + 1, ctx));
+    }
+    doc.children = kept;
+  }
+  return doc;
+}
+
+function newReadCtx(budget) {
+  return { budget: budget || { left: READ_NODE_BUDGET }, truncated: false };
+}
+
+function markTruncated(doc, ctx) {
+  if (ctx.truncated) {
+    doc.truncated = true;
+    doc.truncatedReason = `node budget ${READ_NODE_BUDGET} reached; use get_node_children or read child frames by id`;
   }
   return doc;
 }
@@ -629,7 +656,7 @@ function liteTextStyle(node) {
 }
 
 // REST-like document built by hand, walking only `depth` levels. No exportAsync.
-async function liteSerialize(node, depth, level) {
+async function liteSerialize(node, depth, level, ctx) {
   const doc = { id: node.id, name: node.name, type: node.type };
   if (node.visible === false) doc.visible = false;
   const fills = node.fills;
@@ -663,7 +690,18 @@ async function liteSerialize(node, depth, level) {
       doc.children = [];
       for (let i = 0; i < kids.length; i++) {
         if (kids[i].type === "VECTOR") continue;
-        doc.children.push(await liteSerialize(kids[i], depth, level + 1));
+        if (ctx.budget.left <= 0) {
+          // Budget spent: stub only (no serialization, no recursion)
+          const stub = childStub(kids[i]);
+          try {
+            if ("children" in kids[i] && kids[i].children) stub.childCount = kids[i].children.length;
+          } catch (e) { /* unloaded page */ }
+          doc.children.push(stub);
+          ctx.truncated = true;
+          continue;
+        }
+        ctx.budget.left--;
+        doc.children.push(await liteSerialize(kids[i], depth, level + 1, ctx));
       }
     }
   }
@@ -671,7 +709,8 @@ async function liteSerialize(node, depth, level) {
 }
 
 // Read one node as a REST-like doc, depth-limited before serialising.
-async function readNodeDoc(node, depth) {
+async function readNodeDoc(node, depth, budget) {
+  const ctx = newReadCtx(budget);
   const d = normalizeDepth(depth);
   const alwaysLite = node.type === "PAGE" || node.type === "DOCUMENT";
   if (node.type === "PAGE" && typeof node.loadAsync === "function") {
@@ -681,15 +720,16 @@ async function readNodeDoc(node, depth) {
   const exceeds = count > READ_DESCENDANT_LIMIT;
   let doc;
   if (alwaysLite || exceeds) {
-    doc = await liteSerialize(node, d, 0);
+    ctx.budget.left--; // the root itself
+    doc = await liteSerialize(node, d, 0, ctx);
     doc.serializedBy = "lite";
     if (exceeds) doc.descendantCountExceeds = READ_DESCENDANT_LIMIT;
-    return doc; // liteSerialize already added localPosition and extras
+    return markTruncated(doc, ctx); // liteSerialize already added localPosition and extras
   }
   const response = await node.exportAsync({
     format: "JSON_REST_V1",
   });
-  doc = pruneExportedDoc(response.document, d, 0);
+  doc = pruneExportedDoc(response.document, d, 0, ctx);
   // Add local coordinates if node supports positioning
   if ("x" in node && "y" in node) {
     doc.localPosition = {
@@ -698,7 +738,7 @@ async function readNodeDoc(node, depth) {
     };
   }
   Object.assign(doc, readNodeExtras(node));
-  return doc;
+  return markTruncated(doc, ctx);
 }
 
 // Throw a clear error instead of sending a message the relay would reject (and drop the socket on).
@@ -736,10 +776,11 @@ async function getNodesInfo(nodeIds, depth) {
     // Filter out any null values (nodes that weren't found)
     const validNodes = nodes.filter((node) => node !== null);
 
-    // Read all valid nodes in parallel
+    // Read all valid nodes in parallel, sharing one node budget
+    const budget = { left: READ_NODE_BUDGET };
     responses = await Promise.all(
       validNodes.map(async (node) => {
-        const doc = await readNodeDoc(node, depth);
+        const doc = await readNodeDoc(node, depth, budget);
         return {
           nodeId: node.id,
           document: await addVariableInfoToExport(node, doc),
@@ -2069,9 +2110,33 @@ async function cloneNode(params) {
 
 const SCAN_DEFAULT_MAX_RESULTS = 2000;
 
+// Opt-in visual feedback (scan_text_nodes highlight:true). Temporarily edits fills and
+// always restores them, even if the wait or something else throws.
+async function highlightTextNode(node, ms) {
+  let originalFills;
+  try {
+    originalFills = JSON.parse(JSON.stringify(node.fills));
+  } catch (err) {
+    return;
+  }
+  try {
+    node.fills = [{ type: "SOLID", color: { r: 1, g: 0.5, b: 0 }, opacity: 0.3 }];
+    await delay(ms);
+  } catch (err) {
+    console.error("Error highlighting text node:", err);
+  } finally {
+    try {
+      node.fills = originalFills;
+    } catch (err) {
+      console.error("Error resetting fills:", err);
+    }
+  }
+}
+
 async function scanTextNodes(params) {
   console.log(`Starting to scan text nodes from node ID: ${params.nodeId}`);
   const { nodeId, useChunking = true, chunkSize = 10, commandId = generateCommandId() } = params || {};
+  const highlight = !!(params && params.highlight);
   const maxResults = typeof (params && params.maxResults) === "number" && params.maxResults > 0 ? Math.floor(params.maxResults) : SCAN_DEFAULT_MAX_RESULTS;
 
   const node = await getNodeByIdSafe(nodeId);
@@ -2108,7 +2173,7 @@ async function scanTextNodes(params) {
         null
       );
 
-      await findTextNodes(node, [], 0, textNodes, maxResults);
+      await findTextNodes(node, [], 0, textNodes, maxResults, highlight);
       const truncatedScan = textNodes.length >= maxResults;
 
       // Send completed progress update
@@ -2231,7 +2296,7 @@ async function scanTextNodes(params) {
       }
       if (nodeInfo.node.type === "TEXT") {
         try {
-          const textNodeInfo = await processTextNode(nodeInfo.node, nodeInfo.parentPath, nodeInfo.depth);
+          const textNodeInfo = await processTextNode(nodeInfo.node, nodeInfo.parentPath, nodeInfo.depth, highlight);
           if (textNodeInfo) {
             chunkTextNodes.push(textNodeInfo);
           }
@@ -2242,7 +2307,7 @@ async function scanTextNodes(params) {
       }
 
       // Brief delay to allow UI updates and prevent freezing
-      await delay(5);
+      if (highlight) await delay(5);
     }
 
     // Add results from this chunk
@@ -2270,7 +2335,7 @@ async function scanTextNodes(params) {
 
     // Small delay between chunks to prevent UI freezing
     if (i + chunkSize < totalNodes) {
-      await delay(50);
+      if (highlight) await delay(50);
     }
   }
 
@@ -2328,7 +2393,7 @@ async function collectNodesToProcess(node, parentPath = [], depth = 0, nodesToPr
 }
 
 // Process a single text node
-async function processTextNode(node, parentPath, depth) {
+async function processTextNode(node, parentPath, depth, highlight) {
   if (node.type !== "TEXT") return null;
 
   try {
@@ -2360,29 +2425,7 @@ async function processTextNode(node, parentPath, depth) {
       depth: depth,
     };
 
-    // Highlight the node briefly (optional visual feedback)
-    try {
-      const originalFills = JSON.parse(JSON.stringify(node.fills));
-      node.fills = [
-        {
-          type: "SOLID",
-          color: { r: 1, g: 0.5, b: 0 },
-          opacity: 0.3,
-        },
-      ];
-
-      // Brief delay for the highlight to be visible
-      await delay(100);
-
-      try {
-        node.fills = originalFills;
-      } catch (err) {
-        console.error("Error resetting fills:", err);
-      }
-    } catch (highlightErr) {
-      console.error("Error highlighting text node:", highlightErr);
-      // Continue anyway, highlighting is just visual feedback
-    }
+    if (highlight) await highlightTextNode(node, 100);
 
     return safeTextNode;
   } catch (nodeErr) {
@@ -2397,7 +2440,7 @@ function delay(ms) {
 }
 
 // Keep the original findTextNodes for backward compatibility
-async function findTextNodes(node, parentPath = [], depth = 0, textNodes = [], maxResults = Infinity) {
+async function findTextNodes(node, parentPath = [], depth = 0, textNodes = [], maxResults = Infinity, highlight = false) {
   // Skip invisible nodes; stop once enough results are collected
   if (node.visible === false) return;
   if (textNodes.length >= maxResults) return;
@@ -2435,30 +2478,7 @@ async function findTextNodes(node, parentPath = [], depth = 0, textNodes = [], m
         depth: depth,
       };
 
-      // Only highlight the node if it's not being done via API
-      try {
-        // Safe way to create a temporary highlight without causing serialization issues
-        const originalFills = JSON.parse(JSON.stringify(node.fills));
-        node.fills = [
-          {
-            type: "SOLID",
-            color: { r: 1, g: 0.5, b: 0 },
-            opacity: 0.3,
-          },
-        ];
-
-        // Promise-based delay instead of setTimeout
-        await delay(500);
-
-        try {
-          node.fills = originalFills;
-        } catch (err) {
-          console.error("Error resetting fills:", err);
-        }
-      } catch (highlightErr) {
-        console.error("Error highlighting text node:", highlightErr);
-        // Continue anyway, highlighting is just visual feedback
-      }
+      if (highlight) await highlightTextNode(node, 500);
 
       textNodes.push(safeTextNode);
     } catch (nodeErr) {
@@ -2471,7 +2491,7 @@ async function findTextNodes(node, parentPath = [], depth = 0, textNodes = [], m
   if ("children" in node) {
     for (const child of node.children) {
       if (textNodes.length >= maxResults) break;
-      await findTextNodes(child, nodePath, depth + 1, textNodes, maxResults);
+      await findTextNodes(child, nodePath, depth + 1, textNodes, maxResults, highlight);
     }
   }
 }

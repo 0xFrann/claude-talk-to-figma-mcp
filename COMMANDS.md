@@ -149,6 +149,8 @@ Figma uses two coordinate systems:
 - `get_node_info` also returns `layout` (auto layout, padding, spacing, sizing, grow/align, min/max), `strokeInfo` (weights incl. per-side, align, `dashPattern`), `effects` and `component` (property definitions / references) when the node has them
 - `depth` (default 1) of `get_node_info` / `get_nodes_info` now limits the work in the plugin: children beyond `depth` are `{id,name,type}` stubs and are never exported. Above 1500 descendants (and always for pages) the plugin skips `exportAsync` and builds a lighter doc (`serializedBy: "lite"`, `descendantCountExceeds`, `childCount`)
 - Replies above 8 MB (`get_node_info`, `get_nodes_info`, `scan_text_nodes`) fail with a clear `Response too large` error instead of dropping the plugin connection; use a lower depth or `get_node_children`
+- Reads serialize at most 2000 nodes per call (shared across `get_nodes_info`); beyond that children are stubs and the result has `truncated: true` and `truncatedReason`
+- `scan_text_nodes` no longer highlights nodes by default; `highlight: true` temporarily changes fills (and is slow)
 - `scan_text_nodes` takes `maxResults` (default 2000) and returns `truncated: true` when it stops early
 - `get_node_info` returns both `absoluteBoundingBox` (global) and `localPosition` (local)
 - `move_node` expects local coordinates (same as create operations)

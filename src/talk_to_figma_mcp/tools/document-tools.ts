@@ -264,8 +264,9 @@ export function registerDocumentTools(server: McpServer): void {
     {
       nodeId: z.string().describe("ID of the node to scan"),
       maxResults: z.number().int().min(1).optional().describe("Maximum number of text nodes to return (default 2000). When reached, the result has truncated: true; scan a smaller node to get the rest."),
+      highlight: z.boolean().optional().describe("Default false. When true, each text node is briefly highlighted orange, which TEMPORARILY CHANGES ITS FILLS (restored afterwards), adds undo history and makes the scan much slower. Leave off unless you need the visual feedback."),
     },
-    async ({ nodeId, maxResults }) => {
+    async ({ nodeId, maxResults, highlight }) => {
       try {
         // Initial response to indicate we're starting the process
         const initialStatus = {
@@ -279,6 +280,7 @@ export function registerDocumentTools(server: McpServer): void {
           useChunking: true,  // Enable chunking on the plugin side
           chunkSize: 10,      // Process 10 nodes at a time
           ...(maxResults !== undefined ? { maxResults } : {}),
+          highlight: highlight === true,
         });
 
         // If the result indicates chunking was used, format the response accordingly
