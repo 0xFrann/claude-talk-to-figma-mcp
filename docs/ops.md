@@ -39,7 +39,7 @@ Use `all` the same way if someone ever moves the checkout by hand and `deploy` r
    Reviewed-By-Session: orca_session_id:<uuid>
    ```
 
-   If something is wrong, the first line is `Review NOT OK <head sha>`. The last review of each session is the one that counts, and one NOT OK blocks the merge until that session says OK. A new push makes every review stale: it has to be repeated for the new head.
+   If something is wrong, the first line is `Review NOT OK <head sha>`. The last review of each session is the one that counts, and one NOT OK blocks the merge until that session says OK. A NOT OK without its session can't be lifted by another review: edit the comment to add the session, or delete it. A new push makes every review stale: it has to be repeated for the new head.
 5. **Merge**: the author runs `node scripts/pr-merge.mjs <n>`. It refuses (exit 2) unless the rules below hold, then squash-merges with `--match-head-commit` and writes the trailers.
 6. **Deploy**: `node scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`. Run it **in the background**: waiting for quiet can take longer than an agent's foreground command is allowed to run. If it exits 2, nothing was restarted and the checkout is where it was: read why, and run it again later. The next merge's deploy also carries this one.
 
@@ -52,7 +52,7 @@ Use `all` the same way if someone ever moves the checkout by hand and `deploy` r
 - `Author-Session:` in the body, a `Review OK <head sha>` from a different session, and no session whose last word on that head is NOT OK. Sessions must be written in full (`orca_session_id:<uuid>`), and only comments and reviews from the repo owner's account count;
 - no commits from upstream (arinspunk), and none of these paths, under their new or old name: `src/socket.ts`, `src/claude_mcp_plugin/ui.html`, `src/talk_to_figma_mcp/utils/websocket.ts`, `src/talk_to_figma_mcp/utils/socket-autostart.ts`, `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`, `src/talk_to_figma_mcp/relaunch-plugin.ts`, `.github/**`, `package.json`, `scripts/check-plugin.mjs`, `scripts/pr-merge.mjs`, `scripts/figma-restart.mjs`, `docs/ops.md`.
 
-The last point needs Franco: he comments `franco-ok <head sha>` on the PR (or merges himself). It is tied to that commit, so a push after it needs a new one. A `franco-ok` label alone does nothing. Using `--force` on a restart also needs him.
+The last point needs Franco: he writes a comment on the PR that says exactly `franco-ok <full head sha>` (or merges himself). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. Using `--force` on a restart also needs him.
 
 By convention, not checked by any script: a PR that changes `code.js` says in its body whether it was checked live in Figma, and if it was not, its deploy waits until Franco is around.
 
@@ -84,9 +84,13 @@ After every build it starts the MCP server and asks it for its tools, so a build
 
 **Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. Before that second restart it gives commands in flight up to 60 s to finish, not the full quiet wait, because what is running is the broken version. Then it records a `rollback-*` tag and exits 1.
 
-**The commit stays on `main`**, so `deploy` refuses from then on, also for later merges, until a later commit has the trailer `Fixes-Rollback: rollback-YYYYMMDD-N`. Put that line in the body of the PR that fixes or reverts it: `pr-merge.mjs` copies it to the merge commit (if Franco merges by hand, it has to be in a commit message). If the cause was not the commit (Figma was being closed, the disk was full), `--retry rollback-YYYYMMDD-N` deploys it again.
+**The commit stays on `main`**, so `deploy` refuses from then on, also for later merges, until a later commit says `Fixes-Rollback: rollback-YYYYMMDD-N`. Put that line in the body of the PR that fixes or reverts it: `pr-merge.mjs` copies it to the merge commit. If Franco merges by hand, it has to be in a commit message, on a line of its own, anywhere in the message.
 
-**An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, or finishes the rollback if it was in the middle of one.
+If the cause was not the commit (Figma was being closed, the disk was full), `--retry rollback-YYYYMMDD-N` deploys it again. A retry that fails too leaves another `rollback-*` tag, and each one has to be closed: one PR can carry several `Fixes-Rollback` lines, and `--retry` can be repeated. When `deploy` refuses, it prints the lines and the options that are missing.
+
+**An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, and restarts again what the interrupted one had restarted, even if `main` reverted that change since. If it was in the middle of a rollback, it finishes the rollback.
+
+**Exit codes.** 2: refused, nothing was restarted. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
 
 ## The record
 

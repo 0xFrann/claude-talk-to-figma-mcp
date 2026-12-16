@@ -14,7 +14,7 @@ Merges only when:
   - the repo owner's account commented "Review OK <head sha>" with "Reviewed-By-Session: orca_session_id:<uuid>"
     from another session, and no session's last review of that head is "Review NOT OK <head sha>";
   - it brings no upstream commits and touches no path that needs Franco, unless the owner's account
-    commented "franco-ok <head sha>".
+    wrote a comment that says exactly "franco-ok <full head sha>" and nothing else.
 
 Exit codes: 0 merged (or would merge with --dry-run), 2 refused, 1 failed.`;
 
@@ -92,10 +92,9 @@ const sessionIn = (text, key) => {
   return id && SESSION.test(id) ? id : null;
 };
 
-const lineIn = (text, key) => {
-  const m = (text || "").match(new RegExp(`^${key}:[ \\t]*(\\S+)[ \\t\\r]*$`, "mi"));
-  return m ? m[1] : null;
-};
+const fixedRollbacks = (text) =>
+  [...(text || "").matchAll(/^Fixes-Rollback:[ \t]*(rollback-\d{8}-\d+(?:[ \t,]+rollback-\d{8}-\d+)*)[ \t\r]*$/gim)]
+    .flatMap((m) => m[1].split(/[ \t,]+/));
 
 function ownerNotes(number) {
   const comments = api(`issues/${number}/comments?per_page=100`, ".[] | {login: .user.login, at: .updated_at, body, url: .html_url}");
@@ -122,10 +121,7 @@ function verdictsOn(notes, head) {
 }
 
 function francoOkOn(notes, head) {
-  const note = notes.find(({ body }) => {
-    const m = (body || "").match(/^franco-ok[ \t]+([0-9a-f]{7,40})\b/im);
-    return m && head.startsWith(m[1].toLowerCase());
-  });
+  const note = notes.find(({ body }) => (body || "").trim() === `franco-ok ${head}`);
   return note ? note.url : null;
 }
 
@@ -194,7 +190,9 @@ function main() {
   const oks = verdicts.filter((v) => v.ok);
   const reviewer = oks.find((v) => v.session !== author)?.session;
   for (const v of verdicts.filter((x) => !x.ok)) {
-    problems.push(`${v.session || "a review without a session"} says NOT OK (${v.url}); that session has to review again`);
+    problems.push(v.session
+      ? `${v.session} says NOT OK (${v.url}); that session has to review again`
+      : `a review without a session says NOT OK (${v.url}); another review doesn't lift it: edit it to add its session, or delete it`);
   }
   if (!oks.length) problems.push(`no "Review OK ${short}" from ${OWNER}'s account with a "Reviewed-By-Session: orca_session_id:<uuid>" line for the current head`);
   else if (!reviewer) problems.push("the only review of the current head comes from the author's own session");
@@ -202,11 +200,11 @@ function main() {
   const files = api(`pulls/${pr.number}/files?per_page=100`, ".[] | {now: .filename, before: .previous_filename}");
   if (files.length !== pr.changedFiles) problems.push(`GitHub lists ${files.length} of its ${pr.changedFiles} files, so the protected paths can't be checked`);
   const touched = [...new Set(files.flatMap((f) => [f.now, f.before]).filter((p) => p && NEEDS_FRANCO.some((re) => re.test(p))))];
-  if (touched.length && !francoOk) problems.push(`it touches paths that need Franco (${touched.join(", ")}): he comments "franco-ok ${short}"`);
+  if (touched.length && !francoOk) problems.push(`it touches paths that need Franco (${touched.join(", ")}): he writes a comment with only "franco-ok ${head}"`);
 
   const upstream = upstreamCommits(pr);
   if (upstream === null) problems.push("could not compare the PR with upstream (git fetch failed)");
-  else if (upstream.length && !francoOk) problems.push(`it brings ${upstream.length} upstream commit(s); merges from upstream need Franco: he comments "franco-ok ${short}"`);
+  else if (upstream.length && !francoOk) problems.push(`it brings ${upstream.length} upstream commit(s); merges from upstream need Franco: he writes a comment with only "franco-ok ${head}"`);
 
   if (problems.length) {
     console.error(`Refused to merge #${pr.number} (${pr.url}):\n${problems.map((p) => `  - ${p}`).join("\n")}`);
@@ -214,13 +212,13 @@ function main() {
   }
 
   const checksUrl = checks.find((c) => c.name === REQUIRED_CHECKS[0])?.url;
-  const fixes = lineIn(pr.body, "Fixes-Rollback");
+  const fixes = [...new Set(fixedRollbacks(pr.body))];
   const trailers = [
     `Author-Session: ${author}`,
     `Reviewed-By-Session: ${reviewer}`,
     `Merged-By-Session: ${WHO}`,
     francoOk ? `Franco-OK: ${francoOk}` : null,
-    fixes ? `Fixes-Rollback: ${fixes}` : null,
+    ...fixes.map((tag) => `Fixes-Rollback: ${tag}`),
     checksUrl ? `Checks: ${checksUrl}` : null,
   ].filter(Boolean).join("\n");
   const subject = `${pr.title} (#${pr.number})`;
