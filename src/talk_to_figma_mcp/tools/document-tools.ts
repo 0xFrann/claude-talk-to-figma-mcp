@@ -107,7 +107,6 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
-  // Node Children Tool (lightweight, paged)
   server.tool(
     "get_design_context",
     "Design-to-code context of a frame, component or layer: a tree with the CSS of each layer, tokens as var(--name, fallback) taken from the variables' WEB code syntax, text and effect style names, component names with variant props, icons as SVG and a screenshot. Variables without code syntax are listed in unmapped. Adapt it to the project's own components and styling.",
@@ -161,6 +160,7 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
+  // Node Children Tool (lightweight, paged)
   server.tool(
     "get_node_children",
     "List the direct children of a node (id, name, type, local x/y, size, visible, childCount) without exporting the subtree. Paged; use it to navigate big pages/sections before get_node_info. Omit nodeId for the current page; \"0:0\" lists the pages.",
