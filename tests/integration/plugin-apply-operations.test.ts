@@ -14,7 +14,7 @@ function setup() {
     return rect;
   };
   const frame = h.mk("1:1", "FRAME", {
-    name: "Card", x: 10, y: 20, width: 100, height: 50, fills: red,
+    name: "Card", x: 10, y: 20, width: 100, height: 50, fills: red, locked: false, visible: true,
     resize(this: any, w: number, ht: number) { this.width = w; this.height = ht; },
   });
   h.pageA.appendChild(frame);
@@ -278,5 +278,36 @@ describe("plugin: apply_operations rollback touches only its own changes", () =>
     const operations = [{ command: "resize_node", params: { nodeId: "1:5", width: 30, height: 30 } }, broken];
     await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"rolledBack":true/);
     expect([leaf.x, frame.primaryAxisSizingMode, inner.width]).toEqual([1, "AUTO", 10]);
+  });
+});
+
+describe("plugin: apply_operations snapshot size", () => {
+  it("locks a big frame without saving or loading its children", async () => {
+    const { h, frame } = setup();
+    for (let i = 0; i < 600; i++) frame.appendChild(h.mk(`8:${i}`, "RECTANGLE"));
+    frame.appendChild(h.mk("8:text", "TEXT", { characters: "a", getRangeAllFontNames: () => [{}], getStyledTextSegments: () => [] }));
+    h.figma.loadFontAsync = async () => { throw new Error("missing font"); };
+    const operations = [{ command: "set_node_properties", params: { nodeId: "1:1", locked: true } }, broken];
+    await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"failedAt":1.*"rolledBack":true/);
+    expect(frame.locked).toBe(false);
+  });
+
+  it("restores ancestors after binding a size variable", async () => {
+    const { h, frame } = setup();
+    const child = h.mk("1:5", "FRAME", {
+      width: 10, height: 10, boundVariables: {},
+      resize(this: any, w: number, ht: number) { this.width = w; this.height = ht; },
+      setBoundVariable(this: any, field: string, v: any) {
+        if (v) { this.boundVariables[field] = { id: v.id }; frame.primaryAxisSizingMode = "FIXED"; }
+        else delete this.boundVariables[field];
+      },
+    });
+    frame.appendChild(child);
+    frame.primaryAxisSizingMode = "AUTO";
+    const variable = { id: "v:w", name: "w", resolvedType: "FLOAT" };
+    h.figma.variables = { getVariableByIdAsync: async () => variable };
+    const operations = [{ command: "apply_variable_to_node", params: { nodeId: "1:5", variableId: "v:w", field: "width" } }, broken];
+    await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"failedAt":1.*"rolledBack":true/);
+    expect(frame.primaryAxisSizingMode).toBe("AUTO");
   });
 });
