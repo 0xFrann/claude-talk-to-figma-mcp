@@ -8,6 +8,7 @@ import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } f
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
+let lastJoinedChannel: string | null = null;
 
 // Stable session ID for this MCP process — survives reconnections.
 // Sent in join messages so the server can deduplicate reconnecting agents
@@ -59,6 +60,7 @@ export function connectToFigma(port: number = defaultPort) {
       logger.info('Connected to Figma socket server');
       // Reset channel on new connection
       currentChannel = null;
+      if (lastJoinedChannel) rejoinChannel(lastJoinedChannel);
     });
 
     ws.on("message", (data: any) => {
@@ -206,6 +208,7 @@ export async function joinChannel(channelName: string): Promise<void> {
 
     try {
       await sendCommandToFigma("ping", {}, 12000);
+      lastJoinedChannel = channelName;
       logger.info(`Joined channel: ${channelName}`);
     } catch (verificationError) {
       currentChannel = null;
@@ -219,6 +222,17 @@ export async function joinChannel(channelName: string): Promise<void> {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
+}
+
+function rejoinChannel(channelName: string): void {
+  sendRaw("join", { channel: channelName }, 10000)
+    .then(() => {
+      if (!currentChannel) currentChannel = channelName;
+      logger.info(`Rejoined channel ${channelName} after reconnecting`);
+    })
+    .catch((error) => {
+      logger.warn(`Could not rejoin channel ${channelName}: ${error instanceof Error ? error.message : String(error)}`);
+    });
 }
 
 /**
