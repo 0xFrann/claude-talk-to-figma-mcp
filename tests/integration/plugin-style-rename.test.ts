@@ -1,8 +1,3 @@
-/**
- * Plugin-side tests for renaming in place: set_variable with variableId + name,
- * rename_style and get_style_consumers (CAPABILITY-GAPS: variable-rename,
- * style-rename, style-consumers). The `figma` global is an in-memory fake.
- */
 import { createPluginSandbox } from "../helpers/plugin-sandbox";
 
 describe("variable-rename: set_variable with variableId and a new name", () => {

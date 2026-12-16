@@ -89,10 +89,12 @@ The whole flow, the record and the exact rules are in [docs/ops.md](docs/ops.md)
 
 - `main` is the only long-lived branch. Branch from the current `main` as `<type>/<slug>`, one change per PR.
 - Commit and PR titles: `type(area): what changes` (`feat(styles): rename styles in place`). Types: feat, fix, docs, refactor, chore, ci, test, spike. Areas: the tool area (`styles`, `variables`, `components`, `reads`…), `relay`, `plugin`, `mcp`, `restart`, `ops`, `agents`, `gaps`. CI checks the branch name and the title.
-- Open the PR against `main` of **origin** (`gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main`; without `-R` gh may target upstream). Body in Spanish: what it does, how it was tested (build, jest, what was checked live), and what has to restart after merging. The last line is `Author-Session: <your session id>`.
-- **Another agent session reviews it** and comments `Review OK <head sha>` plus what it checked and `Reviewed-By-Session: <its id>`. A push after the review needs a new one.
-- **The author merges** with `node scripts/pr-merge.mjs <n>` once checks are green and the review is in. It squash-merges and records who wrote, reviewed and merged. It refuses changes to the relay or its protocol (`src/socket.ts`, `utils/websocket.ts`), the autolaunch (`plugin-autolaunch.ts`, `relaunch-plugin.ts`), `.github/`, the merge and restart scripts and `docs/ops.md`, and upstream merges. Those need Franco's `franco-ok` label or his merge.
-- **Then deploy**: `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900`. It restarts only what changed, rolls back if the plugin stops answering, and tags `live-*` or `rollback-*`. If it says deferred, nothing changed: try later.
+- Open the PR against `main` of **origin** (`gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main`; without `-R` gh may target upstream). Body in Spanish: what it does, how it was tested (build, jest, what was checked live), and what has to restart after merging. The last line is `Author-Session: orca_session_id:<uuid>` (the uuid is `$ORCA_AGENT_SESSION_ID`).
+- **Another agent session reviews it** and comments `Review OK <head sha>`, or `Review NOT OK <head sha>`, as shown in [Reviewing a PR](#reviewing-a-pr). A push after the review needs a new one.
+- **The author merges** with `node scripts/pr-merge.mjs <n>` once checks are green and the review is in. It squash-merges and records who wrote, reviewed and merged. It refuses changes to the relay and its protocol (`src/socket.ts`, `utils/websocket.ts`, `utils/socket-autostart.ts`, the plugin's `ui.html`), the autolaunch (`plugin-autolaunch.ts`, `relaunch-plugin.ts`), `.github/`, `package.json`, the merge, restart and plugin check scripts, `docs/ops.md`, and upstream merges. Those need a comment from Franco that says exactly `franco-ok <full head sha>`, or his merge.
+- **Never write that comment yourself**, even if Franco says yes in a chat, never review your own PR under another session id, and never merge around the script. All agents share Franco's GitHub account, so nothing stops you; it is a rule, not a lock.
+- **Then deploy**: `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900`. Run it in the background: it may wait a long time for quiet. It restarts only what changed, goes back to the last good version if the build, the MCP server or the plugin fails, and tags `live-*` or `rollback-*`. Exit 2 means nothing was restarted: read why and try later. The first deploy of a checkout is by hand, with Franco ([docs/ops.md](docs/ops.md)).
+- **After a rollback** the commit is still on `main` and every deploy is refused until a fix or a revert is merged with `Fixes-Rollback: <rollback tag>` in its PR body, one line per rollback that `deploy` lists. If the cause was not the commit, `--retry <rollback tag>` (repeatable) tries it again.
 - A PR that changes `code.js` says whether it was checked live in Figma. If not, its deploy waits until Franco is around.
 - A dispatched worker follows its coordinator: if the task says not to merge, it reports the PR ready and stops.
 - Upstream changes: `git fetch upstream` and bring them in through a PR (Franco merges it). Changes worth sending upstream get the label `upstreamable` and never mix with fork-only files (`AGENTS.md`, `CAPABILITY-GAPS.md`, `docs/ops.md`, `docs/restarting.md`, the restart and merge scripts, `.claude/`).
@@ -104,7 +106,7 @@ Read the diff against this file's conventions, run `bun run build`, `npx jest`, 
 ```
 Review OK <head sha>
 <what you checked; problems found, or none>
-Reviewed-By-Session: <your session id>
+Reviewed-By-Session: orca_session_id:<uuid>
 ```
 
-If something is wrong, comment what and leave no `Review OK`. Don't review your own PR, and don't push to a PR you review.
+If something is wrong, the first line is `Review NOT OK <head sha>`, with the same last line: it blocks the merge until you review again with OK. Don't review your own PR, and don't push to a PR you review.

@@ -1,0 +1,312 @@
+import net from "node:net";
+import { DeployFixture, sleep, until } from "../helpers/deploy-fixture";
+
+jest.setTimeout(90_000);
+
+let f: DeployFixture;
+beforeEach(async () => {
+  f = new DeployFixture();
+  await f.setup();
+});
+afterEach(() => f.teardown());
+
+const broken = (message: string) => f.commit(message, { "src/broken": "x" });
+
+describe("figma-restart deploy", () => {
+  it("restarts a changed relay, checks the plugin and tags live-*", async () => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    await f.plugin();
+    const to = f.relayChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.out).toContain("answers ping");
+    expect(r.code).toBe(0);
+    expect(f.relayPid()).not.toBe(pid);
+    expect(f.deployState()).toMatchObject({ deployed: to, pending: null });
+    expect(f.tagText(f.tags("live")[0])).toMatch(/prs: \[1\][\s\S]*mcp_start: ok[\s\S]*ping: ok/);
+  });
+
+  it("reopens the plugin when only the plugin changed", async () => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    await f.plugin();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n" });
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual(["testchan"]);
+    expect(f.relayPid()).toBe(pid);
+  });
+
+  it("does not cut a command that arrives during the build", async () => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    const agent = await f.agent();
+    f.relayChange();
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--wait", "30");
+    await until("the build", () => f.builds() === 1);
+    const id = agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    f.release();
+    await sleep(3000);
+    expect(f.relayPid()).toBe(pid);
+    plugin.held[0]();
+    await until("the answer", () => agent.results[id]);
+    expect(agent.closeCode).toBeNull();
+    const r = await run.done;
+    expect(r.code).toBe(0);
+    expect(f.relayPid()).not.toBe(pid);
+  });
+
+  it("puts the old build back when the relay never goes quiet after the build", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    const agent = await f.agent();
+    f.relayChange();
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--wait", "2");
+    await until("the build", () => f.builds() === 1);
+    agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    f.release();
+    const r = await run.done;
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("commands are in flight");
+    expect(f.head()).toBe(from);
+    expect(f.relayPid()).toBe(pid);
+    expect(agent.closeCode).toBeNull();
+    expect(f.deployState()).toMatchObject({ deployed: from, pending: null });
+    expect([...f.tags("live"), ...f.tags("rollback")]).toEqual([]);
+  });
+
+  it("keeps a good deploy when no plugin was open, even if files.json remembers one", async () => {
+    f.markDeployed();
+    f.rememberChannel();
+    await f.startRelay();
+    const to = f.relayChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.head()).toBe(to);
+    expect(f.tags("rollback")).toEqual([]);
+    expect(f.tagText(f.tags("live")[0])).toContain("ping: skipped");
+  });
+
+  it("rolls back when a plugin that answered before does not come back", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.comesBack = false;
+    f.relayChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.relayPid()).not.toBe(pid);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/ping: fail[\s\S]*restarted: \[relay\]/);
+  });
+
+  it("does not touch the relay when the build fails", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const pid = await f.startRelay();
+    const agent = await f.agent();
+    f.relayChange();
+    broken("feat(mcp): broken (#3)");
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.relayPid()).toBe(pid);
+    expect(agent.closeCode).toBeNull();
+    expect(f.tagText(f.tags("rollback")[0])).toContain("restarted: []");
+  });
+
+  it("does not try a rolled back commit again until a later commit fixes it", async () => {
+    f.markDeployed();
+    broken("feat(mcp): broken (#3)");
+    expect((await f.run("deploy").done).code).toBe(1);
+    const [tag] = f.tags("rollback");
+    const builds = f.builds();
+
+    f.commit("docs(x): unrelated (#4)", { "README.md": "x" });
+    const refused = await f.run("deploy").done;
+    expect(refused.code).toBe(2);
+    expect(refused.out).toContain(tag);
+    expect(f.builds()).toBe(builds);
+
+    const to = f.commit(`fix(mcp): repair (#5)\n\nFixes-Rollback: ${tag}`, { "src/broken": null });
+    expect((await f.run("deploy").done).code).toBe(0);
+    expect(f.deployState().deployed).toBe(to);
+  });
+
+  it("retries a rolled back commit only with --retry", async () => {
+    f.markDeployed();
+    broken("feat(mcp): broken (#3)");
+    await f.run("deploy").done;
+    const [tag] = f.tags("rollback");
+    const r = await f.run("deploy", "--retry", tag).done;
+    expect(r.code).toBe(1);
+    expect(f.tags("rollback")).toHaveLength(2);
+  });
+
+  it("lets one fix close every rollback after the retries fail too", async () => {
+    f.markDeployed();
+    broken("feat(mcp): broken (#3)");
+    const retry = () => f.tags("rollback").flatMap((tag) => ["--retry", tag]);
+    expect((await f.run("deploy").done).code).toBe(1);
+    expect((await f.run("deploy", ...retry()).done).code).toBe(1);
+    expect((await f.run("deploy", ...retry()).done).code).toBe(1);
+    const tags = f.tags("rollback");
+    expect(tags).toHaveLength(3);
+
+    const builds = f.builds();
+    const refused = await f.run("deploy", "--retry", tags[0]).done;
+    expect(refused.code).toBe(2);
+    expect(refused.out).toContain(`Fixes-Rollback: ${tags[1]}\nFixes-Rollback: ${tags[2]}`);
+    expect(refused.out).toContain(`--retry ${tags[1]} --retry ${tags[2]}`);
+    expect(f.builds()).toBe(builds);
+
+    const lines = tags.map((tag) => `Fixes-Rollback: ${tag}`).join("\n");
+    const to = f.commit(`fix(mcp): repair (#5)\n\n${lines}\n\nText after the lines.`, { "src/broken": null });
+    expect((await f.run("deploy").done).code).toBe(0);
+    expect(f.deployState().deployed).toBe(to);
+  });
+
+  it("restarts what an interrupted deploy had restarted, even if main reverted it since", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const before = f.git(f.live, "show", "HEAD:src/socket.ts");
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.comesBack = false;
+    f.relayChange();
+    const cut = f.run("deploy", "--idle", "1");
+    const changed = await until("the new relay", () => {
+      const now = f.relayPid();
+      return now !== pid && now;
+    });
+    await f.kill(cut);
+    expect(f.relayPid()).toBe(changed);
+    expect(f.deployState().pending).toMatchObject({ step: "deploy", restarted: { relay: true } });
+
+    const to = f.commit("fix(relay): revert (#2)", { "src/socket.ts": `${before}\n` });
+    f.git(f.live, "fetch", "-q", "origin");
+    expect(f.git(f.live, "diff", "--name-only", from, to)).toBe("");
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relayPid()).not.toBe(changed);
+    expect(f.tagText(f.tags("live")[0])).toContain("what: relay");
+  });
+
+  it("finishes a deploy that was interrupted during the build", async () => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    const to = f.relayChange();
+    f.hold();
+    const cut = f.run("deploy", "--idle", "1");
+    await until("the build", () => f.builds() === 1);
+    await f.kill(cut);
+    f.release();
+    expect(f.head()).toBe(to);
+
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.out).toContain("was interrupted");
+    expect(r.code).toBe(0);
+    expect(f.builds()).toBe(2);
+    expect(f.relayPid()).not.toBe(pid);
+    expect(f.tags("live")).toHaveLength(1);
+    expect((await f.run("deploy").done).out).toContain("Nothing to deploy");
+  });
+
+  it("finishes a rollback that was interrupted", async () => {
+    f.markDeployed();
+    const from = f.head();
+    broken("feat(mcp): broken (#3)");
+    f.holdAfterFailure();
+    const cut = f.run("deploy");
+    await until("the rollback's build", () => f.builds() === 2);
+    expect(f.deployState().pending.step).toBe("rollback");
+    await f.kill(cut);
+    f.release();
+    const r = await f.run("deploy").done;
+    expect(r.out).toContain("finishing it");
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.tags("rollback")).toHaveLength(1);
+    expect(f.deployState()).toMatchObject({ deployed: from, pending: null });
+  });
+
+  it("deploys what a hand-made git pull moved without building", async () => {
+    f.markDeployed();
+    const to = f.commit("fix(mcp): change (#6)", { "src/talk_to_figma_mcp/extra.js": "1;\n" });
+    f.git(f.live, "pull", "-q", "--ff-only");
+    expect(f.head()).toBe(to);
+    const r = await f.run("deploy").done;
+    expect(r.code).toBe(0);
+    expect(f.builds()).toBe(1);
+    expect(f.tags("live")).toHaveLength(1);
+  });
+
+  it("rolls back an MCP server that does not start", async () => {
+    f.markDeployed();
+    const from = f.head();
+    f.commit("feat(mcp): throws (#7)", { "src/talk_to_figma_mcp/server.js": 'throw new Error("missing import");\n' });
+    const r = await f.run("deploy").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.tags("live")).toEqual([]);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/does not start.*missing import/);
+  });
+
+  it("treats a relay that does not answer /status as busy", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const sockets: net.Socket[] = [];
+    const hung = net.createServer((s) => { sockets.push(s); s.on("error", () => {}); });
+    await new Promise<void>((r) => hung.listen(f.port, "127.0.0.1", r));
+    try {
+      f.relayChange();
+      const r = await f.run("deploy", "--idle", "1", "--wait", "4").done;
+      expect(r.code).toBe(2);
+      expect(r.out).toContain("does not answer /status");
+      expect(f.head()).toBe(from);
+      expect(f.builds()).toBe(0);
+    } finally {
+      sockets.forEach((s) => s.destroy());
+      await new Promise((r) => hung.close(r));
+    }
+  });
+
+  it("refuses without a completed deploy, and `all` makes the first one", async () => {
+    await f.startRelay();
+    await f.plugin();
+    const refused = await f.run("deploy", "--idle", "1").done;
+    expect(refused.code).toBe(2);
+    expect(refused.out).toContain("figma-restart.mjs all");
+    const all = await f.run("all", "--idle", "1").done;
+    expect(all.code).toBe(0);
+    expect(f.tags("restart")).toHaveLength(1);
+    expect(f.deployState().deployed).toBe(f.head());
+    expect((await f.run("deploy", "--idle", "1").done).out).toContain("Nothing to deploy");
+  });
+});
+
+describe("figma-restart relay", () => {
+  it("does not cut a command that arrives during the build", async () => {
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    const agent = await f.agent();
+    f.hold();
+    const run = f.run("relay", "--idle", "1", "--wait", "2");
+    await until("the build", () => f.builds() === 1);
+    agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    f.release();
+    const r = await run.done;
+    expect(r.code).toBe(2);
+    expect(f.relayPid()).toBe(pid);
+    expect(agent.closeCode).toBeNull();
+  });
+});

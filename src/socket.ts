@@ -505,14 +505,6 @@ function handleConnection(ws: ServerWebSocket<any>) {
   }
 }
 
-// ─── Status ────────────────────────────────────────────────────────────────
-
-/**
- * Who is in each channel. An MCP server (or a relay script) joins with a
- * sessionId, the Figma plugin joins without one, so this is right from the
- * moment of the join (agentCount/pluginCount only count clients that have
- * already sent a command or a response). scripts/figma-restart.mjs reads it.
- */
 function channelMembers() {
   return Array.from(channels.entries()).map(([channel, clients]) => {
     let agents = 0;
@@ -528,8 +520,6 @@ function channelMembers() {
 
 // ─── Server ────────────────────────────────────────────────────────────────
 
-// FIGMA_SOCKET_PORT exists for tests and for a second relay next to the real one;
-// the plugin's manifest only allows ws://localhost:3055.
 const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
 
 const server = Bun.serve({
@@ -918,9 +908,6 @@ const server = Bun.serve({
 logger.info(`Claude to Figma WebSocket server running on port ${server.port}`);
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
 
-// On SIGTERM/SIGINT (scripts/figma-restart.mjs), close every socket with 1012
-// "service restart" so clients log why, then exit. The plugin and the MCP
-// servers reconnect on their own.
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
     logger.info(`${signal}: closing ${stats.activeConnections} connections and stopping the relay`);

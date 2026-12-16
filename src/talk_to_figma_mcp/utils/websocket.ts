@@ -8,8 +8,6 @@ import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } f
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
-// Last channel joined with join_channel. After the relay restarts, the new
-// connection joins it again on its own, so agents don't have to.
 let lastJoinedChannel: string | null = null;
 
 // Stable session ID for this MCP process — survives reconnections.
@@ -226,10 +224,6 @@ export async function joinChannel(channelName: string): Promise<void> {
   }
 }
 
-/**
- * Join the last channel again after a reconnect (relay restart). No ping: the
- * plugin may still be reconnecting, and the first command autolaunches it if not.
- */
 function rejoinChannel(channelName: string): void {
   sendRaw("join", { channel: channelName }, 10000)
     .then(() => {
