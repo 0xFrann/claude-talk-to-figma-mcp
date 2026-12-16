@@ -10,7 +10,7 @@ Several agents can use Figma through one relay at the same time (workers of anot
 node scripts/figma-restart.mjs status          # who is connected, per channel
 ```
 
-The script refuses on its own (exit 2, nothing changed) until the relay has been quiet for `--idle` seconds (default 120), and `--wait <s>` keeps waiting for that up to `<s>` seconds. Use `--force` only when Franco asks for it, and tell the other agents (see [Recovery](#if-a-restart-cut-someone-off)). Changes reach the agents through `deploy` ([ops.md](ops.md)); `relay`, `plugin` and `all` are for restarting the current build.
+The script refuses on its own (exit 2, nothing changed) until it has seen the relay quiet for `--idle` seconds (default 120), and `--wait <s>` keeps waiting for that up to `<s>` seconds. Use `--force` only when Franco asks for it, and tell the other agents (see [Recovery](#if-a-restart-cut-someone-off)). Changes reach the agents through `deploy` ([ops.md](ops.md)); `relay`, `plugin` and `all` are for restarting the current build.
 
 ## What runs where
 
@@ -38,14 +38,15 @@ A tool change usually touches the plugin too (`code.js` handles the command). Wi
 `scripts/figma-restart.mjs <relay|plugin|all|status|deploy>` (`--help` lists the options):
 
 1. Reads `http://127.0.0.1:3055/status`. Relays from 2026-12-16 on report `channels: [{channel, agents, plugins}]` (an MCP server or script joins with a `sessionId`, the plugin without one). Older relays only have `agentCount` (clients that sent a command), which the script uses instead.
-2. Waits until nothing is in flight and the relay's command counter (`stats.queuedCommands`) hasn't moved for `--idle` seconds (default 120), polling every 5 s, for at most `--wait` seconds (default `--idle`). If that doesn't happen, it refuses with exit 2 and changes nothing.
-3. Refuses if the running relay comes from another checkout than `--repo` (so a worktree never takes over the shared relay by accident).
-4. Takes a lock (`~/.claude-talk-to-figma/restart.lock`) so two agents don't restart at once.
-5. `bun run build` in `--repo` (skip with `--no-build`).
-6. `relay`: SIGTERM the relay (it closes every socket with 1012 "Relay restarting"), start `bun run dist/socket.js` detached, wait for `/status`.
-7. `plugin`: note the plugin's `startedAt` (from `ping`), run `dist/talk_to_figma_mcp/relaunch-plugin.js <channel>`, which focuses the channel's Figma file and clicks Plugins → Development → Claude Talk to Figma Plugin (running it again restarts it), then wait until `ping` returns a new `startedAt`.
-8. For every plugin channel: wait up to 45 s until the plugin answers `ping`.
-9. Records a `restart-*` tag when the checkout is on `origin/main` (`deploy` records `live-*` or `rollback-*`; see [ops.md](ops.md)).
+2. Refuses if the running relay comes from another checkout than `--repo` (so a worktree never takes over the shared relay by accident).
+3. Takes a lock (`~/.claude-talk-to-figma/restart.lock`) so two agents don't restart at once.
+4. Waits until nothing is in flight and the relay's command counter (`stats.queuedCommands`) hasn't moved for `--idle` seconds (default 120), for at most `--wait` seconds (default `--idle`). If that doesn't happen, it exits 2 and changes nothing. A relay that has its port open but doesn't answer `/status` counts as busy.
+5. `bun run build` in `--repo` (skip with `--no-build`), then starts the built MCP server once, on a port with no relay, and asks it for its tools.
+6. Sends `ping` to every connected plugin, to know which ones answer and their `startedAt`. Its own pings don't count as activity. Then it looks at the relay again: if a command ran during the build, it goes back to waiting.
+7. `relay`: SIGTERM the relay (it closes every socket with 1012 "Relay restarting"), start `bun run dist/socket.js` detached, wait for `/status`.
+8. `plugin`: run `dist/talk_to_figma_mcp/relaunch-plugin.js <channel>`, which focuses the channel's Figma file and clicks Plugins → Development → Claude Talk to Figma Plugin (running it again restarts it), then wait until `ping` returns a new `startedAt`. With no plugin connected, `plugin` and `all` open it for the channels in `files.json`; `deploy` doesn't open a plugin that was closed.
+9. Waits up to 45 s (`--ping-timeout`) for each plugin that answered in step 6, or that it reopened, to answer `ping`.
+10. Records a `restart-*` tag when the checkout is a clean `main` contained in `origin/main`. `deploy` records `live-*` or `rollback-*`; what it does on failure is in [ops.md](ops.md).
 
 `--dry-run` shows what would happen. `--port` and `FIGMA_SOCKET_PORT` run against a second relay, which is how the script is tested without touching the real one (see below). The plugin's manifest only allows `ws://localhost:3055`, so a relay on another port can't reach the real plugin.
 
@@ -73,13 +74,8 @@ Tell the agents on that channel (or put it in their task) to:
 - Real relay on 3055: the checkout guard refused a worktree, and the busy guard refused while another agent had a command in flight (agentCount 1, one request processing). Minutes later, with agentCount 0, `relay --repo <live checkout> --no-build --wait 60` restarted the live relay with its own code: the real plugin reconnected by itself and answered `ping` on its channel, and the idle MCP servers reconnected (10 connections a few seconds later).
 - Not tested live: `plugin` (it drives the Figma UI and restarts the plugin in the open file). Its parts are the existing autolaunch (used live since 2026-12-03) plus a `startedAt` check.
 
-## How deploy and the idle rule were tested (2026-12-16)
+## How deploy and the idle rule are tested
 
-Against a second relay on port 3155 started from a throwaway clone (origin was a local bare repo, so no tag reached GitHub), with a fake plugin and a fake agent:
+`tests/integration/figma-restart.test.ts` runs the script for real against a second relay: this repo's `src/socket.ts` on a free port, started from a throwaway clone whose origin is a local bare repo, with a fake plugin and a fake agent (`tests/helpers/deploy-fixture.ts`). `HOME` points to the throwaway folder, so it shares no lock, state or port with the live relay. It covers a good deploy, a command that arrives during the build, no plugin open, a broken build, a rolled back commit, an interrupted deploy and rollback, an MCP server that doesn't start, a relay that doesn't answer and the first deploy. `tests/integration/pr-merge.test.ts` runs `pr-merge.mjs` against a fake `gh`.
 
-- A relay change: `deploy --idle 3` fast-forwarded, built, restarted the relay, the plugin answered `ping`, and the script pushed `live-20261216-1`.
-- A fake agent sending a command every 2 s: `deploy --idle 6 --wait 10` refused with exit 2, and the checkout stayed on its commit.
-- The same agent joined but quiet: `deploy` went ahead, and the tag says `agents_at_restart: 1`.
-- A commit that breaks the build: deploy reset to the previous commit, rebuilt, and recorded `rollback-*` with the reason.
-- A plugin that didn't come back after the relay restart: after 45 s without `ping`, deploy reset, rebuilt, restarted the relay again, the plugin answered (`rollback_ping: ok`), and it recorded `rollback-*`.
-- `relay` on its own recorded `restart-*`. `ops-log.mjs` listed all of these in order, with the merge trailers.
+Not covered by tests: reopening the plugin in the real Figma, and the live checkout.
