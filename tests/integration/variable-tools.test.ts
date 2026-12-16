@@ -174,3 +174,30 @@ describe("filterFigmaNode keeps variable bindings (read-bound-variables)", () =>
     expect(out.opacity).toBe(0.45);
   });
 });
+
+describe("rename_style / get_style_consumers tools", () => {
+  it("rename_style forwards id and name and reports both names", async () => {
+    const { call, mockSend, schemas } = makeServer();
+    mockSend.mockResolvedValueOnce({ id: "S:1,", oldName: "Body/Bold", name: "Body/Semibold" });
+    const res = await call("rename_style", { styleId: "S:1,", name: "Body/Semibold" });
+    expect(mockSend).toHaveBeenCalledWith("rename_style", { styleId: "S:1,", name: "Body/Semibold" });
+    expect(res.content[0].text).toBe('Renamed style "Body/Bold" → "Body/Semibold" (S:1,)');
+    expect(() => schemas.rename_style.parse({ styleId: "S:1,", name: "" })).toThrow();
+  });
+
+  it("get_style_consumers forwards limit and returns the plugin result as JSON", async () => {
+    const { call, mockSend } = makeServer();
+    const result = { id: "S:1,", name: "Caption/Small", count: 1, consumers: [{ id: "1:2", name: "x", type: "TEXT" }] };
+    mockSend.mockResolvedValueOnce(result);
+    const res = await call("get_style_consumers", { styleId: "S:1,", limit: 10 });
+    expect(mockSend).toHaveBeenCalledWith("get_style_consumers", { styleId: "S:1,", limit: 10 });
+    expect(JSON.parse(res.content[0].text)).toEqual(result);
+  });
+
+  it("surfaces plugin errors", async () => {
+    const { call, mockSend } = makeServer();
+    mockSend.mockRejectedValueOnce(new Error("Style not found with ID: S:9"));
+    const res = await call("rename_style", { styleId: "S:9", name: "x" });
+    expect(res.content[0].text).toBe("Error renaming style: Style not found with ID: S:9");
+  });
+});

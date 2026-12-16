@@ -92,7 +92,7 @@ export function registerVariableTools(server: McpServer): void {
       variableId: z.string().optional().describe("ID of an existing variable to update (instead of collection + name)"),
       collectionId: z.string().optional().describe("ID of an existing variable collection"),
       collectionName: z.string().optional().describe("Name for a new collection (used if collectionId not provided)"),
-      name: z.string().optional().describe("Variable name, e.g. 'color/surface' (required unless variableId is given)"),
+      name: z.string().optional().describe("Variable name, e.g. 'color/surface' (required unless variableId is given). With variableId, a different name renames the variable (id and bindings stay)."),
       resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional().describe("Variable type. Required to create a variable with a raw value; inferred from the existing variable or the alias target otherwise."),
       value: z.any().optional().describe("Variable value. COLOR: {r,g,b,a} (0-1). FLOAT: number. STRING: string. BOOLEAN: boolean. Or an alias {type:\"VARIABLE_ALIAS\", id:\"VariableID:…\"}."),
       aliasOf: z.string().optional().describe("Make the value an alias of this variable: its ID (VariableID:…) or exact name, e.g. 'gray/100'. Must have the same type."),
