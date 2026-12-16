@@ -43,15 +43,14 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 
 - Commit `type(area): what changes` in English. Push the branch to `origin`.
 - `gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main` (the `-R` matters: the repo is a fork). Body in plain Spanish: what it does, how it was tested, what has to restart after merging (MCP reconnect, relay, plugin).
-- Squash merge only, only with Franco's go. As a dispatched worker, report the PR ready and stop there.
+- End the body with `Author-Session: <your session id>` (in Orca, `orca_session_id:$ORCA_AGENT_SESSION_ID`).
+- Get a review from another agent session (AGENTS.md, "Reviewing a PR"). When checks are green and `Review OK <head sha>` is in, merge with `node scripts/pr-merge.mjs <n>`. If it refuses, do what it says. Paths that need Franco wait for his `franco-ok` label.
+- As a dispatched worker, follow your coordinator: if the task says not to merge, report the PR ready and stop.
 
 ## 6. After the merge: reach the agents without breaking them
 
-- `cd ~/dev/tools/claude-talk-to-figma-mcp && node scripts/figma-restart.mjs status`. **If any other agent is joined or a command is in flight, do not restart.** Use `--wait <seconds>` or come back later.
-- `git pull` there (it must be on `main` and clean), then:
-  - MCP-only change: `bun run build`; sessions get it with `/mcp` → Reconnect (then `join_channel` again).
-  - Plugin change: `node scripts/figma-restart.mjs plugin --wait 600`.
-  - Relay change: `node scripts/figma-restart.mjs relay --wait 600`.
-  - Both: `all`. If you are joined to a channel yourself, add `--allow-agents 1`.
-- Check it live with a read, or where your task allows writes. Then set the gap row to `verified` with the date and what you saw (a small docs PR).
+- `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900` (path in `docs/ops.md`). It fast-forwards the live checkout to `origin/main`, builds, and restarts only what changed, once nothing has run for 2 minutes. If the plugin stops answering, it rolls back. It tags `live-*` or `rollback-*`.
+- Exit 2 ("deferred" or "refused") means nothing changed: run it again later. Exit 1 means it rolled back: read why, and fix forward with a new PR.
+- MCP-only change: deploy just builds; the session that needs it runs `/mcp` → Reconnect (then `join_channel` again).
+- Check it live with a read, or where your task allows writes. Then set the gap row to `verified` with the date and what you saw (a `docs(gaps)` PR).
 - Never `--force` unless Franco asks; if he does, follow the recovery in `docs/restarting.md` and tell the agents on that channel.

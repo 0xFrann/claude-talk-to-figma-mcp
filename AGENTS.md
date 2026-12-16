@@ -17,7 +17,7 @@ Claude session ──stdio──► MCP server ──ws──► relay :3055 ─
 - **Plugin** (`src/claude_mcp_plugin`). `ui.html` holds the websocket (reconnects forever, same channel); `code.js` runs in Figma's sandbox: `handleCommand(command, params)` is one big `switch` that calls a handler per command. No build step: Figma loads the files when the plugin opens.
 - **Clients** are the repos whose agents use Figma through this. They connect with `join_channel <channel>`, and some of their scripts talk to the relay directly with the same command names. What a client does in its own file (which file and channel, pages nobody may touch, naming, how many writes at a time) is documented in the client's repo, not here. This repo stays agnostic of any client.
 
-The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the MCP config). Agents run what is built there. Work in a worktree or branch; nothing you build there reaches anyone until it is merged to `main`, pulled into the live checkout and built.
+The **live checkout** is the one in the MCP config (path in [docs/ops.md](docs/ops.md)). Agents run what is built there. Work in a worktree or branch; nothing you build there reaches anyone until it is merged to `main` and deployed (`figma-restart.mjs deploy`).
 
 ## Files
 
@@ -28,12 +28,14 @@ The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the
 | `src/talk_to_figma_mcp/utils/` | websocket client, relay autostart, plugin autolaunch, node filtering (`figma-helpers.ts`), `coerceJson` / `coerceBoolean` for params that arrive as strings |
 | `src/claude_mcp_plugin/code.js` | every command handler (`handleCommand` near the top) |
 | `src/socket.ts` | the relay |
-| `scripts/figma-restart.mjs` | safe restart (see below) |
+| `scripts/figma-restart.mjs` | safe restart and `deploy` of the live checkout, with rollback ([docs/restarting.md](docs/restarting.md)) |
+| `scripts/pr-merge.mjs` | merges a PR only when the autonomous merge rules hold ([docs/ops.md](docs/ops.md)) |
+| `scripts/ops-log.mjs` | the record of merges, deploys, restarts and rollbacks, read from git |
 | `tests/integration/plugin-*.test.ts` | plugin handlers run in a vm with a fake `figma` (`tests/helpers/plugin-sandbox.ts` for variables and styles, `plugin-harness.ts` for nodes) |
 | `tests/integration/*-tools.test.ts` | MCP tools with `sendCommandToFigma` mocked: schema, payload, result text |
 | `COMMANDS.md` | the tool reference agents read |
 | `CAPABILITY-GAPS.md` | the backlog: what agents needed and could not do |
-| `docs/` | [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
+| `docs/` | [ops.md](docs/ops.md), [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
 
 ## Build and test
 
@@ -43,7 +45,7 @@ bun run build        # tsup → dist/ (MCP server, relay, relaunch-plugin CLI)
 npx jest             # all tests (bun run test does the same)
 ```
 
-Both must pass before a PR. There is no lint step. `tests/unit/socket-queue.test.ts` is a Bun test, excluded from jest.
+Both must pass before a PR, and so must `bun run typecheck` and `bun run check:plugin` (CI runs all four). There is no lint step. `tests/unit/socket-queue.test.ts` is a Bun test, excluded from jest.
 
 ## Adding or changing a tool
 
@@ -56,7 +58,7 @@ The short version (the full walk-through with code is in [docs/adding-a-tool.md]
 5. **Relay**: if it creates nodes, add it to `CREATION_COMMANDS` in `src/socket.ts` (and require `parentId`).
 6. **Tests**: plugin side (`tests/integration/plugin-*.test.ts`) and MCP side (`tests/integration/*-tools.test.ts`).
 7. **Docs**: a row in `COMMANDS.md`; move the gap row to `implemented`.
-8. **PR** (see Git), then after merge: build in the live checkout and restart what the change needs ([docs/restarting.md](docs/restarting.md)). Check it live, then mark the gap `verified` with the date and what you saw.
+8. **PR** (see Git), review by another session, merge with `scripts/pr-merge.mjs`, then `figma-restart.mjs deploy`. Check it live, then mark the gap `verified` with the date and what you saw (a `docs(gaps)` PR).
 
 ## Conventions
 
@@ -74,7 +76,7 @@ The short version (the full walk-through with code is in [docs/adding-a-tool.md]
 
 ## Rules
 
-1. **Never restart while other agents are connected.** Not the relay, not the plugin. Check `node scripts/figma-restart.mjs status` (or `curl -s http://127.0.0.1:3055/status`). The script refuses on its own; `--wait` waits. If a restart must happen anyway (Franco says so), follow the recovery in [docs/restarting.md](docs/restarting.md) and tell the agents on that channel.
+1. **Restart only when the relay is quiet**: no command in flight and none in the last 2 minutes. Not the relay, not the plugin, only through `scripts/figma-restart.mjs` (`deploy`, or `relay`/`plugin`/`all`), which waits for that and refuses otherwise. `--force` only when Franco says so; then follow the recovery in [docs/restarting.md](docs/restarting.md) and tell the agents on that channel.
 2. **Don't change Figma documents to test** unless your task says so. A live check reads (`get_node_info`, `get_styles`) or works in a place the task names. When you run anything against a client's file, that client's rules for it apply too (in Landing Factory, the `figma-connect` skill).
 3. **The live checkout only moves forward through `main`.** Don't build a branch there, and don't switch its branch while agents are connected (new sessions would start a different server). It never has local changes: new gap rows come through a PR like everything else (a `docs(gaps)` PR is enough).
 4. **Gaps are written down, not worked around silently**: a missing capability gets a row in `CAPABILITY-GAPS.md`.
@@ -82,9 +84,26 @@ The short version (the full walk-through with code is in [docs/adding-a-tool.md]
 
 ## Git and PRs
 
-- `main` is the only long-lived branch. Branch from the current `main` (`feat/<thing>`, `fix/<thing>`, `docs/<thing>`), one change per PR.
-- Commit titles: `type(area): what changes` (`feat(styles): rename styles in place`). Types: feat, fix, docs, test, refactor, chore. Areas: the tool area (`styles`, `variables`, `components`, `reads`…), `relay`, `plugin`, `mcp`, `restart`, `agents`.
-- Open the PR against `main` of **origin** (`gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main`; without `-R` gh may target upstream). Body in Spanish: what it does, how it was tested (build, jest, what was checked live), and what has to restart after merging.
-- **Squash merge only, and only with Franco's go.** A dispatched worker reports the PR ready to its coordinator; it does not merge.
-- After merging: pull and build in the live checkout, restart what the change needs (safely), check it live, update the gap row.
-- Upstream changes: `git fetch upstream` and bring them in through a PR like any other change.
+The whole flow, the record and the exact rules are in [docs/ops.md](docs/ops.md). In short:
+
+- `main` is the only long-lived branch. Branch from the current `main` as `<type>/<slug>`, one change per PR.
+- Commit and PR titles: `type(area): what changes` (`feat(styles): rename styles in place`). Types: feat, fix, docs, refactor, chore, ci, test, spike. Areas: the tool area (`styles`, `variables`, `components`, `reads`…), `relay`, `plugin`, `mcp`, `restart`, `ops`, `agents`, `gaps`. CI checks the branch name and the title.
+- Open the PR against `main` of **origin** (`gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main`; without `-R` gh may target upstream). Body in Spanish: what it does, how it was tested (build, jest, what was checked live), and what has to restart after merging. The last line is `Author-Session: <your session id>`.
+- **Another agent session reviews it** and comments `Review OK <head sha>` plus what it checked and `Reviewed-By-Session: <its id>`. A push after the review needs a new one.
+- **The author merges** with `node scripts/pr-merge.mjs <n>` once checks are green and the review is in. It squash-merges and records who wrote, reviewed and merged. It refuses changes to the relay or its protocol (`src/socket.ts`, `utils/websocket.ts`), the autolaunch (`plugin-autolaunch.ts`, `relaunch-plugin.ts`), `.github/`, the merge and restart scripts and `docs/ops.md`, and upstream merges. Those need Franco's `franco-ok` label or his merge.
+- **Then deploy**: `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900`. It restarts only what changed, rolls back if the plugin stops answering, and tags `live-*` or `rollback-*`. If it says deferred, nothing changed: try later.
+- A PR that changes `code.js` says whether it was checked live in Figma. If not, its deploy waits until Franco is around.
+- A dispatched worker follows its coordinator: if the task says not to merge, it reports the PR ready and stops.
+- Upstream changes: `git fetch upstream` and bring them in through a PR (Franco merges it). Changes worth sending upstream get the label `upstreamable` and never mix with fork-only files (`AGENTS.md`, `CAPABILITY-GAPS.md`, `docs/ops.md`, `docs/restarting.md`, the restart and merge scripts, `.claude/`).
+
+## Reviewing a PR
+
+Read the diff against this file's conventions, run `bun run build`, `npx jest`, `bun run typecheck` and `bun run check:plugin` on the head, and check what the body says was tested. Comment on the PR:
+
+```
+Review OK <head sha>
+<what you checked; problems found, or none>
+Reviewed-By-Session: <your session id>
+```
+
+If something is wrong, comment what and leave no `Review OK`. Don't review your own PR, and don't push to a PR you review.
