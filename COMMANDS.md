@@ -122,7 +122,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
 | `get_variables` | List collections, modes and variables, with `description`, `scopes`, `codeSyntax`, `hiddenFromPublishing`. Alias values come back as `{type:"VARIABLE_ALIAS", id, name, collectionName}`. Optional `collectionId` / `collectionName` filter | Audit Semantic → Primitives links |
-| `set_variable` | Create or update a variable. Raw value or alias (`aliasOf: "gray/100"` or `value: {type:"VARIABLE_ALIAS", id}`), per mode (`modeId` / `modeName`), plus `description`, `scopes`, `hiddenFromPublishing`, `codeSyntax: {WEB, ANDROID, iOS}`. Update by `variableId` without repeating the value | `color/surface` = alias of `gray/100` in Claro, `gray/900` in Oscuro |
+| `set_variable` | Create or update a variable. Raw value or alias (`aliasOf: "gray/100"` or `value: {type:"VARIABLE_ALIAS", id}`), per mode (`modeId` / `modeName`), plus `description`, `scopes`, `hiddenFromPublishing`, `codeSyntax: {WEB, ANDROID, iOS}`. Update by `variableId` without repeating the value; with `variableId`, a different `name` renames it in place (id and bindings stay) | `color/surface` = alias of `gray/100` in Claro, `gray/900` in Oscuro |
 | `create_variable_collection` | New collection with named modes (`modes: ["Claro","Oscuro"]`; the first replaces "Mode 1") | Create a themed Semantic collection |
 | `set_variable_mode` | `add` / `rename` / `remove` a mode by `modeId` or `modeName` | Rename "Mode 1" → "Claro", add "Oscuro" |
 | `apply_variable_to_node` | Bind a variable to a node field (`fills/N/color`, `strokes/N/color`, `opacity`, `width`, `itemSpacing`, `padding*`, `padding` shorthand, `cornerRadius`, `strokeWeight`, …; typography fields on text nodes). Checks the variable type | Bind `radius/control` to a button's corner radius |
@@ -131,6 +131,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `bind_text_style_variables` | Bind (or unbind with `null`) `fontFamily`, `fontStyle`, `fontWeight`, `fontSize`, `lineHeight`, `letterSpacing`, `paragraphSpacing`, `paragraphIndent` of an existing text style to variables (ID or name). Loads the fonts the variables resolve to | Make text styles follow typography tokens |
 | `create_paint_style` | Create a solid colour style | Legacy colour styles |
 | `create_effect_style` | Create an effect style | Shadows |
+| `rename_style` | Rename a local style (text, paint, effect, grid) by `styleId`; the id and every use stay | `Body/Bold` → `Body/Semibold` |
+| `get_style_consumers` | Nodes that use a style (`id`, `name`, `type`, `page`, `fields`), without walking pages; `limit` (default 200) | Where is `Caption/Small` used? |
 
 Notes:
 - A FLOAT variable bound to `opacity` is read by Figma as a percentage (45 = 45 %), not 0–1 like `node.opacity`. Confirm live before creating `opacity/*` tokens.

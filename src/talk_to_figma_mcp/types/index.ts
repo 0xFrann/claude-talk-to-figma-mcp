@@ -140,6 +140,8 @@ export type FigmaCommand =
   | "set_variable_mode"
   | "bind_text_style_variables"
   | "create_text_style"
+  | "rename_style"
+  | "get_style_consumers"
   | "create_paint_style"
   | "create_effect_style"
   | "get_figjam_elements"

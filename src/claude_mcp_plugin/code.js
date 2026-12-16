@@ -407,6 +407,10 @@ async function handleCommand(command, params) {
       return await getReactions(params);
     case "detach_instance":
       return await detachInstance(params);
+    case "rename_style":
+      return await renameStyle(params);
+    case "get_style_consumers":
+      return await getStyleConsumers(params);
     case "create_text_style":
       return await createTextStyle(params);
     case "create_paint_style":
@@ -6289,7 +6293,8 @@ async function setVariable(params) {
     params.description !== undefined || params.scopes !== undefined ||
     params.hiddenFromPublishing !== undefined || params.codeSyntax !== undefined;
 
-  if (!aliasTarget && finalValue === undefined && !(variable && hasMetadata)) {
+  const renames = Boolean(variableId && name && variable && name !== variable.name);
+  if (!aliasTarget && finalValue === undefined && !(variable && (hasMetadata || renames))) {
     throw new Error("Missing value parameter (or aliasOf)");
   }
 
@@ -6332,6 +6337,10 @@ async function setVariable(params) {
   }
 
   const metadataChanged = applyVariableMetadata(variable, params);
+  if (variableId && name && name !== variable.name) {
+    variable.name = name;
+    metadataChanged.push("name");
+  }
   const mode = collection.modes.find((m) => m.modeId === targetModeId);
 
   return {
@@ -7497,3 +7506,30 @@ async function createEffectStyle(params) {
   };
 }
 
+
+
+async function renameStyle(params) {
+  const { styleId, name } = params || {};
+  if (!styleId) throw new Error("Missing styleId parameter");
+  if (!name) throw new Error("Missing name parameter");
+  const style = await figma.getStyleByIdAsync(styleId);
+  if (!style) throw new Error(`Style not found with ID: ${styleId}`);
+  const oldName = style.name;
+  style.name = name;
+  return { id: style.id, oldName, name: style.name, type: style.type };
+}
+
+async function getStyleConsumers(params) {
+  const { styleId, limit = 200 } = params || {};
+  if (!styleId) throw new Error("Missing styleId parameter");
+  const style = await figma.getStyleByIdAsync(styleId);
+  if (!style) throw new Error(`Style not found with ID: ${styleId}`);
+  const consumers = await style.getStyleConsumersAsync();
+  const pageOf = (n) => { let p = n; while (p && p.type !== "PAGE") p = p.parent; return p ? { id: p.id, name: p.name } : null; };
+  return {
+    id: style.id,
+    name: style.name,
+    count: consumers.length,
+    consumers: consumers.slice(0, limit).map((c) => ({ id: c.node.id, name: c.node.name, type: c.node.type, page: pageOf(c.node), fields: c.fields })),
+  };
+}
