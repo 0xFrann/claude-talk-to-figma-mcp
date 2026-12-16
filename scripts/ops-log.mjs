@@ -35,11 +35,11 @@ if (!flag("no-fetch")) {
 }
 
 const trailer = (key) => `%(trailers:key=${key},valueonly,separator=%x2C)`;
-const mergeFormat = ["%H", "%cI", "%s", trailer("Author-Session"), trailer("Reviewed-By-Session"), trailer("Merged-By-Session"), trailer("Approved-By"), trailer("Checks")].join(US) + RS;
+const mergeFormat = ["%H", "%cI", "%s", trailer("Author-Session"), trailer("Reviewed-By-Session"), trailer("Merged-By-Session"), trailer("Franco-OK"), trailer("Checks")].join(US) + RS;
 const merges = git("log", "--first-parent", ...(SINCE ? [`--since=${SINCE}`] : []), `--format=${mergeFormat}`, REF)
   .split(RS).map((r) => r.trim()).filter(Boolean).map((r) => {
-    const [sha, at, subject, author, reviewer, mergedBy, approvedBy, checks] = r.split(US);
-    const pr = subject.match(/\(#(\d+)\)\s*$/);
+    const [sha, at, subject, author, reviewer, mergedBy, francoOk, checks] = r.split(US);
+    const pr = subject.match(/\(#(\d+)\)\s*$/) || subject.match(/^Merge pull request #(\d+) /);
     return {
       kind: "merge",
       at: iso(at),
@@ -49,7 +49,7 @@ const merges = git("log", "--first-parent", ...(SINCE ? [`--since=${SINCE}`] : [
       author: author || null,
       reviewer: reviewer || null,
       merged_by: mergedBy || null,
-      approved_by: approvedBy || null,
+      franco_ok: francoOk || null,
       checks: checks || null,
       autonomous: Boolean(mergedBy),
     };
@@ -79,11 +79,11 @@ const line = (e) => {
   const day = e.at.slice(0, 16).replace("T", " ");
   if (e.kind === "merge") {
     const who = e.autonomous
-      ? `author ${e.author || "?"}, review ${e.reviewer || "?"}, merged by ${e.merged_by}${e.approved_by ? `, ${e.approved_by}` : ""}`
+      ? `author ${e.author || "?"}, review ${e.reviewer || "?"}, merged by ${e.merged_by}${e.franco_ok ? `, franco-ok ${e.franco_ok}` : ""}`
       : "merged by hand";
     return `${day}  merge     ${e.sha}  ${e.subject}  [${who}]`;
   }
-  const details = ["what", "from", "to", "prs", "waited_s", "agents_at_restart", "forced", "ping", "reason", "rollback_ping", "who"]
+  const details = ["what", "from", "to", "prs", "waited_s", "agents_at_restart", "forced", "mcp_start", "ping", "restarted", "reason", "rollback_ping", "who"]
     .filter((k) => e[k] !== undefined && e[k] !== "").map((k) => `${k}=${e[k]}`).join(" ");
   return `${day}  ${e.kind.padEnd(8)}  ${e.sha}  ${e.tag}  ${details}`;
 };

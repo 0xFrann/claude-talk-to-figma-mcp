@@ -1,7 +1,6 @@
 // This is the main code file for the Claude MCP Figma plugin
 // It handles Figma API commands
 
-// When this copy of the plugin started (returned by ping).
 const PLUGIN_STARTED_AT = new Date().toISOString();
 
 // Safe color channel parser: returns a valid 0-1 number or NaN.
@@ -194,8 +193,6 @@ async function handleCommand(command, params) {
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
       // after Figma restarts (see plugin-autolaunch.ts).
-      // startedAt changes when the plugin is reopened: scripts/figma-restart.mjs
-      // uses it to tell the restarted plugin from the old one.
       return { status: "ok", fileKey: figma.fileKey || null, fileName: figma.root.name, startedAt: PLUGIN_STARTED_AT };
     case "get_document_info":
       return await getDocumentInfo();
