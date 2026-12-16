@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/applied";
 import { joinChannel } from "../utils/websocket";
 import { filterFigmaNode } from "../utils/figma-helpers";
-import { coerceJson } from "../utils/schema-helpers";
+import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 
 /**
  * Register document-related tools to the MCP server
@@ -108,6 +108,29 @@ export function registerDocumentTools(server: McpServer): void {
   );
 
   // Node Children Tool (lightweight, paged)
+  server.tool(
+    "find_nodes",
+    "Walk a whole subtree (page, frame, or 0:0 for the file) in pages, filtering by type and name, without loading it all at once. Returns {nodes, scanned, nextCursor}; call again with cursor until nextCursor is null. rawValues: true returns only nodes with values not bound to a variable or style, listing them in raw.",
+    {
+      rootId: z.string().describe("Node to walk; a page ID, or 0:0 for the whole file"),
+      types: coerceJson(z.array(z.string())).optional().describe("Node types to keep, e.g. [\"TEXT\",\"INSTANCE\"]"),
+      nameContains: z.string().optional().describe("Keep nodes whose name contains this, ignoring case"),
+      fields: coerceJson(z.array(z.string())).optional().describe("Extra properties per node, e.g. [\"parentId\",\"fills\",\"boundVariables\",\"characters\"]"),
+      rawValues: coerceBoolean.optional().describe("Only nodes with raw fills, strokes, spacing, radius or unstyled text"),
+      includeHidden: coerceBoolean.optional().describe("Also walk hidden layers inside instances (slower)"),
+      limit: z.coerce.number().int().min(1).max(1000).optional().describe("Matches per page (default 200)"),
+      cursor: z.string().optional().describe("nextCursor of the previous page"),
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("find_nodes", args);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error finding nodes: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+
   server.tool(
     "get_node_children",
     "List the direct children of a node (id, name, type, local x/y, size, visible, childCount) without exporting the subtree. Paged; use it to navigate big pages/sections before get_node_info. Omit nodeId for the current page; \"0:0\" lists the pages.",

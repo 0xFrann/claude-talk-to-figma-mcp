@@ -23,6 +23,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `rename_page` | Rename page | Change a page's name |
 | `set_current_page` | Switch page | Go to a specific page |
 
+`find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A changed tree fails with `CURSOR_STALE`.
+
 ## Image tools
 
 | Command | Purpose | Usage example |

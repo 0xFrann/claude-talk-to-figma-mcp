@@ -49,3 +49,14 @@ describe("node gap tools (MCP side)", () => {
     expect(set_auto_layout.schema.safeParse({ nodeId: "1:1", gridRowCount: 0 }).success).toBe(false);
   });
 });
+
+describe("find_nodes (MCP side)", () => {
+  it("accepts JSON arrays and returns the page as JSON", async () => {
+    sendCommandToFigma.mockResolvedValue({ nodes: [], scanned: 3, nextCursor: null });
+    const { find_nodes } = tools();
+    const response = await find_nodes.run({ rootId: "0:1", types: '["TEXT"]', rawValues: "true" });
+    expect(sendCommandToFigma).toHaveBeenCalledWith("find_nodes", { rootId: "0:1", types: ["TEXT"], rawValues: true });
+    expect(response.content[0].text).toBe('{"nodes":[],"scanned":3,"nextCursor":null}');
+    expect(find_nodes.schema.safeParse({ rootId: "0:1", limit: 5000 }).success).toBe(false);
+  });
+});
