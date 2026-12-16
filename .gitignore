@@ -1,6 +1,5 @@
 node_modules/
 dist/
-docs/
 coverage/
 .cursor/
 
@@ -37,5 +36,6 @@ yarn-error.log*
 temp-dxt/
 dxt-*/
 
-# Claude Code local settings
-.claude/
+# Claude Code local settings (skills are shared)
+.claude/*
+!.claude/skills/

@@ -1,5 +1,7 @@
 # Contributing
 
+> **Working on Franco's fork (0xFrann/claude-talk-to-figma-mcp)?** Start with [AGENTS.md](AGENTS.md): how the pieces fit, the rules for a plugin other agents are using, [adding a tool](docs/adding-a-tool.md) and [restarting safely](docs/restarting.md). The rest of this file is the upstream guide.
+
 📖 [**Commands**](COMMANDS.md) | 🚀 [**Installation**](INSTALLATION.md) | 🛠️ [**Contributing**](CONTRIBUTING.md) | 🆘 [**Troubleshooting**](TROUBLESHOOTING.md) | 📜 [**Changelog**](CHANGELOG.md)
 
 Thank you for your interest in contributing to Claude Talk to Figma MCP.
