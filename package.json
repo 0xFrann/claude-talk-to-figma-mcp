@@ -22,6 +22,7 @@
   "scripts": {
     "start": "bun run dist/talk_to_figma_mcp/server.js",
     "socket": "bun run dist/socket.js",
+    "figma:restart": "node scripts/figma-restart.mjs",
     "setup": "./scripts/setup.sh",
     "build": "tsup && chmod +x dist/talk_to_figma_mcp/server.js dist/socket.js",
     "build:win": "tsup",

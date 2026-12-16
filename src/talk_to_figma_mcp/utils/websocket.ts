@@ -8,6 +8,9 @@ import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } f
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
+// Last channel joined with join_channel. After the relay restarts, the new
+// connection joins it again on its own, so agents don't have to.
+let lastJoinedChannel: string | null = null;
 
 // Stable session ID for this MCP process — survives reconnections.
 // Sent in join messages so the server can deduplicate reconnecting agents
@@ -59,6 +62,7 @@ export function connectToFigma(port: number = defaultPort) {
       logger.info('Connected to Figma socket server');
       // Reset channel on new connection
       currentChannel = null;
+      if (lastJoinedChannel) rejoinChannel(lastJoinedChannel);
     });
 
     ws.on("message", (data: any) => {
@@ -206,6 +210,7 @@ export async function joinChannel(channelName: string): Promise<void> {
 
     try {
       await sendCommandToFigma("ping", {}, 12000);
+      lastJoinedChannel = channelName;
       logger.info(`Joined channel: ${channelName}`);
     } catch (verificationError) {
       currentChannel = null;
@@ -219,6 +224,21 @@ export async function joinChannel(channelName: string): Promise<void> {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
+}
+
+/**
+ * Join the last channel again after a reconnect (relay restart). No ping: the
+ * plugin may still be reconnecting, and the first command autolaunches it if not.
+ */
+function rejoinChannel(channelName: string): void {
+  sendRaw("join", { channel: channelName }, 10000)
+    .then(() => {
+      if (!currentChannel) currentChannel = channelName;
+      logger.info(`Rejoined channel ${channelName} after reconnecting`);
+    })
+    .catch((error) => {
+      logger.warn(`Could not rejoin channel ${channelName}: ${error instanceof Error ? error.message : String(error)}`);
+    });
 }
 
 /**
