@@ -60,3 +60,20 @@ describe("find_nodes (MCP side)", () => {
     expect(find_nodes.schema.safeParse({ rootId: "0:1", limit: 5000 }).success).toBe(false);
   });
 });
+
+describe("get_design_context (MCP side)", () => {
+  it("returns the tree as JSON and attaches the screenshot", async () => {
+    sendCommandToFigma.mockResolvedValueOnce({ tree: { id: "1:1" } }).mockResolvedValueOnce({ imageData: "aGk=", mimeType: "image/png" });
+    const response = await tools().get_design_context.run({ nodeId: "1:1" });
+    expect(response.content).toEqual([
+      { type: "text", text: '{"tree":{"id":"1:1"}}' },
+      { type: "image", data: "aGk=", mimeType: "image/png" },
+    ]);
+  });
+
+  it("still answers when the screenshot fails", async () => {
+    sendCommandToFigma.mockResolvedValueOnce({ tree: {} }).mockRejectedValueOnce(new Error("timeout"));
+    const response = await tools().get_design_context.run({ nodeId: "1:1" });
+    expect(response.content[1].text).toBe("No screenshot: timeout");
+  });
+});

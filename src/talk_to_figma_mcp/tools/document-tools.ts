@@ -109,6 +109,36 @@ export function registerDocumentTools(server: McpServer): void {
 
   // Node Children Tool (lightweight, paged)
   server.tool(
+    "get_design_context",
+    "Design-to-code context of a frame, component or layer: a tree with the CSS of each layer, tokens as var(--name, fallback) taken from the variables' WEB code syntax, text and effect style names, component names with variant props, icons as SVG and a screenshot. Variables without code syntax are listed in unmapped. Adapt it to the project's own components and styling.",
+    {
+      nodeId: z.string().describe("The frame, component or layer to implement"),
+      depth: z.coerce.number().int().min(0).max(20).optional().describe("Levels of children (default 8)"),
+      includeSvg: coerceBoolean.optional().describe("Export icons as SVG (default true)"),
+      includeScreenshot: coerceBoolean.optional().describe("Attach a PNG of the node (default true)"),
+    },
+    async ({ nodeId, depth, includeSvg, includeScreenshot }) => {
+      try {
+        const result = await sendCommandToFigma("get_design_context", { nodeId, depth, includeSvg }, 120000);
+        const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
+          { type: "text", text: JSON.stringify(result) },
+        ];
+        if (includeScreenshot !== false) {
+          try {
+            const image = (await sendCommandToFigma("export_node_as_image", { nodeId, format: "PNG", scale: 1 }, 120000)) as { imageData: string; mimeType?: string };
+            content.push({ type: "image", data: image.imageData, mimeType: image.mimeType || "image/png" });
+          } catch (error) {
+            content.push({ type: "text", text: `No screenshot: ${error instanceof Error ? error.message : String(error)}` });
+          }
+        }
+        return { content };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error getting design context: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+
+  server.tool(
     "find_nodes",
     "Walk a whole subtree (page, frame, or 0:0 for the file) in pages, filtering by type and name, without loading it all at once. Returns {nodes, scanned, nextCursor}; call again with cursor until nextCursor is null. rawValues: true returns only nodes with values not bound to a variable or style, listing them in raw.",
     {

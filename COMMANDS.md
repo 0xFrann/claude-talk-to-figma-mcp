@@ -25,6 +25,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 `find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A changed tree fails with `CURSOR_STALE`.
 
+`get_design_context` gives what is needed to implement a layer: `tree` (CSS from the Inspect panel plus `tokens` as `var(--name, fallback)`), `variables` (var to value, default mode), `unmapped` (bound variables without WEB code syntax), `styles`, `assets` (icons as SVG) and a screenshot. Params: `nodeId`, `depth` (8), `includeSvg`, `includeScreenshot`. Up to 500 layers or 200 KB, then `truncated` with stubs.
+
 ## Image tools
 
 | Command | Purpose | Usage example |
