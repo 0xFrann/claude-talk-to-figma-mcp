@@ -79,7 +79,7 @@ interface ChannelQueueState {
 }
 
 // Per-command timeout: safety net if plugin hangs or disconnects
-const COMMAND_TIMEOUT_MS = Number(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS) || 120_000; // 2 minutes
+const COMMAND_TIMEOUT_MS = Number(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS) || 120_000;
 
 const channelQueues = new Map<string, ChannelQueueState>();
 const MAX_QUEUE_SIZE = 100;
