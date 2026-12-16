@@ -34,5 +34,11 @@ jobs:
     - name: Build project
       run: bun run build
 
+    - name: Type check
+      run: bun run typecheck
+
+    - name: Check the Figma plugin
+      run: bun run check:plugin
+
     - name: Run all tests
       run: bun run test

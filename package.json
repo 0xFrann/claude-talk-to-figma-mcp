@@ -22,6 +22,9 @@
   "scripts": {
     "start": "bun run dist/talk_to_figma_mcp/server.js",
     "socket": "bun run dist/socket.js",
+    "figma:restart": "node scripts/figma-restart.mjs",
+    "pr:merge": "node scripts/pr-merge.mjs",
+    "ops:log": "node scripts/ops-log.mjs",
     "setup": "./scripts/setup.sh",
     "build": "tsup && chmod +x dist/talk_to_figma_mcp/server.js dist/socket.js",
     "build:win": "tsup",
@@ -33,6 +36,8 @@
     "pub:release": "bun run build && npm publish",
     "configure-claude": "node scripts/configure-claude.js",
     "test": "jest",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "check:plugin": "node scripts/check-plugin.mjs",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
     "test:integration": "node scripts/test-integration.js"

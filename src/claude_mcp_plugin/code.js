@@ -1,6 +1,8 @@
 // This is the main code file for the Claude MCP Figma plugin
 // It handles Figma API commands
 
+const PLUGIN_STARTED_AT = new Date().toISOString();
+
 // Safe color channel parser: returns a valid 0-1 number or NaN.
 // Unlike `parseFloat(x) || 0`, this does NOT silently fall back to 0 (black).
 function safeChannel(value) {
@@ -191,7 +193,7 @@ async function handleCommand(command, params) {
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
       // after Figma restarts (see plugin-autolaunch.ts).
-      return { status: "ok", fileKey: figma.fileKey || null, fileName: figma.root.name };
+      return { status: "ok", fileKey: figma.fileKey || null, fileName: figma.root.name, startedAt: PLUGIN_STARTED_AT };
     case "get_document_info":
       return await getDocumentInfo();
     case "get_selection":

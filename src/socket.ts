@@ -504,10 +504,25 @@ function handleConnection(ws: ServerWebSocket<any>) {
   }
 }
 
+function channelMembers() {
+  return Array.from(channels.entries()).map(([channel, clients]) => {
+    let agents = 0;
+    let plugins = 0;
+    for (const client of clients) {
+      if (pluginClients.has(client)) plugins++;
+      else if (agentClients.has(client) || client.data?.sessionId) agents++;
+      else plugins++;
+    }
+    return { channel, agents, plugins };
+  });
+}
+
 // ─── Server ────────────────────────────────────────────────────────────────
 
+const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
+
 const server = Bun.serve({
-  port: 3055,
+  port: PORT,
   // uncomment this to allow connections in windows wsl
   hostname: "127.0.0.1", // local patch: only this Mac
   fetch(req: Request, server: Server) {
@@ -542,6 +557,7 @@ const server = Bun.serve({
           agentCount: agentClients.size,
           pluginCount: pluginClients.size,
         },
+        channels: channelMembers(),
       }), {
         headers: {
           "Content-Type": "application/json",
@@ -887,6 +903,17 @@ const server = Bun.serve({
 
 logger.info(`Claude to Figma WebSocket server running on port ${server.port}`);
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, () => {
+    logger.info(`${signal}: closing ${stats.activeConnections} connections and stopping the relay`);
+    channels.forEach((clients) => clients.forEach((client) => {
+      try { client.close(1012, "Relay restarting"); } catch {}
+    }));
+    server.stop(true);
+    setTimeout(() => process.exit(0), 200);
+  });
+}
 
 // Print server stats every 5 minutes
 setInterval(() => {
