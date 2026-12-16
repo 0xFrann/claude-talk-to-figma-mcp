@@ -1,17 +1,17 @@
 ---
 name: change-figma-plugin
-description: Use before changing the ClaudeTalkToFigma MCP server, relay or Figma plugin (claude-talk-to-figma-mcp, ~/dev/tools/claude-talk-to-figma-mcp) - adding or fixing a Figma tool, a plugin command in code.js, the relay in socket.ts, a CAPABILITY-GAPS row you are about to implement - and before rebuilding or restarting the relay or the plugin. Also when another repo (Landing Factory) hits a Figma tool gap and you decide to fix the tool instead of working around it.
+description: Use before changing the ClaudeTalkToFigma MCP server, relay or Figma plugin (claude-talk-to-figma-mcp, ~/dev/tools/claude-talk-to-figma-mcp) - adding or fixing a Figma tool, a plugin command in code.js, the relay in socket.ts, a CAPABILITY-GAPS row you are about to implement - and before rebuilding or restarting the relay or the plugin. Also when an agent in another repo (for example Landing Factory) hits a Figma tool gap and you decide to fix the tool instead of working around it.
 ---
 
 # change-figma-plugin
 
-This repo is shared infrastructure: Landing Factory's design workers may be using Figma through it right now. Read `AGENTS.md` at the repo root first (how the pieces fit, conventions, rules). This skill is the checklist.
+This repo is shared infrastructure: agents in other repos may be using Figma through it right now. Read `AGENTS.md` at the repo root first (how the pieces fit, conventions, rules). This skill is the checklist.
 
 ## 0. Where you work
 
 - Never edit the live checkout `~/dev/tools/claude-talk-to-figma-mcp` (agents run its `dist/`). Work in a worktree or branch from the current `main`: `git -C ~/dev/tools/claude-talk-to-figma-mcp worktree add <path> -b feat/<thing> origin/main`, or the Orca worktree you were given.
 - `bun install` once in the worktree.
-- If you came from Landing Factory: your task there continues after this; the tool reaches you only after merge + build + restart (step 6), so plan for that or ask for it.
+- If you came from another repo: your task there continues after this; the tool reaches you only after merge + build + restart (step 6), so plan for that or ask for it.
 
 ## 1. Before writing code
 
@@ -48,7 +48,7 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 ## 6. After the merge: reach the agents without breaking them
 
 - `cd ~/dev/tools/claude-talk-to-figma-mcp && node scripts/figma-restart.mjs status`. **If any other agent is joined or a command is in flight, do not restart.** Use `--wait <seconds>` or come back later.
-- `git pull` there (it must be on `main` and clean except gap rows), then:
+- `git pull` there (it must be on `main` and clean), then:
   - MCP-only change: `bun run build`; sessions get it with `/mcp` → Reconnect (then `join_channel` again).
   - Plugin change: `node scripts/figma-restart.mjs plugin --wait 600`.
   - Relay change: `node scripts/figma-restart.mjs relay --wait 600`.
