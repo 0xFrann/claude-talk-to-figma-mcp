@@ -11,6 +11,40 @@ import { coerceJson } from "../utils/schema-helpers";
  */
 export function registerStyleTools(server: McpServer): void {
   server.tool(
+    "get_style_consumers",
+    "List the nodes that use a local style (id, name, type, page, fields), without walking a page.",
+    {
+      styleId: z.string().describe("Style id, e.g. 'S:abc…,'"),
+      limit: z.number().int().positive().optional().describe("Max consumers to return (default 200)"),
+    },
+    async ({ styleId, limit }) => {
+      try {
+        const r = await sendCommandToFigma("get_style_consumers", { styleId, limit });
+        return { content: [{ type: "text", text: JSON.stringify(r) }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error reading style consumers: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+
+  server.tool(
+    "rename_style",
+    "Rename a local style (text, paint, effect or grid) by its id. The id and every node using the style stay.",
+    {
+      styleId: z.string().describe("Style id, e.g. 'S:abc…,'"),
+      name: z.string().min(1).describe("New name, e.g. 'Body/Semibold'"),
+    },
+    async ({ styleId, name }) => {
+      try {
+        const r = (await sendCommandToFigma("rename_style", { styleId, name })) as { id: string; oldName: string; name: string };
+        return { content: [{ type: "text", text: `Renamed style "${r.oldName}" → "${r.name}" (${r.id})` }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error renaming style: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+
+  server.tool(
     "create_text_style",
     "Create a reusable text style (typography) in Figma's local styles. This is useful for design system consistency.",
     {
