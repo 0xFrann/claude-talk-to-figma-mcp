@@ -46,6 +46,13 @@ describe("plugin: run_script", () => {
     expect(h.registry.has("1:2")).toBe(false);
   });
 
+  it("rejects removing the same node twice", async () => {
+    const h = setup();
+    const run = h.run("run_script", { code: `await api.remove("1:2"); await api.remove("1:2");`, allowRemove: true });
+    await expect(run).rejects.toThrow(/already being removed/);
+    expect(h.registry.has("1:2")).toBe(true);
+  });
+
   it("uses parentId for creations", async () => {
     const h = setup();
     h.figma.createRectangle = () => h.mk("5:1", "RECTANGLE", { width: 100, height: 100, resize() {} });

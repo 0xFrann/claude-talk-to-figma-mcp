@@ -1163,6 +1163,7 @@ async function runScript(params) {
           merged.parentId = merged.parentId || params.parentId;
           if (!merged.parentId) throw new Error(command + " needs parentId (or pass parentId to run_script)");
         }
+        reportProgress(params.commandId, "run_script", "in_progress", writes, BATCH_MAX_OPERATIONS);
         writes++;
         if (writes > BATCH_MAX_OPERATIONS) throw new Error("More than " + BATCH_MAX_OPERATIONS + " writes; split the script");
         return await executeOperation(command, merged, journal);
@@ -1194,6 +1195,11 @@ async function runScript(params) {
         if (!node || node.type === "PAGE" || node.type === "DOCUMENT" || String(nodeId).charAt(0) === "I") {
           throw new Error("Node cannot be removed: " + nodeId);
         }
+        const overlaps = [];
+        for (const other of removals) overlaps.push(await getNodeByIdSafe(other));
+        if (overlaps.some(function (other) { return isWithin(node, other.id) || isWithin(other, node.id); })) {
+          throw new Error("Node is already being removed, or contains one that is: " + nodeId);
+        }
         removals.push(nodeId);
       });
     }
@@ -1222,7 +1228,7 @@ async function runScript(params) {
     failure = failure || error;
     await queue;
     closed = true;
-    const rollbackErrors = await rollback(journal);
+    const rollbackErrors = await rollback(journal, params.commandId, "run_script");
     throw new Error("SCRIPT_FAILED: " + JSON.stringify({
       error: error.message,
       writes: writes,
