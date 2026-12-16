@@ -10,7 +10,7 @@ describe("plugin: writes are read back", () => {
     const h = createHarness();
     h.mk("1:1", "TEXT", { width: 203, height: 15, resize() {} });
     await expect(h.run("resize_node", { nodeId: "1:1", width: 120, height: 16 })).rejects.toThrow(
-      /NOT_APPLIED: resize_node on 1:1: width requested 120, got 203; height requested 16, got 15/
+      /NOT_APPLIED: .*"command":"resize_node","nodeId":"1:1".*"width","requested":120,"actual":203.*"height","requested":16,"actual":15/
     );
   });
 
@@ -29,7 +29,7 @@ describe("plugin: writes are read back", () => {
     const node: any = h.mk("1:1", "FRAME");
     Object.defineProperty(node, "x", { get: () => 0, set: () => {}, enumerable: true });
     Object.defineProperty(node, "y", { get: () => 0, set: () => {}, enumerable: true });
-    await expect(h.run("move_node", { nodeId: "1:1", x: 40, y: 0 })).rejects.toThrow(/x requested 40, got 0/);
+    await expect(h.run("move_node", { nodeId: "1:1", x: 40, y: 0 })).rejects.toThrow(/"field":"x","requested":40,"actual":0/);
   });
 
   it("compares colors with what Figma stored", async () => {
@@ -64,17 +64,51 @@ describe("plugin: writes are read back", () => {
     expect(writes).toEqual([]);
   });
 
-  it("has a check or an explicit exemption for every write command", () => {
+  it("accepts a rotation that wraps around 180 degrees", async () => {
+    const h = createHarness();
+    let rotation = 0;
+    const node: any = h.mk("1:1", "FRAME");
+    Object.defineProperty(node, "rotation", { get: () => rotation, set: (v) => { rotation = v === 180 ? -179.999995 : v; }, enumerable: true });
+    await expect(h.run("rotate_node", { nodeId: "1:1", angle: 180 })).resolves.toMatchObject({ applied: { rotation: 180 } });
+    await expect(h.run("rotate_node", { nodeId: "1:1", angle: 10, relative: true })).resolves.toBeDefined();
+  });
+
+  it("does not let a nearby color pass", async () => {
+    const h = createHarness();
+    const node: any = h.mk("1:1", "FRAME");
+    Object.defineProperty(node, "fills", { get: () => [{ type: "SOLID", color: { r: 0.509, g: 0, b: 0 }, opacity: 1 }], set: () => {}, enumerable: true });
+    await expect(h.run("set_fill_color", { nodeId: "1:1", color: { r: 0.5, g: 0, b: 0 } })).rejects.toThrow(/fills\.0\.color\.r/);
+  });
+
+  it("keeps a created node and reports what was ignored", async () => {
+    const h = createHarness();
+    h.figma.createRectangle = () => {
+      const rect = h.mk("9:1", "RECTANGLE", { width: 100, height: 100, resize() {} });
+      Object.defineProperty(rect, "x", { get: () => 0, set: () => {}, enumerable: true });
+      return rect;
+    };
+    const result = await h.run("create_rectangle", { parentId: "0:2", x: 40, y: 0, width: 100, height: 100 });
+    expect(result.id).toBe("9:1");
+    expect(result.notApplied).toEqual([{ field: "x", requested: 40, actual: 0 }]);
+  });
+
+  it("fails when a delete does not remove the node", async () => {
+    const h = createHarness();
+    h.mk("1:1", "FRAME").remove = () => {};
+    await expect(h.run("delete_node", { nodeId: "1:1" })).rejects.toThrow(/NOT_APPLIED/);
+  });
+
+  it("classifies every command of the plugin", () => {
     const sandbox: any = { figma: { showUI() {}, on() {}, ui: {}, clientStorage: { getAsync: async () => undefined } }, console, __html__: "", setTimeout, clearTimeout };
     vm.createContext(sandbox);
     vm.runInContext(CODE, sandbox);
-    const checked: string[] = vm.runInContext("Object.keys(WRITE_CHECKS)", sandbox);
-    const exempt = [
-      "set_multiple_text_contents", "set_selection_colors", "set_current_page", "set_annotation",
-      "set_reactions", "set_svg", "set_variable_mode",
-      "bind_text_style_variables", "bind_component_property", "apply_image_transform", "apply_operations",
-    ];
-    const writes = Array.from(CODE.matchAll(/case "((?:set|rename|resize|move|rotate|apply|bind|switch)_[a-z_]+)":/g), (m) => m[1]);
-    expect(writes.filter((c) => !checked.includes(c) && !exempt.includes(c))).toEqual([]);
+    const verified: string[] = vm.runInContext("Object.keys(WRITE_CHECKS).concat(Object.keys(CREATE_CHECKS))", sandbox);
+    const unverified: Record<string, string> = {
+      ping: "read", scan_text_nodes: "read", export_node_as_image: "read", load_font_async: "loads a font, writes nothing", apply_operations: "each operation is verified on its own",
+      set_current_page: "blocked by the relay", notify: "UI toast, not a plugin command",
+    };
+    const commands = Array.from(CODE.matchAll(/^    case "([a-z_]+)":/gm), (m) => m[1]).filter((c) => !c.startsWith("get_"));
+    expect(commands.length).toBeGreaterThan(80);
+    expect(commands.filter((c) => !verified.includes(c) && !(c in unverified))).toEqual([]);
   });
 });

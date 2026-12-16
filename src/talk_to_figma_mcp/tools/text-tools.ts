@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sendCommandToFigma } from "../utils/websocket";
+import { sendCommandToFigma } from "../utils/applied";
 import { coerceJson } from "../utils/schema-helpers";
 
 /**
@@ -10,30 +10,6 @@ import { coerceJson } from "../utils/schema-helpers";
  */
 export function registerTextTools(server: McpServer): void {
   // Set Text Content Tool
-  server.tool(
-    "set_text_properties",
-    "Set truncation (textTruncation, maxLines) and per-range colors of a text node. Ranges use character positions, end excluded, and take a color or a COLOR variable.",
-    {
-      nodeId: z.string().describe("The ID of the text node"),
-      textTruncation: z.enum(["DISABLED", "ENDING"]).optional().describe("ENDING truncates with an ellipsis"),
-      maxLines: z.coerce.number().int().min(1).nullable().optional().describe("Lines before truncating (implies ENDING); null removes the limit"),
-      ranges: coerceJson(z.array(z.object({
-        start: z.coerce.number().int().min(0),
-        end: z.coerce.number().int().min(1),
-        color: z.object({ r: z.number(), g: z.number(), b: z.number(), a: z.number().optional() }).optional(),
-        variableId: z.string().optional().describe("COLOR variable ID or exact name"),
-      }))).optional().describe("Character ranges to color"),
-    },
-    async (args) => {
-      try {
-        const result = await sendCommandToFigma("set_text_properties", args);
-        return { content: [{ type: "text", text: `Updated text properties: ${JSON.stringify(result)}` }] };
-      } catch (error) {
-        return { content: [{ type: "text", text: `Error setting text properties: ${error instanceof Error ? error.message : String(error)}` }] };
-      }
-    }
-  );
-
   server.tool(
     "set_text_content",
     "Set the text content of an existing text node in Figma",
@@ -65,6 +41,30 @@ export function registerTextTools(server: McpServer): void {
             },
           ],
         };
+      }
+    }
+  );
+
+  server.tool(
+    "set_text_properties",
+    "Set truncation (textTruncation, maxLines) and per-range colors of a text node. Ranges use character positions, end excluded, and take a color or a COLOR variable.",
+    {
+      nodeId: z.string().describe("The ID of the text node"),
+      textTruncation: z.enum(["DISABLED", "ENDING"]).optional().describe("ENDING truncates with an ellipsis"),
+      maxLines: z.coerce.number().int().min(1).nullable().optional().describe("Lines before truncating (implies ENDING); null removes the limit"),
+      ranges: coerceJson(z.array(z.object({
+        start: z.coerce.number().int().min(0),
+        end: z.coerce.number().int().min(1),
+        color: z.object({ r: z.number(), g: z.number(), b: z.number(), a: z.number().optional() }).optional(),
+        variableId: z.string().optional().describe("COLOR variable ID or exact name"),
+      }))).optional().describe("Character ranges to color"),
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("set_text_properties", args);
+        return { content: [{ type: "text", text: `Updated text properties: ${JSON.stringify(result)}` }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error setting text properties: ${error instanceof Error ? error.message : String(error)}` }] };
       }
     }
   );

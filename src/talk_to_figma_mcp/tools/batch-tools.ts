@@ -20,7 +20,7 @@ export function registerBatchTools(server: McpServer): void {
         const result = await sendCommandToFigma("apply_operations", args);
         return { content: [{ type: "text", text: JSON.stringify(result) }] };
       } catch (error) {
-        return { content: [{ type: "text", text: `Error applying operations: ${error instanceof Error ? error.message : String(error)}` }] };
+        return { content: [{ type: "text", text: `Error applying operations: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
       }
     }
   );

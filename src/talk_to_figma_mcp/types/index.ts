@@ -68,6 +68,7 @@ export type FigmaCommand =
   | "set_corner_radius"
   | "clone_node"
   | "apply_operations"
+  | "set_text_align"
   | "set_text_content"
   | "set_text_properties"
   | "scan_text_nodes"

@@ -541,7 +541,8 @@ function summarizeOperation(op, result) {
     ref: op.ref,
     command: op.command,
     id: result.id || result.nodeId || result.variableId,
-    applied: result.applied
+    applied: result.applied,
+    notApplied: result.notApplied
   };
 }
 
@@ -601,22 +602,39 @@ async function handleCommand(command, params) {
   return await verifyWrite(command, params || {}, result);
 }
 
-function sameValue(requested, actual) {
+const COLOR_KEYS = ["r", "g", "b", "a", "opacity"];
+const COLOR_TOLERANCE = 1 / 255;
+const NUMBER_TOLERANCE = 0.01;
+
+function sameValue(requested, actual, key) {
   if (typeof requested === "number") {
-    return typeof actual === "number" && Math.abs(requested - actual) <= 0.01;
+    const isColor = COLOR_KEYS.indexOf(String(key || "").split(".").pop()) !== -1;
+    return typeof actual === "number" && Math.abs(requested - actual) <= (isColor ? COLOR_TOLERANCE : NUMBER_TOLERANCE);
   }
   if (requested === null || typeof requested !== "object") return requested === actual;
   if (actual === null || typeof actual !== "object") return false;
   if (Array.isArray(requested) && requested.length !== actual.length) return false;
   return Object.keys(requested).every(function (k) {
-    return sameValue(requested[k], actual[k]);
+    return sameValue(requested[k], actual[k], Array.isArray(requested) ? key : k);
   });
+}
+
+function sameAngle(a, b) {
+  const difference = Math.abs(a - b) % 360;
+  return Math.min(difference, 360 - difference) <= NUMBER_TOLERANCE;
 }
 
 function requestedProps(node, params, keys) {
   return keys
     .filter(function (k) { return params[k] !== undefined; })
     .map(function (k) { return [k, params[k], node[k]]; });
+}
+
+function sharedKeys(field, requested, actual) {
+  const found = actual || {};
+  return Object.keys(requested)
+    .filter(function (k) { return requested[k] !== undefined && k in found; })
+    .map(function (k) { return [field + "." + k, requested[k], found[k]]; });
 }
 
 function paintChecks(field, paint, color) {
@@ -640,8 +658,26 @@ function boundIds(entry) {
   return (Array.isArray(entry) ? entry : [entry]).map(function (a) { return a.id; });
 }
 
-function normalizeAngle(angle) {
-  return ((angle % 360) + 540) % 360 - 180;
+function childIdList(node) {
+  return node && node.children ? node.children.map(function (c) { return c.id; }) : [];
+}
+
+function mismatchedSolidPaints(root, params) {
+  const color = { r: parseFloat(params.r), g: parseFloat(params.g), b: parseFloat(params.b) };
+  const opacity = params.a !== undefined ? parseFloat(params.a) : 1;
+  const nodes = "findAll" in root ? [root].concat(root.findAll(function () { return true; })) : [root];
+  let count = 0;
+  nodes.forEach(function (n) {
+    ["fills", "strokes"].forEach(function (prop) {
+      if (!(prop in n) || !Array.isArray(n[prop])) return;
+      n[prop].forEach(function (paint) {
+        if (paint.type !== "SOLID" || (prop === "fills" && paint.visible === false)) return;
+        const current = paint.opacity !== undefined ? paint.opacity : 1;
+        if (!sameValue(color, paint.color, "color") || !sameValue(opacity, current, "opacity")) count++;
+      });
+    });
+  });
+  return count;
 }
 
 const AUTO_LAYOUT_PROPS = [
@@ -677,9 +713,9 @@ const WRITE_CHECKS = {
   resize_node: function (node, p) {
     return requestedProps(node, p, ["width", "height"]);
   },
-  rotate_node: function (node, p) {
-    if (p.relative) return [];
-    return [["rotation", normalizeAngle(p.angle), normalizeAngle(node.rotation)]];
+  rotate_node: function (node, p, result) {
+    const target = result.requestedRotation;
+    return [["rotation", target, sameAngle(target, node.rotation) ? target : node.rotation]];
   },
   rename_node: function (node, p) {
     return [["name", p.name, node.name]];
@@ -713,7 +749,7 @@ const WRITE_CHECKS = {
   set_text_content: function (node, p) {
     return [["characters", p.text, node.characters]];
   },
-  set_text_properties: function (node, p) {
+  set_text_properties: function (node, p, result) {
     const checks = requestedProps(node, p, ["textTruncation", "maxLines"]);
     (p.ranges || []).forEach(function (range, i) {
       const fills = node.getRangeFills(range.start, range.end);
@@ -723,7 +759,7 @@ const WRITE_CHECKS = {
       }
       if (range.variableId) {
         const bound = paint && paint.boundVariables ? paint.boundVariables.color : null;
-        checks.push(["ranges." + i + ".variable", true, boundIds(bound).length > 0]);
+        checks.push(["ranges." + i + ".variableId", result.rangeVariableIds[i], boundIds(bound)[0]]);
       }
     });
     return checks;
@@ -760,7 +796,7 @@ const WRITE_CHECKS = {
   set_effects: function (node, p) {
     const checks = [["effects.length", p.effects.length, node.effects.length]];
     p.effects.forEach(function (effect, i) {
-      checks.push(["effects." + i + ".type", effect.type, (node.effects[i] || {}).type]);
+      checks.push.apply(checks, sharedKeys("effects." + i, effect, node.effects[i]));
     });
     return checks;
   },
@@ -772,10 +808,17 @@ const WRITE_CHECKS = {
   },
   set_gradient: function (node, p) {
     const fill = firstFill(node, p.type);
-    return [
+    const stops = fill.gradientStops || [];
+    const checks = [
       ["fills.0.type", p.type, fill.type],
-      ["fills.0.gradientStops.length", p.stops.length, (fill.gradientStops || []).length]
+      ["fills.0.gradientStops.length", p.stops.length, stops.length]
     ];
+    p.stops.forEach(function (stop, i) {
+      const actual = stops[i] || {};
+      checks.push(["stops." + i + ".position", stop.position, actual.position]);
+      checks.push(["stops." + i + ".color", stop.color, actual.color]);
+    });
+    return checks;
   },
   set_image_fill: function (node, p) {
     return [["fills.scaleMode", p.scaleMode || "FILL", firstFill(node, "IMAGE").scaleMode]];
@@ -793,10 +836,18 @@ const WRITE_CHECKS = {
       .map(function (k) { return ["filters." + k, p.filters[k], actual[k]]; });
   },
   set_grid: function (node, p) {
-    return [["layoutGrids.length", p.grids.length, node.layoutGrids.length]];
+    const checks = [["layoutGrids.length", p.grids.length, node.layoutGrids.length]];
+    p.grids.forEach(function (grid, i) {
+      checks.push.apply(checks, sharedKeys("layoutGrids." + i, grid, node.layoutGrids[i]));
+    });
+    return checks;
   },
   set_guide: function (node, p) {
-    return [["guides.length", p.guides.length, node.guides.length]];
+    const checks = [["guides.length", p.guides.length, node.guides.length]];
+    p.guides.forEach(function (guide, i) {
+      checks.push.apply(checks, sharedKeys("guides." + i, { axis: guide.axis, offset: guide.offset }, node.guides[i]));
+    });
+    return checks;
   },
   rename_page: function (node, p) {
     return [["name", p.name, node.name]];
@@ -828,44 +879,257 @@ const WRITE_CHECKS = {
     });
   },
   set_variable: function (variable, p, result) {
-    const checks = [];
+    const checks = [["name", variable.name, result.variableName]];
     if (result.value !== undefined) checks.push(["value", result.value, variable.valuesByMode[result.modeId]]);
-    if (Array.isArray(p.scopes)) checks.push(["scopes", p.scopes, variable.scopes]);
+    if (p.name !== undefined && p.variableId) checks.push(["requestedName", p.name, variable.name]);
+    checks.push.apply(checks, requestedProps(variable, p, ["description", "hiddenFromPublishing", "scopes"]));
+    Object.keys(p.codeSyntax || {}).forEach(function (platform) {
+      const wanted = p.codeSyntax[platform] === null ? undefined : p.codeSyntax[platform];
+      checks.push(["codeSyntax." + platform, wanted, (variable.codeSyntax || {})[platform]]);
+    });
     return checks;
   },
   rename_style: function (style, p) {
     return [["name", p.name, style.name]];
+  },
+  set_selection_colors: function (node, p) {
+    return [["paintsWithAnotherColor", 0, mismatchedSolidPaints(node, p)]];
+  },
+  set_multiple_text_contents: async function (node, p, result) {
+    const checks = [];
+    for (const item of result.results || []) {
+      if (!item.success) continue;
+      const text = await figma.getNodeByIdAsync(item.nodeId);
+      checks.push([item.nodeId + ".characters", item.translatedText, text ? text.characters : undefined]);
+    }
+    return checks;
+  },
+  set_annotation: function (node, p) {
+    const found = (node.annotations || []).some(function (a) {
+      return a.label === p.label || a.labelMarkdown === p.label;
+    });
+    return [["annotation", true, found]];
+  },
+  set_reactions: function (node, p) {
+    return [["reactions.length", p.reactions.length, (node.reactions || []).length]];
+  },
+  bind_component_property: function (node, p) {
+    const reference = (node.componentPropertyReferences || {})[p.field];
+    const wanted = p.propertyName ? String(p.propertyName).split("#")[0] : undefined;
+    return [[p.field, wanted, reference === undefined ? undefined : String(reference).split("#")[0]]];
+  },
+  add_component_property: function (node, p, result) {
+    const definition = (node.componentPropertyDefinitions || {})[result.propertyName];
+    const checks = [["property", true, Boolean(definition)]];
+    if (definition && (p.type === "BOOLEAN" || p.type === "TEXT")) {
+      checks.push(["defaultValue", String(p.defaultValue), String(definition.defaultValue)]);
+    }
+    return checks;
+  },
+  edit_component_property: function (node, p, result) {
+    const definition = (node.componentPropertyDefinitions || {})[result.propertyName];
+    const checks = [["property", true, Boolean(definition)]];
+    if (definition && p.defaultValue !== undefined) {
+      checks.push(["defaultValue", String(p.defaultValue), String(definition.defaultValue)]);
+    }
+    return checks;
+  },
+  delete_component_property: function (node, p, result) {
+    return [["deleted", true, !(result.deleted in (node.componentPropertyDefinitions || {}))]];
+  },
+  set_variable_mode: function (collection, p, result) {
+    const mode = collection.modes.filter(function (m) { return m.modeId === result.modeId; })[0];
+    if (p.action === "remove") return [["removed", true, !mode]];
+    const wanted = p.action === "rename" ? p.newName : p.newName || p.modeName;
+    return [["modeName", wanted, mode ? mode.name : undefined]];
+  },
+  bind_text_style_variables: async function (style, p) {
+    const checks = [];
+    for (const field of Object.keys(p.bindings || {})) {
+      const ref = p.bindings[field];
+      const ids = boundIds((style.boundVariables || {})[field]);
+      if (ref === null) {
+        checks.push([field, 0, ids.length]);
+      } else {
+        const variable = await resolveVariableRef(ref, p.collectionName);
+        checks.push([field, variable.id, ids[0]]);
+      }
+    }
+    return checks;
+  },
+  apply_image_transform: function (node, p) {
+    const fill = firstFill(node, "IMAGE");
+    const transform = fill.imageTransform || [[], []];
+    const checks = requestedProps(fill, p, ["scaleMode", "rotation"]);
+    if (p.scale !== undefined) checks.push(["scale", p.scale, transform[0][0]]);
+    if (p.translateX !== undefined) checks.push(["translateX", p.translateX, transform[0][2]]);
+    if (p.translateY !== undefined) checks.push(["translateY", p.translateY, transform[1][2]]);
+    return checks;
+  },
+  replace_image_fill: function (node) {
+    return [["imageFill", true, Boolean(firstFill(node, "IMAGE").imageHash)]];
+  },
+  delete_node: function (node) {
+    return [["deleted", true, !node || Boolean(node.removed)]];
+  },
+  delete_page: function (page) {
+    return [["deleted", true, !page]];
+  },
+  ungroup_nodes: function (node) {
+    return [["removed", true, !node || Boolean(node.removed)]];
+  },
+  group_nodes: function (group, p) {
+    const inside = childIdList(group);
+    return p.nodeIds.map(function (id) { return ["contains " + id, true, inside.indexOf(id) !== -1]; });
+  },
+  insert_child: function (child, p, result) {
+    const siblings = childIdList(child.parent);
+    return [
+      ["parentId", p.parentId, child.parent ? child.parent.id : undefined],
+      ["index", result.index, siblings.indexOf(child.id)]
+    ];
+  },
+  reorder_node: function (node, p, result) {
+    return [["index", result.newIndex, childIdList(node.parent).indexOf(node.id)]];
+  },
+  flatten_node: function (node) {
+    return [["exists", true, Boolean(node)]];
+  },
+  convert_to_frame: function (node) {
+    return [["type", "FRAME", node.type]];
+  },
+  detach_instance: function (node) {
+    return [["type", "FRAME", node.type]];
+  },
+  boolean_operation: function (node) {
+    return [["type", "BOOLEAN_OPERATION", node.type]];
+  },
+  duplicate_page: function (page) {
+    return [["type", "PAGE", page.type]];
+  },
+  create_page: function (page, p) {
+    return requestedProps(page, p, ["name"]);
+  },
+  create_variable_collection: function (collection, p) {
+    const checks = requestedProps(collection, p, ["name"]);
+    if (p.modes) checks.push(["modes", p.modes, collection.modes.map(function (m) { return m.name; })]);
+    return checks;
+  },
+  create_text_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
+  },
+  create_paint_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
+  },
+  create_effect_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
   }
 };
 
-async function writeTarget(command, params, result) {
-  if (command === "set_variable") return await figma.variables.getVariableByIdAsync(result.variableId);
-  if (command === "rename_style") return await figma.getStyleByIdAsync(params.styleId);
-  if (command === "set_guide" || command === "rename_page") {
-    return figma.root.children.filter(function (page) { return page.id === params.pageId; })[0];
+const BOX = ["x", "y", "width", "height", "name"];
+const CREATE_CHECKS = {
+  create_rectangle: BOX,
+  create_frame: BOX,
+  create_ellipse: BOX,
+  create_polygon: BOX,
+  create_star: BOX,
+  create_section: BOX,
+  create_sticky: ["x", "y", "name"],
+  create_shape_with_text: BOX,
+  create_text: ["x", "y", "name"],
+  create_line: ["name"],
+  create_vector: ["name"],
+  create_connector: ["name"],
+  set_svg: ["x", "y", "name"],
+  create_component_instance: ["x", "y"],
+  clone_node: ["x", "y"],
+  create_component_from_node: ["name"],
+  create_component_set: ["name"]
+};
+
+const WRITE_TARGETS = {
+  set_variable: function (p, result) { return figma.variables.getVariableByIdAsync(result.variableId); },
+  set_variable_mode: function (p, result) { return figma.variables.getVariableCollectionByIdAsync(result.collectionId); },
+  create_variable_collection: function (p, result) { return figma.variables.getVariableCollectionByIdAsync(result.id); },
+  bind_text_style_variables: function (p, result) { return figma.getStyleByIdAsync(result.styleId); },
+  rename_style: function (p) { return figma.getStyleByIdAsync(p.styleId); },
+  create_text_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  create_paint_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  create_effect_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  set_guide: function (p) { return pageById(p.pageId); },
+  rename_page: function (p) { return pageById(p.pageId); },
+  delete_page: function (p) { return pageById(p.pageId); },
+  create_page: function (p, result) { return pageById(result.id); },
+  duplicate_page: function (p, result) { return pageById(result.id); },
+  group_nodes: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  flatten_node: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  convert_to_frame: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  boolean_operation: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  detach_instance: function (p, result) { return figma.getNodeByIdAsync(result.frameId); },
+  insert_child: function (p) { return figma.getNodeByIdAsync(p.childId); }
+};
+const TARGET_MAY_BE_GONE = ["delete_node", "delete_page", "ungroup_nodes"];
+
+function pageById(id) {
+  return figma.root.children.filter(function (page) { return page.id === id; })[0];
+}
+
+function printable(value) {
+  if (typeof value === "symbol") return "mixed";
+  return value === undefined ? null : value;
+}
+
+function notAppliedError(command, id, failed) {
+  return new Error("NOT_APPLIED: " + JSON.stringify({
+    command: command,
+    nodeId: id,
+    fields: failed.map(function (c) {
+      return { field: c[0], requested: printable(c[1]), actual: printable(c[2]) };
+    }),
+    hint: "Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this). Other fields of the same call may have been written."
+  }));
+}
+
+function splitChecks(checks) {
+  const applied = {};
+  checks.forEach(function (c) { applied[c[0]] = printable(c[2]); });
+  return {
+    applied: applied,
+    failed: checks.filter(function (c) { return !sameValue(c[1], c[2], c[0]); })
+  };
+}
+
+async function verifyCreation(command, params, result) {
+  const node = await figma.getNodeByIdAsync(result.id);
+  if (!node) throw new Error("NOT_APPLIED: " + command + ": the new node " + result.id + " does not exist");
+  if (params.parentId && node.parent && node.parent.id !== params.parentId) {
+    throw notAppliedError(command, node.id, [["parentId", params.parentId, node.parent.id]]);
   }
-  return await figma.getNodeByIdAsync(params.nodeId);
+  const outcome = splitChecks(requestedProps(node, params, CREATE_CHECKS[command]));
+  const extra = { applied: outcome.applied };
+  if (outcome.failed.length > 0) {
+    extra.notApplied = outcome.failed.map(function (c) {
+      return { field: c[0], requested: c[1], actual: printable(c[2]) };
+    });
+  }
+  return Object.assign({}, result, extra);
 }
 
 async function verifyWrite(command, params, result) {
-  if (!Object.prototype.hasOwnProperty.call(WRITE_CHECKS, command)) return result;
-  const target = await writeTarget(command, params, result);
-  if (!target) throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
-  const checks = WRITE_CHECKS[command](target, params, result);
-  const failed = checks.filter(function (c) { return !sameValue(c[1], c[2]); });
-  if (failed.length > 0) {
-    const detail = failed.map(function (c) {
-      return c[0] + " requested " + JSON.stringify(c[1]) + ", got " +
-        (typeof c[2] === "symbol" ? "mixed" : JSON.stringify(c[2]));
-    }).join("; ");
-    throw new Error("NOT_APPLIED: " + command + " on " + target.id + ": " + detail +
-      ". Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this); other fields of the same call may have been applied.");
+  const has = Object.prototype.hasOwnProperty;
+  if (has.call(CREATE_CHECKS, command)) return await verifyCreation(command, params, result);
+  if (!has.call(WRITE_CHECKS, command)) return result;
+  const target = has.call(WRITE_TARGETS, command)
+    ? await WRITE_TARGETS[command](params, result)
+    : await figma.getNodeByIdAsync(params.nodeId);
+  if (!target && TARGET_MAY_BE_GONE.indexOf(command) === -1) {
+    throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
   }
-  const applied = {};
-  checks.forEach(function (c) {
-    applied[c[0]] = typeof c[2] === "symbol" ? "mixed" : c[2];
-  });
-  return Object.assign({}, result, { applied: applied });
+  const outcome = splitChecks(await WRITE_CHECKS[command](target, params, result));
+  if (outcome.failed.length > 0) {
+    throw notAppliedError(command, target ? target.id : params.nodeId, outcome.failed);
+  }
+  return Object.assign({}, result, { applied: outcome.applied });
 }
 
 async function runCommand(command, params) {
@@ -3659,7 +3923,14 @@ async function setTextProperties(params) {
   }
 
   const length = node.characters.length;
+  const ordered = (ranges || []).slice().sort(function (a, b) { return a.start - b.start; });
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i].start < ordered[i - 1].end) {
+      throw new Error(`Ranges overlap: ${ordered[i - 1].start}-${ordered[i - 1].end} and ${ordered[i].start}-${ordered[i].end}`);
+    }
+  }
   const paints = [];
+  const rangeVariableIds = [];
   for (const range of ranges || []) {
     if (!(range.start >= 0 && range.end > range.start && range.end <= length)) {
       throw new Error(`Invalid range ${range.start}-${range.end}: the text has ${length} characters`);
@@ -3672,6 +3943,7 @@ async function setTextProperties(params) {
       const variable = await resolveVariableRef(range.variableId);
       if (variable.resolvedType !== "COLOR") throw new Error(`Variable "${variable.name}" is not a COLOR`);
       paint = figma.variables.setBoundVariableForPaint(paint, "color", variable);
+      rangeVariableIds[paints.length] = variable.id;
     }
     paints.push({ start: range.start, end: range.end, paint });
   }
@@ -3698,7 +3970,8 @@ async function setTextProperties(params) {
     name: node.name,
     textTruncation: node.textTruncation,
     maxLines: node.maxLines,
-    ranges: paints.length
+    ranges: paints.length,
+    rangeVariableIds: rangeVariableIds
   };
 }
 
@@ -5904,16 +6177,14 @@ async function rotateNode(params) {
     throw new Error(`Node type ${node.type} does not support rotation`);
   }
 
-  if (relative) {
-    node.rotation = node.rotation + angle;
-  } else {
-    node.rotation = angle;
-  }
+  const requestedRotation = relative ? node.rotation + angle : angle;
+  node.rotation = requestedRotation;
 
   return {
     id: node.id,
     name: node.name,
-    rotation: node.rotation
+    rotation: node.rotation,
+    requestedRotation: requestedRotation
   };
 }
 
@@ -5962,6 +6233,11 @@ async function setNodeProperties(params) {
   if (isExposedInstance !== undefined) {
     if (node.type !== "INSTANCE") {
       throw new Error(`Only instances can be exposed, got ${node.type}`);
+    }
+    let owner = node.parent;
+    while (owner && owner.type !== "COMPONENT" && owner.type !== "COMPONENT_SET") owner = owner.parent;
+    if (!owner) {
+      throw new Error("Only an instance inside a component or component set can be exposed");
     }
     node.isExposedInstance = isExposedInstance;
   }

@@ -10,12 +10,14 @@ import { registerVariableTools } from "./variable-tools";
 import { registerFigJamTools } from "./figjam-tools";
 import { registerStyleTools } from "./style-tools";
 import { registerBatchTools } from "./batch-tools";
+import { reportingReadbacks } from "../utils/applied";
 
 /**
  * Register all Figma tools to the MCP server
  * @param server - The MCP server instance
  */
-export function registerTools(server: McpServer): void {
+export function registerTools(mcpServer: McpServer): void {
+  const server = reportingReadbacks(mcpServer);
   // Register all tool categories
   registerDocumentTools(server);
   registerCreationTools(server);
