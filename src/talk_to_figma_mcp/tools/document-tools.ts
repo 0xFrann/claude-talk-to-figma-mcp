@@ -107,7 +107,6 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
-  // Node Children Tool (lightweight, paged)
   server.tool(
     "find_nodes",
     "Walk a whole subtree (page, frame, or 0:0 for the file) in pages, filtering by type and name, without loading it all at once. Returns {nodes, scanned, nextCursor}; call again with cursor until nextCursor is null. rawValues: true returns only nodes with values not bound to a variable or style, listing them in raw.",
@@ -131,6 +130,7 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
+  // Node Children Tool (lightweight, paged)
   server.tool(
     "get_node_children",
     "List the direct children of a node (id, name, type, local x/y, size, visible, childCount) without exporting the subtree. Paged; use it to navigate big pages/sections before get_node_info. Omit nodeId for the current page; \"0:0\" lists the pages.",

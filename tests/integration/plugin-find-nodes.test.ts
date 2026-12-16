@@ -71,3 +71,51 @@ describe("plugin: find_nodes", () => {
     await expect(h.run("find_nodes", { rootId: "1:0", fields: ["exportAsync"] })).rejects.toThrow(/Unknown field/);
   });
 });
+
+describe("plugin: find_nodes review fixes", () => {
+  it("reports raw values inside mixed text", async () => {
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    const solid = { type: "SOLID", color: { r: 0, g: 0, b: 0 } };
+    const mixed = Symbol("mixed");
+    root.appendChild(h.mk("1:1", "TEXT", {
+      fills: mixed, textStyleId: mixed, fontSize: mixed,
+      getStyledTextSegments: () => [{ fills: [solid], textStyleId: "" }, { fills: [], textStyleId: "S:1" }],
+    }));
+    const page = await h.run("find_nodes", { rootId: "1:0", rawValues: true });
+    expect(page.nodes[0].raw).toEqual(["fills", "textStyle"]);
+  });
+
+  it("walks hidden instance layers only when asked and restores the flag", async () => {
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    const seen: boolean[] = [];
+    Object.defineProperty(root, "children", { get: () => { seen.push(h.figma.skipInvisibleInstanceChildren); return []; } });
+    h.figma.skipInvisibleInstanceChildren = false;
+    await h.run("find_nodes", { rootId: "1:0" });
+    await h.run("find_nodes", { rootId: "1:0", includeHidden: true });
+    expect(seen).toEqual([true, false]);
+    expect(h.figma.skipInvisibleInstanceChildren).toBe(false);
+  });
+
+  it("yields every 500 nodes and stops after 20,000", async () => {
+    const spy = jest.spyOn(global, "setTimeout");
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    for (let i = 0; i < 20005; i++) root.appendChild(h.mk(`4:${i}`, "RECTANGLE"));
+    const page = await h.run("find_nodes", { rootId: "1:0", types: ["TEXT"] });
+    expect(page.scanned).toBe(20000);
+    expect(page.nextCursor).not.toBeNull();
+    expect(spy.mock.calls.filter((call) => call[1] === 0).length).toBeGreaterThanOrEqual(39);
+    spy.mockRestore();
+  });
+
+  it("cuts a page by size", async () => {
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    for (let i = 0; i < 100; i++) root.appendChild(h.mk(`5:${i}`, "RECTANGLE", { name: "n".repeat(2000) }));
+    const page = await h.run("find_nodes", { rootId: "1:0", limit: 1000 });
+    expect(JSON.stringify(page).length).toBeLessThan(52 * 1024);
+    expect(page.nextCursor).not.toBeNull();
+  });
+});

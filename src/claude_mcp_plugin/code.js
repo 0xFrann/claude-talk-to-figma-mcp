@@ -645,7 +645,7 @@ async function applyOperations(params) {
 const FIND_DEFAULT_LIMIT = 200;
 const FIND_MAX_LIMIT = 1000;
 const FIND_SCAN_BUDGET = 20000;
-const FIND_BYTE_BUDGET = 256 * 1024;
+const FIND_BYTE_BUDGET = 48 * 1024;
 const FIND_YIELD_EVERY = 500;
 const FIND_FIELDS = [
   "x", "y", "width", "height", "visible", "parentId", "characters", "fills", "strokes", "effects",
@@ -655,15 +655,36 @@ const FIND_FIELDS = [
 const RAW_SPACING = ["itemSpacing", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight"];
 const RAW_CORNERS = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"];
 
+function hasRawPaint(paints) {
+  return Array.isArray(paints) && paints.some(function (paint) {
+    return paint.type === "SOLID" && paint.visible !== false && !(paint.boundVariables && paint.boundVariables.color);
+  });
+}
+
+function addMixedTextRaw(node, raw) {
+  const mixed = ["fills", "textStyleId", "fontSize"].some(function (key) { return typeof node[key] === "symbol"; });
+  if (!mixed) return;
+  if (typeof node.getStyledTextSegments !== "function") {
+    raw.push("mixed");
+    return;
+  }
+  const segments = node.getStyledTextSegments(["fills", "fillStyleId", "textStyleId", "fontSize", "boundVariables"]);
+  if (raw.indexOf("fills") === -1 && segments.some(function (s) { return !s.fillStyleId && hasRawPaint(s.fills); })) {
+    raw.push("fills");
+  }
+  if (raw.indexOf("textStyle") === -1 && segments.some(function (s) {
+    return !s.textStyleId && !(s.boundVariables && s.boundVariables.fontSize);
+  })) {
+    raw.push("textStyle");
+  }
+}
+
 function rawValuesOf(node) {
   const raw = [];
   const bound = node.boundVariables || {};
   [["fills", "fillStyleId"], ["strokes", "strokeStyleId"]].forEach(function (pair) {
     if (node[pair[1]] || !Array.isArray(node[pair[0]])) return;
-    const hasRawPaint = node[pair[0]].some(function (paint) {
-      return paint.type === "SOLID" && paint.visible !== false && !(paint.boundVariables && paint.boundVariables.color);
-    });
-    if (hasRawPaint) raw.push(pair[0]);
+    if (hasRawPaint(node[pair[0]])) raw.push(pair[0]);
   });
   if (node.layoutMode && node.layoutMode !== "NONE") {
     RAW_SPACING.forEach(function (key) {
@@ -671,7 +692,10 @@ function rawValuesOf(node) {
     });
   }
   if (RAW_CORNERS.some(function (key) { return node[key] > 0 && !bound[key]; })) raw.push("cornerRadius");
-  if (node.type === "TEXT" && !node.textStyleId && !bound.fontSize) raw.push("textStyle");
+  if (node.type === "TEXT") {
+    if (!node.textStyleId && !bound.fontSize) raw.push("textStyle");
+    addMixedTextRaw(node, raw);
+  }
   return raw;
 }
 
