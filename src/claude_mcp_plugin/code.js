@@ -207,7 +207,8 @@ const BATCH_NODE_WRITES = [
 ];
 const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, ["set_variable", "delete_node"]);
 
-const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout", "set_node_properties"];
+const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout"];
+const BATCH_GEOMETRY_FIELDS = /^(width|height|min|max|padding|itemSpacing|counterAxisSpacing|horizontalPadding|verticalPadding|grid)/;
 const BATCH_MAX_SNAPSHOT_NODES = 500;
 const ANCESTOR_PROPS = [
   "size", "primaryAxisSizingMode", "counterAxisSizingMode", "layoutSizingHorizontal", "layoutSizingVertical"
@@ -632,9 +633,9 @@ async function executeOperation(command, params, journal) {
   if (command === "set_variable") return await setVariableWithJournal(params, journal);
   const node = await getNodeByIdSafe(params.nodeId);
   if (!node) throw new Error("Node not found with ID: " + params.nodeId);
-  const saved = BATCH_GEOMETRY_WRITES.indexOf(command) === -1
-    ? await snapshotNode(node)
-    : await snapshotGeometry(node);
+  const resizes = BATCH_GEOMETRY_WRITES.indexOf(command) !== -1 ||
+    command === "apply_variable_to_node" && BATCH_GEOMETRY_FIELDS.test(params.field || "");
+  const saved = resizes ? await snapshotGeometry(node) : await snapshotNode(node);
   journal.push(function (errors) { return restoreNode(saved, errors); });
   return await handleCommand(command, params);
 }
