@@ -54,6 +54,10 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `insert_child` | Nest elements | Hierarchical structure |
 | `flatten_node` | Vector operations | Boolean operations |
 
+## Writes are read back
+
+The `set_*`, `rename_*`, `move_node`, `resize_node`, `rotate_node`, `apply_variable_to_node` and `switch_variable_mode` commands read the property back after writing. The plugin result carries `applied` with the values Figma kept. If Figma ignored or changed a value (a child of an auto layout frame, a hug-sized text, a layer inside an instance) the call fails with `NOT_APPLIED` naming each field, the requested value and the actual one. Other fields of the same call may have been written.
+
 ## Modification tools
 
 | Command | Purpose | Usage example |

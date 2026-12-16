@@ -188,8 +188,263 @@ async function getNodeByIdSafe(nodeId) {
   return await figma.getNodeByIdAsync(nodeId);
 }
 
-// Handle commands from UI
 async function handleCommand(command, params) {
+  const result = await runCommand(command, params);
+  return await verifyWrite(command, params || {}, result);
+}
+
+function sameValue(requested, actual) {
+  if (typeof requested === "number") {
+    return typeof actual === "number" && Math.abs(requested - actual) <= 0.01;
+  }
+  if (requested === null || typeof requested !== "object") return requested === actual;
+  if (actual === null || typeof actual !== "object") return false;
+  if (Array.isArray(requested) && requested.length !== actual.length) return false;
+  return Object.keys(requested).every(function (k) {
+    return sameValue(requested[k], actual[k]);
+  });
+}
+
+function requestedProps(node, params, keys) {
+  return keys
+    .filter(function (k) { return params[k] !== undefined; })
+    .map(function (k) { return [k, params[k], node[k]]; });
+}
+
+function paintChecks(field, paint, color) {
+  const actual = paint && paint.color ? paint.color : {};
+  const checks = ["r", "g", "b"].map(function (c) {
+    return [field + ".color." + c, safeChannel(color[c]), actual[c]];
+  });
+  const alpha = safeChannel(color.a);
+  const opacity = paint && paint.opacity !== undefined ? paint.opacity : 1;
+  checks.push([field + ".opacity", isNaN(alpha) ? 1 : alpha, opacity]);
+  return checks;
+}
+
+function firstFill(node, type) {
+  const fills = Array.isArray(node.fills) ? node.fills : [];
+  return fills.filter(function (f) { return f.type === type; })[0] || {};
+}
+
+function boundIds(entry) {
+  if (!entry) return [];
+  return (Array.isArray(entry) ? entry : [entry]).map(function (a) { return a.id; });
+}
+
+function normalizeAngle(angle) {
+  return ((angle % 360) + 540) % 360 - 180;
+}
+
+const AUTO_LAYOUT_PROPS = [
+  "layoutMode", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing",
+  "counterAxisSpacing", "primaryAxisAlignItems", "counterAxisAlignItems", "layoutSizingHorizontal",
+  "layoutSizingVertical", "layoutWrap", "strokesIncludedInLayout", "clipsContent",
+  "minWidth", "maxWidth", "minHeight", "maxHeight"
+];
+const CHILD_LAYOUT_PROPS = [
+  "layoutSizingHorizontal", "layoutSizingVertical", "layoutGrow", "layoutAlign",
+  "layoutPositioning", "minWidth", "maxWidth", "minHeight", "maxHeight"
+];
+const CORNERS = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
+const SIDE_WEIGHTS = ["strokeTopWeight", "strokeBottomWeight", "strokeLeftWeight", "strokeRightWeight"];
+const FONT_WEIGHT_STYLES = {
+  100: "Thin", 200: "Extra Light", 300: "Light", 400: "Regular", 500: "Medium",
+  600: "Semi Bold", 700: "Bold", 800: "Extra Bold", 900: "Black"
+};
+
+const WRITE_CHECKS = {
+  set_fill_color: function (node, p) {
+    return paintChecks("fills.0", node.fills[0], p.color);
+  },
+  set_stroke_color: function (node, p) {
+    const checks = paintChecks("strokes.0", node.strokes[0], p.color);
+    if (p.strokeWeight !== undefined) checks.push(["strokeWeight", parseFloat(p.strokeWeight), node.strokeWeight]);
+    return checks;
+  },
+  move_node: function (node, p) {
+    return requestedProps(node, p, ["x", "y"]);
+  },
+  resize_node: function (node, p) {
+    return requestedProps(node, p, ["width", "height"]);
+  },
+  rotate_node: function (node, p) {
+    if (p.relative) return [];
+    return [["rotation", normalizeAngle(p.angle), normalizeAngle(node.rotation)]];
+  },
+  rename_node: function (node, p) {
+    return [["name", p.name, node.name]];
+  },
+  set_node_properties: function (node, p) {
+    return requestedProps(node, p, ["visible", "locked", "opacity", "clipsContent"]);
+  },
+  set_corner_radius: function (node, p) {
+    const corners = Array.isArray(p.corners) && p.corners.length === 4 && "topLeftRadius" in node ? p.corners : null;
+    if (!corners) return [["cornerRadius", p.radius, node.cornerRadius]];
+    return CORNERS.filter(function (k, i) { return corners[i]; })
+      .map(function (k) { return [k, p.radius, node[k]]; });
+  },
+  set_auto_layout: function (node, p) {
+    if (p.layoutMode === "NONE") return requestedProps(node, p, ["layoutMode", "clipsContent"]);
+    const keys = AUTO_LAYOUT_PROPS.slice();
+    if (p.layoutSizingHorizontal === undefined && p.layoutSizingVertical === undefined) {
+      keys.push("primaryAxisSizingMode", "counterAxisSizingMode");
+    }
+    return requestedProps(node, p, keys);
+  },
+  set_child_layout: function (node, p) {
+    return requestedProps(node, p, CHILD_LAYOUT_PROPS);
+  },
+  set_stroke_style: function (node, p) {
+    const perSide = SIDE_WEIGHTS.some(function (k) { return p[k] !== undefined; });
+    const keys = ["dashPattern", "strokeAlign", "strokeCap", "strokeJoin"].concat(SIDE_WEIGHTS);
+    if (!perSide) keys.push("strokeWeight");
+    return requestedProps(node, p, keys);
+  },
+  set_text_content: function (node, p) {
+    return [["characters", p.text, node.characters]];
+  },
+  set_font_name: function (node, p) {
+    return [["fontName", { family: p.family, style: p.style || "Regular" }, node.fontName]];
+  },
+  set_font_weight: function (node, p) {
+    return [["fontName.style", FONT_WEIGHT_STYLES[p.weight] || "Regular", node.fontName.style]];
+  },
+  set_font_size: function (node, p) {
+    return [["fontSize", p.fontSize, node.fontSize]];
+  },
+  set_letter_spacing: function (node, p) {
+    return [["letterSpacing", { value: p.letterSpacing, unit: p.unit || "PIXELS" }, node.letterSpacing]];
+  },
+  set_line_height: function (node, p) {
+    const unit = p.unit || "PIXELS";
+    const wanted = unit === "AUTO" ? { unit: unit } : { value: p.lineHeight, unit: unit };
+    return [["lineHeight", wanted, node.lineHeight]];
+  },
+  set_paragraph_spacing: function (node, p) {
+    return requestedProps(node, p, ["paragraphSpacing"]);
+  },
+  set_text_case: function (node, p) {
+    return requestedProps(node, p, ["textCase"]);
+  },
+  set_text_decoration: function (node, p) {
+    return requestedProps(node, p, ["textDecoration"]);
+  },
+  set_text_align: function (node, p) {
+    return requestedProps(node, p, ["textAlignHorizontal", "textAlignVertical"]);
+  },
+  set_effects: function (node, p) {
+    const checks = [["effects.length", p.effects.length, node.effects.length]];
+    p.effects.forEach(function (effect, i) {
+      checks.push(["effects." + i + ".type", effect.type, (node.effects[i] || {}).type]);
+    });
+    return checks;
+  },
+  set_effect_style_id: function (node, p) {
+    return [["effectStyleId", true, String(node.effectStyleId).indexOf(p.effectStyleId) !== -1]];
+  },
+  set_text_style_id: function (node, p) {
+    return [["textStyleId", true, String(node.textStyleId).indexOf(p.textStyleId) !== -1]];
+  },
+  set_gradient: function (node, p) {
+    const fill = firstFill(node, p.type);
+    return [
+      ["fills.0.type", p.type, fill.type],
+      ["fills.0.gradientStops.length", p.stops.length, (fill.gradientStops || []).length]
+    ];
+  },
+  set_image_fill: function (node, p) {
+    return [["fills.scaleMode", p.scaleMode || "FILL", firstFill(node, "IMAGE").scaleMode]];
+  },
+  set_image: function (node, p) {
+    return [["fills.scaleMode", p.scaleMode || "FILL", firstFill(node, "IMAGE").scaleMode]];
+  },
+  set_sticky_text: function (node, p) {
+    return [["text", p.text, node.text.characters]];
+  },
+  set_image_filters: function (node, p) {
+    const actual = firstFill(node, "IMAGE").filters || {};
+    return Object.keys(p.filters)
+      .filter(function (k) { return p.filters[k] !== undefined; })
+      .map(function (k) { return ["filters." + k, p.filters[k], actual[k]]; });
+  },
+  set_grid: function (node, p) {
+    return [["layoutGrids.length", p.grids.length, node.layoutGrids.length]];
+  },
+  set_guide: function (node, p) {
+    return [["guides.length", p.guides.length, node.guides.length]];
+  },
+  rename_page: function (node, p) {
+    return [["name", p.name, node.name]];
+  },
+  set_instance_variant: function (node, p) {
+    const existing = node.componentProperties || {};
+    return Object.keys(p.properties).map(function (key) {
+      const resolved = resolvePropertyName(existing, key);
+      const actual = existing[resolved] ? existing[resolved].value : undefined;
+      return [key, String(p.properties[key]), String(actual)];
+    });
+  },
+  switch_variable_mode: function (node, p) {
+    return [["explicitVariableModes", p.modeId, (node.explicitVariableModes || {})[p.collectionId]]];
+  },
+  apply_variable_to_node: function (node, p, result) {
+    const paint = p.field.match(/^(fills|strokes)\/(\d+)\/color$/);
+    if (paint) {
+      const entry = node[paint[1]][Number(paint[2])];
+      const bound = entry && entry.boundVariables ? entry.boundVariables.color : null;
+      return [[p.field, result.variableId, boundIds(bound)[0]]];
+    }
+    const bound = node.boundVariables || {};
+    return result.boundFields.map(function (field) {
+      let ids = boundIds(bound[field]);
+      if (ids.length === 0 && field === "cornerRadius") ids = boundIds(bound.topLeftRadius);
+      if (ids.length === 0 && field === "strokeWeight") ids = boundIds(bound.strokeTopWeight);
+      return [field, true, ids.indexOf(result.variableId) !== -1];
+    });
+  },
+  set_variable: function (variable, p, result) {
+    const checks = [];
+    if (result.value !== undefined) checks.push(["value", result.value, variable.valuesByMode[result.modeId]]);
+    if (Array.isArray(p.scopes)) checks.push(["scopes", p.scopes, variable.scopes]);
+    return checks;
+  },
+  rename_style: function (style, p) {
+    return [["name", p.name, style.name]];
+  }
+};
+
+async function writeTarget(command, params, result) {
+  if (command === "set_variable") return await figma.variables.getVariableByIdAsync(result.variableId);
+  if (command === "rename_style") return await figma.getStyleByIdAsync(params.styleId);
+  if (command === "set_guide" || command === "rename_page") {
+    return figma.root.children.filter(function (page) { return page.id === params.pageId; })[0];
+  }
+  return await figma.getNodeByIdAsync(params.nodeId);
+}
+
+async function verifyWrite(command, params, result) {
+  if (!Object.prototype.hasOwnProperty.call(WRITE_CHECKS, command)) return result;
+  const target = await writeTarget(command, params, result);
+  if (!target) throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
+  const checks = WRITE_CHECKS[command](target, params, result);
+  const failed = checks.filter(function (c) { return !sameValue(c[1], c[2]); });
+  if (failed.length > 0) {
+    const detail = failed.map(function (c) {
+      return c[0] + " requested " + JSON.stringify(c[1]) + ", got " +
+        (typeof c[2] === "symbol" ? "mixed" : JSON.stringify(c[2]));
+    }).join("; ");
+    throw new Error("NOT_APPLIED: " + command + " on " + target.id + ": " + detail +
+      ". Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this); other fields of the same call may have been applied.");
+  }
+  const applied = {};
+  checks.forEach(function (c) {
+    applied[c[0]] = typeof c[2] === "symbol" ? "mixed" : c[2];
+  });
+  return Object.assign({}, result, { applied: applied });
+}
+
+async function runCommand(command, params) {
   switch (command) {
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
@@ -1815,7 +2070,9 @@ async function setTextContent(params) {
   try {
     await figma.loadFontAsync(node.fontName);
 
-    await setCharacters(node, text);
+    if ((await setCharacters(node, text)) === false) {
+      throw new Error("NOT_APPLIED: Figma rejected the new characters");
+    }
 
     return {
       id: node.id,
@@ -2637,40 +2894,11 @@ async function setMultipleTextContents(params) {
         console.log(`Original text: "${originalText}"`);
         console.log(`Will translate to: "${replacement.text}"`);
 
-        // Highlight the node before changing text
-        let originalFills;
-        try {
-          // Save original fills for restoration later
-          originalFills = JSON.parse(JSON.stringify(textNode.fills));
-          // Apply highlight color (orange with 30% opacity)
-          textNode.fills = [
-            {
-              type: "SOLID",
-              color: { r: 1, g: 0.5, b: 0 },
-              opacity: 0.3,
-            },
-          ];
-        } catch (highlightErr) {
-          console.error(`Error highlighting text node: ${highlightErr.message}`);
-          // Continue anyway, highlighting is just visual feedback
-        }
-
         // Use the existing setTextContent function to handle font loading and text setting
         await setTextContent({
           nodeId: replacement.nodeId,
           text: replacement.text
         });
-
-        // Keep highlight for a moment after text change, then restore original fills
-        if (originalFills) {
-          try {
-            // Use delay function for consistent timing
-            await delay(500);
-            textNode.fills = originalFills;
-          } catch (restoreErr) {
-            console.error(`Error restoring fills: ${restoreErr.message}`);
-          }
-        }
 
         console.log(`Successfully replaced text in node: ${replacement.nodeId}`);
         return {
