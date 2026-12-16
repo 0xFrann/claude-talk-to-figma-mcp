@@ -1,70 +1,87 @@
 #!/usr/bin/env node
-/**
- * figma-restart: load a relay or plugin change without cutting off other agents.
- *
- *   node scripts/figma-restart.mjs relay    rebuild, restart the relay on :3055, check the plugin is back
- *   node scripts/figma-restart.mjs plugin   reopen the Figma plugin in its file (loads code.js / ui.html)
- *   node scripts/figma-restart.mjs all      both
- *   node scripts/figma-restart.mjs status   only print who is connected
- *
- * Options:
- *   --wait <s>          wait up to <s> seconds for other agents to leave instead of refusing
- *   --allow-agents <n>  agents you count as yourself (your own session's MCP if it joined a channel); default 0
- *   --channel <id>      plugin channel to restart/check (default: every channel with a plugin)
- *   --no-build          skip `bun run build`
- *   --repo <dir>        checkout to build and run the relay from (default: this script's checkout).
- *                       From a worktree, point it at the live checkout (~/dev/tools/claude-talk-to-figma-mcp)
- *   --here              allow moving the relay to --repo when it runs from another checkout
- *   --force             restart even with other agents connected (they must recover; see AGENTS.md)
- *   --dry-run           say what would happen, change nothing
- *   --port <n>          relay port (default FIGMA_SOCKET_PORT or 3055)
- *
- * Exit codes: 0 done, 2 refused (other agents connected / lock held), 1 failed.
- * The rule and the recovery steps are in AGENTS.md ("Restarting safely").
- */
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const USAGE = `figma-restart: load a change into the running relay, plugin or live checkout without cutting off other agents.
+
+  node scripts/figma-restart.mjs status    who is connected and whether anything is in flight
+  node scripts/figma-restart.mjs relay     build, restart the relay, check the plugin answers
+  node scripts/figma-restart.mjs plugin    build, reopen the Figma plugin, check it answers
+  node scripts/figma-restart.mjs all       relay and plugin
+  node scripts/figma-restart.mjs deploy    move the live checkout from its last completed deploy to origin/main, build,
+                                           restart what changed, roll back if it doesn't work, tag live-*/rollback-*
+
+Options:
+  --repo <dir>     checkout to act on (default FIGMA_LIVE_CHECKOUT, else this script's checkout)
+  --idle <s>       seconds without commands before a restart (default 120)
+  --wait <s>       give up after <s> seconds of waiting for quiet (default: --idle)
+  --channel <id>   plugin channel to restart and check (default: every channel with a plugin)
+  --ref <ref>      what deploy moves to (default origin/main)
+  --retry <tag>    deploy again a commit that was rolled back, when the cause was not the commit
+                   (repeat it for each rollback that deploy lists)
+  --ping-timeout <s>  seconds a plugin has to answer after a restart (default 45)
+  --no-build       skip bun run build (relay, plugin, all)
+  --no-record      do not tag the deploy or restart
+  --here           allow moving the relay to --repo when it runs from another checkout
+  --force          restart even with commands in flight (only with Franco's go)
+  --dry-run        say what would happen, change nothing
+  --port <n>       relay port (default FIGMA_SOCKET_PORT or 3055)
+
+Exit codes: 0 done, 2 refused or deferred (nothing changed), 1 failed. See docs/restarting.md and docs/ops.md.`;
+
+const WebSocketClient = globalThis.WebSocket ?? (await import("ws")).default;
 const SCRIPT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STATE_DIR = path.join(os.homedir(), ".claude-talk-to-figma");
 const LOCK = path.join(STATE_DIR, "restart.lock");
-const LOG = path.join(os.tmpdir(), "claude-talk-to-figma-socket.log"); // same log as the MCP autostart
-
-// ─── Arguments ────────────────────────────────────────────────────────────
+const LOG = path.join(os.tmpdir(), "claude-talk-to-figma-socket.log");
 
 const argv = process.argv.slice(2);
+const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout"];
 const flag = (name) => argv.includes(`--${name}`);
 const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
 };
-const target = argv.find((a) => !a.startsWith("--") && !isOptValue(a)) || "status";
-function isOptValue(a) {
-  const i = argv.indexOf(a);
-  return i > 0 && ["--wait", "--allow-agents", "--channel", "--port", "--repo"].includes(argv[i - 1]);
+const positional = argv.filter((a, i) => !a.startsWith("--") && !VALUE_OPTS.includes(argv[i - 1]));
+const target = positional[0] || "status";
+const TARGETS = ["relay", "plugin", "all", "status", "deploy", "help"];
+if (flag("help") || target === "help") {
+  console.log(USAGE);
+  process.exit(0);
 }
-if (!["relay", "plugin", "all", "status"].includes(target)) {
-  console.error(`Unknown target "${target}". Use relay, plugin, all or status.`);
+if (!TARGETS.includes(target)) {
+  console.error(`Unknown target "${target}".\n\n${USAGE}`);
   process.exit(1);
 }
-// The checkout whose dist/ the relay runs from (the live one sessions use), default this one.
-const REPO = path.resolve(opt("repo", SCRIPT_REPO));
+
+const REPO_ARG = path.resolve(opt("repo", process.env.FIGMA_LIVE_CHECKOUT || SCRIPT_REPO));
+const REPO = fs.existsSync(REPO_ARG) ? fs.realpathSync(REPO_ARG) : REPO_ARG;
 const PORT = Number(opt("port", process.env.FIGMA_SOCKET_PORT || 3055));
-const WAIT_S = Number(opt("wait", 0));
-const ALLOW_AGENTS = Number(opt("allow-agents", 0));
+const IDLE_S = Number(opt("idle", 120));
+const WAIT_S = Math.max(Number(opt("wait", IDLE_S)), IDLE_S);
 const ONLY_CHANNEL = opt("channel", null);
+const REF = opt("ref", "origin/main");
+const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
+const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
 const DRY = flag("dry-run");
 const FORCE = flag("force");
+const RECORD = !flag("no-record");
 const STATUS_URL = `http://127.0.0.1:${PORT}/status`;
+const WHO = process.env.ORCA_AGENT_SESSION_ID
+  ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}`
+  : process.env.CLAUDE_CODE_SESSION_ID
+    ? `claude_session_id:${process.env.CLAUDE_CODE_SESSION_ID}`
+    : `${os.userInfo().username}@${os.hostname()}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (msg) => console.log(msg);
 
-// ─── Relay status ─────────────────────────────────────────────────────────
+class Refused extends Error {}
 
 async function getStatus() {
   try {
@@ -75,7 +92,6 @@ async function getStatus() {
   }
 }
 
-/** Who is connected. `channels` exists from the relay of 2026-12-16 on; older relays only have agentCount. */
 function summarize(status) {
   const q = status.queue || {};
   const channels = status.channels || null;
@@ -84,17 +100,17 @@ function summarize(status) {
   const processing = (q.channels || []).some((c) => c.isProcessing);
   const pluginChannels = channels
     ? channels.filter((c) => c.plugins > 0).map((c) => c.channel)
-    : (q.channels || []).map((c) => c.channel); // old relay: channels that have a queue
+    : (q.channels || []).map((c) => c.channel);
   return {
     agents,
     pending: q.pendingRequests || 0,
     queued,
     processing,
+    commandsSeen: status.stats?.queuedCommands ?? 0,
     pluginCount: q.pluginCount || 0,
     connections: status.stats?.activeConnections ?? 0,
     pluginChannels,
     channels,
-    exact: Boolean(channels),
   };
 }
 
@@ -103,17 +119,78 @@ function describe(s) {
     ? s.channels.map((c) => `${c.channel}: ${c.agents} agent(s), ${c.plugins} plugin(s)`).join("; ") || "no channels"
     : `agentCount=${s.agents} pluginCount=${s.pluginCount} (old relay: no per-channel counts)`;
   return `${per}. In flight: ${s.pending} request(s), ${s.queued} queued${s.processing ? ", one processing" : ""}. ` +
-    `Open connections: ${s.connections} (idle MCP servers that never joined a channel are harmless).`;
+    `Open connections: ${s.connections}.`;
 }
 
-const busyReason = (s) =>
-  s.agents > ALLOW_AGENTS
-    ? `${s.agents} agent(s) joined to a channel (allowed: ${ALLOW_AGENTS})`
-    : s.pending > 0 || s.queued > 0 || s.processing
-      ? "commands are in flight"
-      : null;
+const inFlight = (s) => s.pending > 0 || s.queued > 0 || s.processing;
 
-// ─── Relay process ────────────────────────────────────────────────────────
+function listening() {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port: PORT });
+    const done = (v) => {
+      socket.destroy();
+      resolve(v);
+    };
+    socket.setTimeout(2000, () => done(true));
+    socket.on("connect", () => done(true));
+    socket.on("error", () => done(false));
+  });
+}
+
+async function relayState() {
+  const status = await getStatus();
+  if (status) return { state: "up", status, s: summarize(status) };
+  return { state: (await listening()) ? "unresponsive" : "down", status: null, s: null };
+}
+
+class QuietWatch {
+  quietSince = null;
+  lastSeen = null;
+  down = false;
+  agents = 0;
+  waited = 0;
+  reason = null;
+  last = null;
+
+  async poll({ ownCommands = 0 } = {}) {
+    const { state, s } = await relayState();
+    const now = Date.now();
+    this.last = s;
+    this.down = state === "down";
+    if (state !== "up") {
+      this.quietSince = null;
+      this.lastSeen = null;
+      this.reason = this.down ? null : "the relay is running but does not answer /status";
+      return;
+    }
+    this.agents = s.agents;
+    const expected = this.lastSeen === null ? null : this.lastSeen + ownCommands;
+    if (inFlight(s)) {
+      this.quietSince = null;
+      this.reason = "commands are in flight";
+    } else {
+      if (this.quietSince === null || s.commandsSeen !== expected) this.quietSince = now;
+      this.reason = `the relay has not been seen quiet for ${IDLE_S} s`;
+    }
+    this.lastSeen = s.commandsSeen;
+  }
+
+  get quiet() {
+    return this.down || (this.quietSince !== null && Date.now() - this.quietSince >= IDLE_S * 1000);
+  }
+
+  async wait() {
+    const started = Date.now();
+    await this.poll();
+    while (!this.quiet && Date.now() - started < WAIT_S * 1000 + 500) {
+      const left = this.quietSince === null ? 1000 : IDLE_S * 1000 - (Date.now() - this.quietSince);
+      await sleep(Math.min(5000, Math.max(100, left)));
+      await this.poll();
+    }
+    this.waited += Math.round((Date.now() - started) / 1000);
+    return this.quiet;
+  }
+}
 
 function sh(cmd, args) {
   try {
@@ -123,13 +200,24 @@ function sh(cmd, args) {
   }
 }
 
+const git = (...args) => execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const gitOk = (...args) => {
+  try {
+    git(...args);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 function relayProcess() {
   const pid = sh("lsof", ["-nP", `-iTCP:${PORT}`, "-sTCP:LISTEN", "-t"]).split("\n")[0];
   if (!pid) return null;
   const command = sh("ps", ["-o", "command=", "-p", pid]);
   const cwd = (sh("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"]).split("\n").find((l) => l.startsWith("n")) || "n").slice(1);
   const scriptArg = command.split(/\s+/).find((a) => /socket\.c?js$/.test(a));
-  const script = scriptArg ? path.resolve(cwd || "/", scriptArg) : null;
+  const resolved = scriptArg ? path.resolve(cwd || "/", scriptArg) : null;
+  const script = resolved && fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
   return { pid: Number(pid), command, script };
 }
 
@@ -144,14 +232,24 @@ function findBun() {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
-const portFree = async () => !(await getStatus()) && !relayProcess();
+function build() {
+  log("Building (bun run build)…");
+  bun(["run", "build"]);
+}
+
+function bun(args) {
+  const bin = findBun();
+  if (!bin) throw new Error("bun not found");
+  execFileSync(bin, args, { cwd: REPO, stdio: ["ignore", "ignore", "inherit"] });
+}
+
+const portFree = async () => !(await listening());
 
 async function restartRelay(proc) {
-  const bun = findBun();
-  if (!bun) throw new Error("bun not found (the relay needs Bun)");
+  const bin = findBun();
+  if (!bin) throw new Error("bun not found (the relay needs Bun)");
   const socketJs = path.join(REPO, "dist", "socket.js");
   if (!fs.existsSync(socketJs)) throw new Error(`${socketJs} missing; run bun run build`);
-
   if (proc) {
     log(`Stopping relay pid ${proc.pid} (${proc.command})`);
     process.kill(proc.pid, "SIGTERM");
@@ -163,7 +261,7 @@ async function restartRelay(proc) {
     }
   }
   const out = fs.openSync(LOG, "a");
-  const child = spawn(bun, ["run", socketJs], {
+  const child = spawn(bin, ["run", socketJs], {
     detached: true,
     stdio: ["ignore", out, out],
     cwd: REPO,
@@ -180,22 +278,20 @@ async function restartRelay(proc) {
   throw new Error(`relay did not answer ${STATUS_URL} within 10 s; see ${LOG}`);
 }
 
-// ─── Plugin ───────────────────────────────────────────────────────────────
-
-/** Join `channel` like an agent, ping the plugin, leave. Resolves with the ping result or null. */
 function pingPlugin(channel, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let ws;
-    const done = (v) => {
+    let sent = 0;
+    const done = (result) => {
       clearTimeout(timer);
       try { ws.close(); } catch {}
-      resolve(v);
+      resolve({ sent, result });
     };
     const timer = setTimeout(() => done(null), timeoutMs);
     const joinId = randomUUID();
     const pingId = randomUUID();
     try {
-      ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+      ws = new WebSocketClient(`ws://127.0.0.1:${PORT}`);
     } catch {
       return done(null);
     }
@@ -208,6 +304,7 @@ function pingPlugin(channel, timeoutMs = 4000) {
       if (!m || typeof m !== "object") return;
       if (m.id === joinId) {
         ws.send(JSON.stringify({ id: pingId, type: "message", channel, message: { id: pingId, command: "ping", params: { commandId: pingId } } }));
+        sent = 1;
       } else if (m.id === pingId && !m.command) {
         done(m.error || m.result?.error ? null : m.result);
       }
@@ -215,14 +312,65 @@ function pingPlugin(channel, timeoutMs = 4000) {
   });
 }
 
-async function waitForPlugin(channel, { seconds, notStartedAt }) {
-  const until = Date.now() + seconds * 1000;
+async function waitForPlugin(channel, notStartedAt) {
+  const until = Date.now() + PING_TIMEOUT_S * 1000;
   while (Date.now() < until) {
-    const r = await pingPlugin(channel);
-    if (r && (notStartedAt === undefined || r.startedAt !== notStartedAt)) return r;
-    await sleep(1500);
+    const { result } = await pingPlugin(channel);
+    if (result && (!notStartedAt || result.startedAt !== notStartedAt)) return result;
+    await sleep(1000);
   }
   return null;
+}
+
+function checkMcpStarts() {
+  const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [serverJs, "--port=1"], {
+      cwd: REPO,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, FIGMA_SOCKET_AUTOSTART: "0", FIGMA_PLUGIN_AUTOLAUNCH: "0" },
+    });
+    let out = "";
+    let err = "";
+    let tools = null;
+    let problem = "it exited before answering";
+    const stop = (why) => {
+      problem = why;
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => stop("it did not answer initialize and tools/list within 20 s"), 20_000);
+    const send = (m) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+    child.stdin.on("error", () => {});
+    child.stderr.on("data", (d) => { err = (err + d).slice(-2000); });
+    child.stdout.on("data", (d) => {
+      out += d;
+      const lines = out.split("\n");
+      out = lines.pop();
+      for (const line of lines) {
+        let m;
+        try { m = JSON.parse(line); } catch { continue; }
+        if (m.error) return stop(`it answered with an error: ${m.error.message}`);
+        if (m.id === 1) {
+          send({ method: "notifications/initialized" });
+          send({ id: 2, method: "tools/list", params: {} });
+        } else if (m.id === 2) {
+          tools = m.result?.tools?.length || 0;
+          stop("it lists no tools");
+        }
+      }
+    });
+    child.on("error", (e) => stop(e.message));
+    child.on("close", () => {
+      clearTimeout(timer);
+      if (tools) {
+        log(`MCP server starts and lists ${tools} tools.`);
+        return resolve();
+      }
+      const cause = err.split("\n").find((l) => /error/i.test(l))?.trim();
+      reject(new Error(`the built MCP server does not start: ${problem}${cause ? ` (${cause})` : ""}`));
+    });
+    send({ id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "figma-restart", version: "1" } } });
+  });
 }
 
 function relaunchPlugin(channel) {
@@ -239,8 +387,6 @@ function rememberedChannels() {
   }
 }
 
-// ─── MCP servers ──────────────────────────────────────────────────────────
-
 function staleMcpServers() {
   const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
   let built;
@@ -253,140 +399,422 @@ function staleMcpServers() {
   return { total: rows.length, stale: stale.length };
 }
 
-// ─── Lock ─────────────────────────────────────────────────────────────────
-
 function takeLock() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  try {
-    const pid = Number(fs.readFileSync(LOCK, "utf8"));
-    if (pid && pid !== process.pid) {
-      try {
-        process.kill(pid, 0);
-        return pid; // another restart is running
-      } catch {}
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(LOCK, String(process.pid), { flag: "wx" });
+      process.on("exit", () => { try { fs.unlinkSync(LOCK); } catch {} });
+      return null;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
     }
-  } catch {}
-  fs.writeFileSync(LOCK, String(process.pid));
-  process.on("exit", () => { try { fs.unlinkSync(LOCK); } catch {} });
-  return null;
+    const pid = Number(fs.readFileSync(LOCK, "utf8"));
+    try {
+      process.kill(pid, 0);
+      return pid;
+    } catch {
+      fs.rmSync(LOCK, { force: true });
+    }
+  }
+  return "unknown";
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────
-
-async function main() {
-  let status = await getStatus();
-  const proc = relayProcess();
-  log(`Relay ${STATUS_URL}: ${status ? `up (pid ${proc?.pid ?? "?"}, ${proc?.script ?? proc?.command ?? "?"})` : "down"}`);
-  if (status) log(describe(summarize(status)));
-  if (target === "status") return 0;
-
-  const holder = takeLock();
-  if (holder) {
-    console.error(`Refused: another figma-restart (pid ${holder}) is running.`);
-    return 2;
+function checkRelayOrigin(proc) {
+  if (proc?.script && proc.script !== path.join(REPO, "dist", "socket.js") && !flag("here")) {
+    throw new Refused(
+      `the running relay comes from ${proc.script}, not ${REPO}. ` +
+      `Pass --repo <that checkout>, or --here to move the relay to this one.`
+    );
   }
+}
 
+async function ensureQuiet(watch) {
+  if (await watch.wait()) return;
+  if (FORCE) {
+    log(`--force: going ahead although ${watch.reason}. Agents with a command in flight must check whether it applied before retrying (docs/restarting.md).`);
+    watch.forced = true;
+    return;
+  }
+  throw new Refused(`${watch.reason} (waited ${watch.waited} s).${watch.last ? ` ${describe(watch.last)}` : ""} Nothing was restarted; try again later or pass --wait <s>.`);
+}
+
+async function quietBaseline(watch) {
+  await ensureQuiet(watch);
+  const { status, s } = await relayState();
+  const connected = status ? s.pluginChannels.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL) : [];
+  const startedAt = {};
+  const answering = [];
+  let sent = 0;
+  for (const ch of connected) {
+    const ping = await pingPlugin(ch);
+    sent += ping.sent;
+    if (!ping.result) {
+      log(`Plugin ${ch}: connected but does not answer ping; its answer is not required after the restart.`);
+      continue;
+    }
+    answering.push(ch);
+    startedAt[ch] = ping.result.startedAt;
+  }
+  if (!watch.forced) {
+    await watch.poll({ ownCommands: sent });
+    if (!watch.quiet) await ensureQuiet(watch);
+  }
+  return { connected, answering, startedAt };
+}
+
+async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart = () => {} }) {
+  if (relay) {
+    const proc = relayProcess();
+    if (!proc && (await listening())) throw new Error(`something listens on port ${PORT} but its process could not be found`);
+    onRestart({ relay: true });
+    await restartRelay(proc);
+  }
+  const failed = new Set();
+  for (const ch of reopen) {
+    onRestart({ plugin: ch });
+    try {
+      log(`Plugin ${ch}: ${relaunchPlugin(ch)}`);
+    } catch (e) {
+      failed.add(ch);
+      log(`Plugin ${ch}: reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
+    }
+  }
+  for (const ch of expect) {
+    if (failed.has(ch)) continue;
+    const r = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null);
+    if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
+    else {
+      failed.add(ch);
+      log(`Plugin ${ch}: no answer within ${PING_TIMEOUT_S} s.`);
+    }
+  }
+  const checked = [...new Set([...reopen, ...expect])];
+  if (!checked.length) log("No plugin was answering before: nothing to check. Agents' first command autolaunches the plugin.");
+  const ok = failed.size === 0;
+  return { ok, ping: checked.length ? (ok ? "ok" : "fail") : "skipped" };
+}
+
+function nextTag(prefix) {
+  const d = new Date();
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  gitOk("fetch", "-q", "origin", "--tags");
+  const taken = git("tag", "-l", `${prefix}-${day}-*`).split("\n").filter(Boolean)
+    .map((t) => Number(t.split("-").pop())).filter(Number.isFinite);
+  return `${prefix}-${day}-${taken.length ? Math.max(...taken) + 1 : 1}`;
+}
+
+function yaml(fields) {
+  return Object.entries(fields)
+    .map(([k, v]) => `${k}: ${Array.isArray(v) ? `[${v.join(", ")}]` : v}`)
+    .join("\n");
+}
+
+function record(prefix, sha, title, fields) {
+  if (!RECORD || DRY) return;
+  try {
+    const tag = nextTag(prefix);
+    git("tag", "-a", tag, sha, "-m", `${title}\n\n${yaml({ at: new Date().toISOString(), who: WHO, ...fields })}`);
+    git("push", "-q", "origin", tag);
+    log(`Recorded ${tag}.`);
+  } catch (e) {
+    log(`Could not record the ${prefix} tag: ${(e.stderr || e.message || String(e)).toString().trim()}`);
+  }
+}
+
+const deployStatePath = () => path.resolve(REPO, git("rev-parse", "--git-path", "figma-deploy.json"));
+
+function readDeployState() {
+  try {
+    return JSON.parse(fs.readFileSync(deployStatePath(), "utf8"));
+  } catch (e) {
+    if (e.code === "ENOENT") return { deployed: null, pending: null };
+    throw new Error(`cannot read ${deployStatePath()}: ${e.message}`);
+  }
+}
+
+function writeDeployState(state) {
+  const file = deployStatePath();
+  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ ...state, at: new Date().toISOString() }, null, 2)}\n`);
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+function checkoutOnMain() {
+  if (!gitOk("rev-parse", "HEAD")) return null;
+  const head = git("rev-parse", "HEAD");
+  const onMain = git("rev-parse", "--abbrev-ref", "HEAD") === "main"
+    && !git("status", "--porcelain")
+    && gitOk("merge-base", "--is-ancestor", head, REF);
+  return onMain ? head : null;
+}
+
+async function restartTarget(state, proc) {
   const doRelay = target === "relay" || target === "all";
   const doPlugin = target === "plugin" || target === "all";
-
-  if (doRelay && proc?.script && proc.script !== path.join(REPO, "dist", "socket.js") && !flag("here")) {
-    console.error(
-      `Refused: the running relay comes from ${proc.script}, not this checkout (${REPO}).\n` +
-      `Pass --repo <that checkout> (after merging and pulling there), or --here to move the relay to this one.`
-    );
-    return 2;
-  }
-
-  // Never restart under other agents' feet.
-  if (status) {
-    let s = summarize(status);
-    let reason = busyReason(s);
-    const until = Date.now() + WAIT_S * 1000;
-    while (reason && !FORCE && Date.now() < until) {
-      log(`Waiting: ${reason}…`);
-      await sleep(5000);
-      status = await getStatus();
-      if (!status) { reason = null; break; }
-      s = summarize(status);
-      reason = busyReason(s);
-    }
-    if (reason && !FORCE) {
-      console.error(
-        `Refused: ${reason}. ${describe(s)}\n` +
-        `Never restart while other agents are connected. Wait (--wait <s>) or ask them to finish.`
-      );
-      return 2;
-    }
-    if (reason && FORCE) {
-      log(`--force: restarting although ${reason}. Connected agents must recover (AGENTS.md, "Restarting safely"):`);
-      log("  their in-flight command fails; they retry it after checking whether it applied (get_node_info).");
-    }
-  }
-
-  const before = status ? summarize(status) : null;
-  const channels = ONLY_CHANNEL
-    ? [ONLY_CHANNEL]
-    : before?.pluginChannels.length ? before.pluginChannels : rememberedChannels();
-
+  const built = !flag("no-build");
+  if (doRelay) checkRelayOrigin(proc);
   if (DRY) {
-    log(`Dry run. Would: ${flag("no-build") ? "" : "bun run build; "}` +
+    log(`Dry run. Would: wait for ${IDLE_S} s of quiet; ${built ? "bun run build; check the MCP server starts; " : ""}` +
       `${doRelay ? `restart the relay from ${REPO}/dist/socket.js; ` : ""}` +
-      `${doPlugin ? `reopen the plugin for ${channels.join(", ") || "(no known channel)"}; ` : ""}` +
-      `check the plugin answers on ${channels.join(", ") || "(no known channel)"}.`);
+      `${doPlugin ? "reopen the plugin; " : ""}check the plugin answers.`);
+    return 0;
+  }
+  const watch = new QuietWatch();
+  await ensureQuiet(watch);
+  if (built) {
+    build();
+    await checkMcpStarts();
+  }
+  const before = await quietBaseline(watch);
+  const wanted = ONLY_CHANNEL ? [ONLY_CHANNEL] : before.connected.length ? before.connected : rememberedChannels();
+  const reopen = doPlugin ? wanted : [];
+  const result = await restartPieces({
+    relay: doRelay,
+    reopen,
+    expect: doPlugin ? [...new Set([...reopen, ...before.answering])] : before.answering,
+    startedAt: before.startedAt,
+  });
+  const head = checkoutOnMain();
+  if (!head) {
+    log(`Not recorded: ${REPO} is not a clean main on ${REF}.`);
+    return result.ok ? 0 : 1;
+  }
+  record("restart", head, `restart ${target}`, {
+    what: target,
+    sha: head.slice(0, 12),
+    waited_s: watch.waited,
+    agents_at_restart: watch.agents,
+    forced: Boolean(watch.forced),
+    ping: result.ping,
+  });
+  if (target === "all" && built && result.ok) {
+    writeDeployState({ deployed: head, pending: null });
+    log(`${head.slice(0, 12)} is now the last completed deploy of ${REPO}.`);
+  }
+  return result.ok ? 0 : 1;
+}
+
+function changedPieces(from, to) {
+  const files = git("diff", "--name-only", from, to).split("\n").filter(Boolean);
+  return {
+    relay: files.includes("src/socket.ts"),
+    plugin: files.some((f) => f.startsWith("src/claude_mcp_plugin/")),
+    mcp: files.some((f) => f.startsWith("src/talk_to_figma_mcp/")),
+    install: files.some((f) => f === "package.json" || f === "bun.lock"),
+  };
+}
+
+function prsBetween(from, to) {
+  const found = git("log", "--format=%s", `${from}..${to}`).split("\n")
+    .map((s) => s.match(/\(#(\d+)\)\s*$/) || s.match(/^Merge pull request #(\d+) /)).filter(Boolean).map((m) => Number(m[1]));
+  return [...new Set(found)].reverse();
+}
+
+const fixedRollbacks = (text) =>
+  [...(text || "").matchAll(/^Fixes-Rollback:[ \t]*(rollback-\d{8}-\d+(?:[ \t,]+rollback-\d{8}-\d+)*)[ \t\r]*$/gim)]
+    .flatMap((m) => m[1].split(/[ \t,]+/));
+
+function unresolvedRollbacks(from, to) {
+  const isIn = (sha, ref) => gitOk("merge-base", "--is-ancestor", sha, ref);
+  return git("for-each-ref", "--format=%(refname:short) %(*objectname)", "refs/tags/rollback-*")
+    .split("\n").filter(Boolean).map((l) => l.split(" "))
+    .filter(([tag, sha]) => {
+      if (RETRY.includes(tag) || !sha || !isIn(sha, to) || isIn(sha, from)) return false;
+      return !fixedRollbacks(git("log", "--format=%B", `${sha}..${to}`)).includes(tag);
+    })
+    .map(([tag]) => tag);
+}
+
+function moveTo(sha, install, how) {
+  if (how === "forward") git("merge", "--ff-only", "-q", sha);
+  else git("reset", "-q", "--hard", sha);
+  if (install) bun(["install", "--frozen-lockfile"]);
+  build();
+}
+
+async function settle(seconds) {
+  const until = Date.now() + seconds * 1000;
+  for (;;) {
+    const { state, s } = await relayState();
+    if (state !== "up" || !inFlight(s)) return;
+    if (Date.now() >= until) {
+      log(`Commands were still in flight after ${seconds} s; rolling back anyway.`);
+      return;
+    }
+    await sleep(500);
+  }
+}
+
+async function rollback(pending) {
+  pending.step = "rollback";
+  writeDeployState({ deployed: pending.from, pending });
+  log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
+  try {
+    moveTo(pending.from, pending.install, "back");
+  } catch (e) {
+    throw new Error(`the rollback to ${pending.from.slice(0, 12)} did not finish: ${(e.stderr || e.message).toString().trim()}. Run deploy again to finish it`);
+  }
+  let rollbackPing = "skipped";
+  if (pending.restarted.relay || pending.restarted.plugins.length) {
+    await settle(60);
+    try {
+      const back = await restartPieces({ relay: pending.restarted.relay, reopen: pending.restarted.plugins, expect: pending.expect });
+      rollbackPing = back.ping;
+    } catch (e) {
+      rollbackPing = `error: ${(e.message || String(e)).split("\n")[0]}`;
+    }
+  } else {
+    log("Nothing had been restarted, so nothing is restarted now.");
+  }
+  record("rollback", pending.to, `rollback of ${pending.to.slice(0, 12)}`, {
+    ...pending.fields,
+    ping: pending.ping,
+    rollback: true,
+    restarted: [pending.restarted.relay && "relay", ...pending.restarted.plugins.map((ch) => `plugin ${ch}`)].filter(Boolean),
+    reason: JSON.stringify(pending.reason.split("\n")[0]),
+    rollback_ping: rollbackPing,
+  });
+  writeDeployState({ deployed: pending.from, pending: null });
+  return 1;
+}
+
+async function deploy(state, proc) {
+  const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+  if (branch !== "main") throw new Refused(`${REPO} is on "${branch}"; deploy only moves a checkout on main.`);
+  if (git("status", "--porcelain")) throw new Refused(`${REPO} has uncommitted changes; commit them through a PR or remove them first.`);
+  git("fetch", "-q", "origin", "--tags");
+  const { deployed: from, pending: left } = readDeployState();
+  if (!from) {
+    throw new Refused(`${REPO} has no completed deploy to start from. The first time is by hand: bun install, then figma-restart.mjs all (docs/ops.md).`);
+  }
+  if (left?.step === "rollback") {
+    log(`The rollback of ${left.to.slice(0, 12)} was interrupted; finishing it.`);
+    if (DRY) return 0;
+    return rollback(left);
+  }
+  const head = git("rev-parse", "HEAD");
+  const to = git("rev-parse", `${REF}^{commit}`);
+  if (from === to && head === to && !left) {
+    log(`Nothing to deploy: ${to.slice(0, 12)} is the last completed deploy.`);
+    return 0;
+  }
+  if (left) log(`The deploy of ${left.to.slice(0, 12)} was interrupted; deploying again from ${from.slice(0, 12)}.`);
+  for (const [sha, what] of [[head, "is at"], [from, "last deployed"]]) {
+    if (!gitOk("merge-base", "--is-ancestor", sha, to)) {
+      throw new Refused(`${REPO} ${what} ${sha.slice(0, 12)}, which is not in ${REF}; fix that by hand.`);
+    }
+  }
+  const blocked = unresolvedRollbacks(from, to);
+  if (blocked.length) {
+    throw new Refused(
+      `${REF} still has what was rolled back in ${blocked.join(", ")}. Merge a fix or a revert whose PR body has:\n` +
+      `${blocked.map((tag) => `Fixes-Rollback: ${tag}`).join("\n")}\n` +
+      `If the cause was not the commit, run deploy with ${blocked.map((tag) => `--retry ${tag}`).join(" ")}.`
+    );
+  }
+
+  const pieces = changedPieces(from, to);
+  const restarted = left?.restarted ?? { relay: false, plugins: [] };
+  pieces.relay ||= restarted.relay;
+  pieces.plugin ||= restarted.plugins.length > 0;
+  pieces.install ||= Boolean(left?.install);
+  const prs = prsBetween(from, to);
+  const restarts = { relay: pieces.relay && state !== "down", plugin: pieces.plugin && state !== "down" };
+  const needsQuiet = restarts.relay || restarts.plugin;
+  const what = [pieces.relay && "relay", pieces.plugin && "plugin", pieces.mcp && "mcp"].filter(Boolean);
+  log(`Deploy ${from.slice(0, 12)} → ${to.slice(0, 12)} (PRs ${prs.map((n) => `#${n}`).join(", ") || "none"}). Changes: ${what.join(", ") || "no running piece"}.`);
+  if (restarts.relay) checkRelayOrigin(proc);
+  if (DRY) {
+    log(`Dry run. Would: fast-forward to ${to.slice(0, 12)}; ${pieces.install ? "bun install; " : ""}bun run build; check the MCP server starts; ` +
+      `${needsQuiet ? `wait for ${IDLE_S} s of quiet; ` : ""}${restarts.relay ? "restart the relay; " : ""}${restarts.plugin ? "reopen the connected plugins; " : ""}tag live-*.`);
     return 0;
   }
 
-  if (!flag("no-build")) {
-    log("Building (bun run build)…");
-    const bun = findBun();
-    if (!bun) throw new Error("bun not found");
-    execFileSync(bun, ["run", "build"], { cwd: REPO, stdio: ["ignore", "ignore", "inherit"] });
-  }
+  const watch = new QuietWatch();
+  if (needsQuiet) await ensureQuiet(watch);
+  const pending = {
+    step: "deploy",
+    from,
+    to,
+    install: pieces.install,
+    restarted,
+    expect: [],
+    ping: "skipped",
+    reason: null,
+    fields: {},
+  };
+  const describeDeploy = () => ({
+    what: what.length ? what.join("+") : "none",
+    from: from.slice(0, 12),
+    to: to.slice(0, 12),
+    prs,
+    waited_s: watch.waited,
+    agents_at_restart: watch.agents,
+    forced: Boolean(watch.forced),
+  });
+  writeDeployState({ deployed: from, pending });
 
-  // Note each plugin's startedAt so a reopen can be told apart from the old copy.
-  const startedAt = {};
-  if (doPlugin && status) {
-    for (const ch of channels) startedAt[ch] = (await pingPlugin(ch))?.startedAt;
-  }
-
-  if (doRelay) await restartRelay(status ? proc : null);
-
-  let ok = true;
-  for (const ch of channels) {
-    if (doPlugin) {
-      try {
-        log(`Plugin ${ch}: ${relaunchPlugin(ch)}`);
-      } catch (e) {
-        ok = false;
-        log(`Plugin ${ch}: reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
-        continue;
-      }
+  try {
+    moveTo(to, pieces.install, "forward");
+    await checkMcpStarts();
+    if (needsQuiet) {
+      const before = await quietBaseline(watch);
+      pending.expect = before.answering;
+      const result = await restartPieces({
+        relay: restarts.relay,
+        reopen: restarts.plugin ? before.answering : [],
+        expect: before.answering,
+        startedAt: before.startedAt,
+        onRestart: ({ relay, plugin }) => {
+          if (relay) pending.restarted.relay = true;
+          if (plugin) pending.restarted.plugins.push(plugin);
+          writeDeployState({ deployed: from, pending });
+        },
+      });
+      pending.ping = result.ping;
+      if (!result.ok) throw new Error("the plugin did not answer ping after the restart");
     }
-    const r = await waitForPlugin(ch, {
-      seconds: 45,
-      notStartedAt: doPlugin && startedAt[ch] ? startedAt[ch] : undefined,
-    });
-    if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "before startedAt existed"}).`);
-    else {
-      ok = false;
-      log(`Plugin ${ch}: no answer within 45 s. The next agent command autolaunches it; if that fails, open it in Figma.`);
+  } catch (e) {
+    if (e instanceof Refused) {
+      log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back without restarting anything.`);
+      moveTo(from, pieces.install, "back");
+      writeDeployState({ deployed: from, pending: restarted.relay || restarted.plugins.length ? pending : null });
+      throw e;
     }
+    pending.reason = (e.stderr || e.message || String(e)).toString().trim();
+    pending.fields = describeDeploy();
+    return rollback(pending);
   }
-  if (!channels.length) log("No plugin channel known: nothing to check. Agents' first command autolaunches the plugin.");
 
-  const mcp = staleMcpServers();
-  if (mcp && mcp.stale > 0) {
-    log(`${mcp.stale} of ${mcp.total} MCP server process(es) started before this build and still run the old MCP code. ` +
-      "That only matters for MCP-side changes: each session picks them up after /mcp → Reconnect (or a new session).");
+  record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false });
+  writeDeployState({ deployed: to, pending: null });
+  if (pieces.mcp) {
+    const mcp = staleMcpServers();
+    log(`MCP changes reach each session after /mcp → Reconnect or a new session${mcp ? ` (${mcp.stale} of ${mcp.total} MCP servers run the old build)` : ""}.`);
   }
-  status = await getStatus();
-  if (status) log(`Now: ${describe(summarize(status))}`);
-  return ok ? 0 : 1;
+  return 0;
+}
+
+async function main() {
+  const { state, s } = await relayState();
+  const proc = relayProcess();
+  log(`Relay ${STATUS_URL}: ${state === "down" ? "down" : `${state} (pid ${proc?.pid ?? "?"}, ${proc?.script ?? proc?.command ?? "?"})`}`);
+  if (s) log(describe(s));
+  log(`Checkout: ${REPO}`);
+  if (target === "status") return 0;
+
+  const holder = takeLock();
+  if (holder) throw new Refused(`another figma-restart (pid ${holder}) is running.`);
+  return target === "deploy" ? deploy(state, proc) : restartTarget(state, proc);
 }
 
 main()
   .then((code) => process.exit(code))
   .catch((e) => {
+    if (e instanceof Refused) {
+      console.error(`Refused: ${e.message}`);
+      process.exit(2);
+    }
     console.error(`figma-restart failed: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   });
