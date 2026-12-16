@@ -56,7 +56,12 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 ## Writes are read back
 
-The `set_*`, `rename_*`, `move_node`, `resize_node`, `rotate_node`, `apply_variable_to_node` and `switch_variable_mode` commands read the property back after writing. The plugin result carries `applied` with the values Figma kept. If Figma ignored or changed a value (a child of an auto layout frame, a hug-sized text, a layer inside an instance) the call fails with `NOT_APPLIED` naming each field, the requested value and the actual one. Other fields of the same call may have been written.
+Every command that writes reads the document again. The answer shows `applied` with the values Figma kept.
+
+- Changes to existing things fail with `NOT_APPLIED` when Figma ignored or changed a value (a child of an auto layout frame, a hug-sized text, a layer inside an instance). The message is JSON after the prefix: `{command, nodeId, fields: [{field, requested, actual}], hint}`. Other fields of the same call may have been written.
+- Creations never fail for that reason, so a node is not created twice: ignored position, size or name come back in `notApplied`. They fail only if the node does not exist or is not in the requested parent.
+- Numbers match within 0.01, color channels and opacity within 1/255.
+- What each check covers is in `WRITE_CHECKS` and `CREATE_CHECKS` in `code.js`. Some are structural (a boolean operation exists, an image fill is there), not a comparison of every input.
 
 ## Modification tools
 

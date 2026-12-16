@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sendCommandToFigma } from "../utils/websocket";
+import { sendCommandToFigma } from "../utils/applied";
 import fs from "fs";
 import path from "path";
 import os from "os";

@@ -27,6 +27,7 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 2. `src/talk_to_figma_mcp/types/index.ts`: add the name to `FigmaCommand`.
 3. `src/talk_to_figma_mcp/tools/<area>-tools.ts`: `server.tool(...)` with a zod schema and a description that says what it returns. Catch errors and return `Error <doing what>: <message>`.
 4. Creates nodes? Add it to `CREATION_COMMANDS` in `src/socket.ts`.
+5. Writes? Add it to `WRITE_CHECKS` (or `CREATE_CHECKS`) in `code.js` so it is read back, and import `sendCommandToFigma` from `../utils/applied` in the tool file.
 
 ## 3. Test
 

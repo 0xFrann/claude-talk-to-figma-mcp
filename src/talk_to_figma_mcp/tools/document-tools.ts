@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { sendCommandToFigma, joinChannel } from "../utils/websocket";
+import { sendCommandToFigma } from "../utils/applied";
+import { joinChannel } from "../utils/websocket";
 import { filterFigmaNode } from "../utils/figma-helpers";
 import { coerceJson } from "../utils/schema-helpers";
 
