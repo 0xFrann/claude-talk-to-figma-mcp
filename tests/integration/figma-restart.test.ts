@@ -183,9 +183,12 @@ describe("figma-restart deploy", () => {
     plugin.comesBack = false;
     f.relayChange();
     const cut = f.run("deploy", "--idle", "1");
-    await until("the new relay", () => Boolean(f.relayPid()) && f.relayPid() !== pid);
+    const changed = await until("the new relay", () => {
+      const now = f.relayPid();
+      return now !== pid && now;
+    });
     await f.kill(cut);
-    const changed = f.relayPid();
+    expect(f.relayPid()).toBe(changed);
     expect(f.deployState().pending).toMatchObject({ step: "deploy", restarted: { relay: true } });
 
     const to = f.commit("fix(relay): revert (#2)", { "src/socket.ts": `${before}\n` });
