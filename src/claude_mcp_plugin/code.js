@@ -6337,7 +6337,6 @@ async function setVariable(params) {
   }
 
   const metadataChanged = applyVariableMetadata(variable, params);
-  // Rename: an existing variable found by variableId takes the new name (keeps its id and every binding).
   if (variableId && name && name !== variable.name) {
     variable.name = name;
     metadataChanged.push("name");
@@ -7509,7 +7508,6 @@ async function createEffectStyle(params) {
 
 
 
-// Rename a local style (paint, text, effect or grid) by id. The id and every use stay.
 async function renameStyle(params) {
   const { styleId, name } = params || {};
   if (!styleId) throw new Error("Missing styleId parameter");
@@ -7521,7 +7519,6 @@ async function renameStyle(params) {
   return { id: style.id, oldName, name: style.name, type: style.type };
 }
 
-// List the nodes that use a local style (id, name, type, page, fields), without walking any page.
 async function getStyleConsumers(params) {
   const { styleId, limit = 200 } = params || {};
   if (!styleId) throw new Error("Missing styleId parameter");
