@@ -240,7 +240,8 @@ const AUTO_LAYOUT_PROPS = [
   "layoutMode", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing",
   "counterAxisSpacing", "primaryAxisAlignItems", "counterAxisAlignItems", "layoutSizingHorizontal",
   "layoutSizingVertical", "layoutWrap", "strokesIncludedInLayout", "clipsContent",
-  "minWidth", "maxWidth", "minHeight", "maxHeight"
+  "minWidth", "maxWidth", "minHeight", "maxHeight",
+  "gridRowCount", "gridColumnCount", "gridRowGap", "gridColumnGap"
 ];
 const CHILD_LAYOUT_PROPS = [
   "layoutSizingHorizontal", "layoutSizingVertical", "layoutGrow", "layoutAlign",
@@ -276,7 +277,7 @@ const WRITE_CHECKS = {
     return [["name", p.name, node.name]];
   },
   set_node_properties: function (node, p) {
-    return requestedProps(node, p, ["visible", "locked", "opacity", "clipsContent"]);
+    return requestedProps(node, p, ["visible", "locked", "opacity", "clipsContent", "arcData", "isExposedInstance"]);
   },
   set_corner_radius: function (node, p) {
     const corners = Array.isArray(p.corners) && p.corners.length === 4 && "topLeftRadius" in node ? p.corners : null;
@@ -303,6 +304,21 @@ const WRITE_CHECKS = {
   },
   set_text_content: function (node, p) {
     return [["characters", p.text, node.characters]];
+  },
+  set_text_properties: function (node, p) {
+    const checks = requestedProps(node, p, ["textTruncation", "maxLines"]);
+    (p.ranges || []).forEach(function (range, i) {
+      const fills = node.getRangeFills(range.start, range.end);
+      const paint = Array.isArray(fills) ? fills[0] : null;
+      if (range.color && !range.variableId) {
+        checks.push.apply(checks, paintChecks("ranges." + i, paint, range.color));
+      }
+      if (range.variableId) {
+        const bound = paint && paint.boundVariables ? paint.boundVariables.color : null;
+        checks.push(["ranges." + i + ".variable", true, boundIds(bound).length > 0]);
+      }
+    });
+    return checks;
   },
   set_font_name: function (node, p) {
     return [["fontName", { family: p.family, style: p.style || "Regular" }, node.fontName]];
@@ -523,6 +539,8 @@ async function runCommand(command, params) {
     case "bind_component_property":
       return await bindComponentProperty(params);
     // Nuevos comandos para propiedades de texto
+    case "set_text_properties":
+      return await setTextProperties(params);
     case "set_font_name":
       return await setFontName(params);
     case "set_font_size":
@@ -771,6 +789,7 @@ function readNodeExtras(node) {
   if ("componentPropertyReferences" in node && node.componentPropertyReferences) {
     component.componentPropertyReferences = node.componentPropertyReferences;
   }
+  if (node.type === "COMPONENT" || node.type === "COMPONENT_SET") component.key = node.key;
   if (Object.keys(component).length > 0) extras.component = component;
   return extras;
 }
@@ -1596,11 +1615,13 @@ async function resizeNode(params) {
     throw new Error(`Node not found with ID: ${nodeId}`);
   }
 
-  if (!("resize" in node)) {
+  const isSection = node.type === "SECTION";
+  if (!((isSection ? "resizeWithoutConstraints" : "resize") in node)) {
     throw new Error(`Node does not support resizing: ${nodeId}`);
   }
 
-  node.resize(width, height);
+  if (isSection) node.resizeWithoutConstraints(width, height);
+  else node.resize(width, height);
 
   return {
     id: node.id,
@@ -3070,6 +3091,10 @@ async function setAutoLayout(params) {
     // Set auto layout properties
     if (layoutMode) node.layoutMode = layoutMode;
 
+    for (const k of ["gridRowCount", "gridColumnCount", "gridRowGap", "gridColumnGap"]) {
+      if (params[k] !== undefined) node[k] = params[k];
+    }
+
     // Configure padding if provided
     if (paddingTop !== undefined) node.paddingTop = paddingTop;
     if (paddingBottom !== undefined) node.paddingBottom = paddingBottom;
@@ -3209,6 +3234,63 @@ async function setStrokeStyle(params) {
 }
 
 // Nuevas funciones para propiedades de texto
+
+async function setTextProperties(params) {
+  const { nodeId, textTruncation, maxLines, ranges } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  if (textTruncation === undefined && maxLines === undefined && !(ranges && ranges.length)) {
+    throw new Error("Nothing to set: pass textTruncation, maxLines or ranges");
+  }
+  const node = await getNodeByIdSafe(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type !== "TEXT") throw new Error(`Node is not a text node: ${nodeId}`);
+  if (maxLines !== undefined && maxLines !== null && textTruncation === "DISABLED") {
+    throw new Error("maxLines needs textTruncation ENDING");
+  }
+
+  const length = node.characters.length;
+  const paints = [];
+  for (const range of ranges || []) {
+    if (!(range.start >= 0 && range.end > range.start && range.end <= length)) {
+      throw new Error(`Invalid range ${range.start}-${range.end}: the text has ${length} characters`);
+    }
+    if (!range.color && !range.variableId) throw new Error("Each range needs color or variableId");
+    let paint = range.color ? safePaint(range.color) : { type: "SOLID", color: { r: 0, g: 0, b: 0 } };
+    if (!paint) throw new Error("Invalid color in range");
+    if (range.variableId) {
+      assertVariablesApi();
+      const variable = await resolveVariableRef(range.variableId);
+      if (variable.resolvedType !== "COLOR") throw new Error(`Variable "${variable.name}" is not a COLOR`);
+      paint = figma.variables.setBoundVariableForPaint(paint, "color", variable);
+    }
+    paints.push({ start: range.start, end: range.end, paint });
+  }
+
+  if (length > 0) {
+    for (const font of node.getRangeAllFontNames(0, length)) {
+      await figma.loadFontAsync(font);
+    }
+  } else {
+    await figma.loadFontAsync(node.fontName);
+  }
+
+  if (textTruncation !== undefined) node.textTruncation = textTruncation;
+  if (maxLines !== undefined) {
+    if (maxLines !== null && textTruncation === undefined) node.textTruncation = "ENDING";
+    node.maxLines = maxLines;
+  }
+  for (const item of paints) {
+    node.setRangeFills(item.start, item.end, [item.paint]);
+  }
+
+  return {
+    id: node.id,
+    name: node.name,
+    textTruncation: node.textTruncation,
+    maxLines: node.maxLines,
+    ranges: paints.length
+  };
+}
 
 async function setFontName(params) {
   const { nodeId, family, style } = params || {};
@@ -5427,7 +5509,7 @@ async function rotateNode(params) {
 
 // Set node properties (visibility, lock, opacity)
 async function setNodeProperties(params) {
-  const { nodeId, visible, locked, opacity, clipsContent } = params || {};
+  const { nodeId, visible, locked, opacity, clipsContent, arcData, isExposedInstance } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -5460,7 +5542,23 @@ async function setNodeProperties(params) {
     node.clipsContent = clipsContent;
   }
 
+  if (arcData !== undefined) {
+    if (!("arcData" in node)) {
+      throw new Error(`Node type ${node.type} does not support arcData (ellipses only)`);
+    }
+    node.arcData = Object.assign({}, node.arcData, arcData);
+  }
+
+  if (isExposedInstance !== undefined) {
+    if (node.type !== "INSTANCE") {
+      throw new Error(`Only instances can be exposed, got ${node.type}`);
+    }
+    node.isExposedInstance = isExposedInstance;
+  }
+
   return {
+    arcData: "arcData" in node ? node.arcData : undefined,
+    isExposedInstance: node.type === "INSTANCE" ? node.isExposedInstance : undefined,
     id: node.id,
     name: node.name,
     visible: node.visible,

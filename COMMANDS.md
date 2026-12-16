@@ -95,6 +95,7 @@ The `set_*`, `rename_*`, `move_node`, `resize_node`, `rotate_node`, `apply_varia
 | `set_text_decoration` | Text styles | Underline/strikethrough |
 | `get_styled_text_segments` | Text analysis | Rich text inspection |
 | `load_font_async` | Font loading | Custom font access |
+| `set_text_properties` | Truncation and per-range colors | Ellipsis after N lines, color one word |
 
 ## Component tools
 
