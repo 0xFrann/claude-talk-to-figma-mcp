@@ -1,8 +1,8 @@
 # AGENTS.md: working on claude-talk-to-figma-mcp
 
-This is Franco's fork (`origin`, 0xFrann/claude-talk-to-figma-mcp) of arinspunk/claude-talk-to-figma-mcp (`upstream`). It lets agents read and change Figma files. Landing Factory's design workers use it every day through the MCP server `ClaudeTalkToFigma`, often while you work on it: treat it as shared infrastructure. A broken build, a relay restart or a plugin reload reaches every agent connected at that moment.
+This is Franco's fork (`origin`, 0xFrann/claude-talk-to-figma-mcp) of arinspunk/claude-talk-to-figma-mcp (`upstream`). It lets agents read and change Figma files. Agents in other repos use it every day through the MCP server `ClaudeTalkToFigma`, often while you work on it: treat it as shared infrastructure. A broken build, a relay restart or a plugin reload reaches every agent connected at that moment.
 
-If you came here from another repo (Landing Factory, a worktree) to change a tool: read this file, then the `change-figma-plugin` skill (`.claude/skills/change-figma-plugin/SKILL.md`), then [docs/adding-a-tool.md](docs/adding-a-tool.md).
+If you came here from another repo to change a tool: read this file, then the `change-figma-plugin` skill (`.claude/skills/change-figma-plugin/SKILL.md`), then [docs/adding-a-tool.md](docs/adding-a-tool.md).
 
 ## How the pieces fit
 
@@ -15,9 +15,9 @@ Claude session ──stdio──► MCP server ──ws──► relay :3055 ─
 - **MCP server** (`src/talk_to_figma_mcp`, TypeScript → `dist/talk_to_figma_mcp/server.js`). Defines the tools (`tools/*.ts`, zod schemas), sends each call as a command over the websocket (`utils/websocket.ts`) and turns the plugin's answer into text. One process per Claude session: the server is in the user-scope MCP config, so every session starts one, even if it never touches Figma. It starts the relay if port 3055 is free (`utils/socket-autostart.ts`, `FIGMA_SOCKET_AUTOSTART=0` to disable), and on macOS reopens the plugin when a command gets "No Figma plugin connected" (`utils/plugin-autolaunch.ts`, `FIGMA_PLUGIN_AUTOLAUNCH=0`). After a reconnect it joins its last channel again.
 - **Relay** (`src/socket.ts` → `dist/socket.js`, needs Bun). One shared process on `127.0.0.1:3055`. Clients join a **channel** (one per Figma file; the plugin shows its id). Per channel it queues agent commands and sends one at a time to the plugin, routes each answer back to the agent that asked, blocks `set_current_page`, and rejects creates without `parentId` (`CREATION_COMMANDS`). `GET /status` says who is connected.
 - **Plugin** (`src/claude_mcp_plugin`). `ui.html` holds the websocket (reconnects forever, same channel); `code.js` runs in Figma's sandbox: `handleCommand(command, params)` is one big `switch` that calls a handler per command. No build step: Figma loads the files when the plugin opens.
-- **Landing Factory** connects through its `figma-connect` skill (`.claude/skills/figma-connect/` there): `scripts/figma-up.sh` checks the relay, then `join_channel pcgm5u5y`. Its scripts (`docs/design/figma/tools/relay-build.mjs`) also talk to the relay directly with the same command names.
+- **Clients** are the repos whose agents use Figma through this. They connect with `join_channel <channel>`, and some of their scripts talk to the relay directly with the same command names. What a client does in its own file (which file and channel, pages nobody may touch, naming, how many writes at a time) is documented in the client's repo, not here. This repo stays agnostic of any client.
 
-The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the MCP config and in `figma-up.sh`). Agents run what is built there. Work in a worktree or branch; nothing you build there reaches anyone until it is merged to `main`, pulled into the live checkout and built.
+The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the MCP config). Agents run what is built there. Work in a worktree or branch; nothing you build there reaches anyone until it is merged to `main`, pulled into the live checkout and built.
 
 ## Files
 
@@ -33,7 +33,7 @@ The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the
 | `tests/integration/*-tools.test.ts` | MCP tools with `sendCommandToFigma` mocked: schema, payload, result text |
 | `COMMANDS.md` | the tool reference agents read |
 | `CAPABILITY-GAPS.md` | the backlog: what agents needed and could not do |
-| `docs/` | [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [where-the-plugin-lives.md](docs/where-the-plugin-lives.md) |
+| `docs/` | [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
 
 ## Build and test
 
@@ -68,14 +68,15 @@ The short version (the full walk-through with code is in [docs/adding-a-tool.md]
 - **Return values**: return the node's `id` (and name) for anything created or changed. `figma.mixed` can't be serialised: return `"mixed"`. Don't write to the document from a read (no highlight, no selection change) unless the caller asks.
 - **Errors**: throw `Error` with a message an agent can act on (`Style not found with ID: S:…`, `Missing styleId parameter`). The MCP tool catches it and returns `Error <doing what>: <message>` as text.
 - **Params that arrive as strings** (some clients send JSON and booleans as strings): wrap with `coerceJson` / `coerceBoolean`.
-- **Backwards compatible**: Landing Factory's scripts call commands by name with today's params. Add params; don't rename or remove them. Accept an alias when names drift (`instanceId` / `nodeId`).
+- **No client logic**: nothing here knows a client's file, channel, page names, token names or design rules. A tool takes ids and values as params; a client's conventions go in the client's repo.
+- **Backwards compatible**: clients' scripts call commands by name with today's params. Add params; don't rename or remove them. Accept an alias when names drift (`instanceId` / `nodeId`).
 - **Writing**: code, commit titles, branch names and docs in English; PR bodies in plain Spanish for Franco.
 
 ## Rules
 
 1. **Never restart while other agents are connected.** Not the relay, not the plugin. Check `node scripts/figma-restart.mjs status` (or `curl -s http://127.0.0.1:3055/status`). The script refuses on its own; `--wait` waits. If a restart must happen anyway (Franco says so), follow the recovery in [docs/restarting.md](docs/restarting.md) and tell the agents on that channel.
-2. **Don't change Figma documents to test** unless your task says so. A live check reads (`get_node_info`, `get_styles`) or works in a place the task names. Landing Factory's page rules (never touch Franco's frames, never `set_current_page`, writes in groups of 5 or fewer) apply to anything you run against its file.
-3. **The live checkout only moves forward through `main`.** Don't build a branch there, and don't switch its branch while agents are connected (new sessions would start a different server). The one accepted local change there is new rows in `CAPABILITY-GAPS.md` (Landing Factory's `figma-connect` skill sends workers to write them there); the next PR that touches the plugin brings them in.
+2. **Don't change Figma documents to test** unless your task says so. A live check reads (`get_node_info`, `get_styles`) or works in a place the task names. When you run anything against a client's file, that client's rules for it apply too (in Landing Factory, the `figma-connect` skill).
+3. **The live checkout only moves forward through `main`.** Don't build a branch there, and don't switch its branch while agents are connected (new sessions would start a different server). It never has local changes: new gap rows come through a PR like everything else (a `docs(gaps)` PR is enough).
 4. **Gaps are written down, not worked around silently**: a missing capability gets a row in `CAPABILITY-GAPS.md`.
 5. **No force pushes. No pushes to `upstream`.**
 
