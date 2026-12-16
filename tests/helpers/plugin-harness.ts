@@ -40,7 +40,7 @@ export class MockNode {
   }
 }
 
-export function createHarness() {
+export function createHarness(options: { setTimeout?: typeof setTimeout } = {}) {
   const registry = new Map<string, MockNode>();
   const mk = (id: string, type: string, props: Record<string, any> = {}) => new MockNode(registry, id, type, props);
   const pageA = mk("0:1", "PAGE", { name: "Current" });
@@ -67,7 +67,7 @@ export function createHarness() {
       return set;
     }),
   };
-  const sandbox: any = { figma, console, __html__: "", Promise, setTimeout, clearTimeout };
+  const sandbox: any = { figma, console, __html__: "", Promise, setTimeout: options.setTimeout ?? setTimeout, clearTimeout };
   vm.createContext(sandbox);
   const code = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
   vm.runInContext(code, sandbox);
