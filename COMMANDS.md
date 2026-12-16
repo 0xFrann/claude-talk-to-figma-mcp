@@ -58,6 +58,19 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 The `set_*`, `rename_*`, `move_node`, `resize_node`, `rotate_node`, `apply_variable_to_node` and `switch_variable_mode` commands read the property back after writing. The plugin result carries `applied` with the values Figma kept. If Figma ignored or changed a value (a child of an auto layout frame, a hug-sized text, a layer inside an instance) the call fails with `NOT_APPLIED` naming each field, the requested value and the actual one. Other fields of the same call may have been written.
 
+## Batch
+
+`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails.
+
+```json
+{"operations": [
+  {"ref": "card", "command": "create_frame", "params": {"parentId": "0:1", "x": 0, "y": 0, "width": 320, "height": 200}},
+  {"command": "set_fill_color", "params": {"nodeId": "$card.id", "color": {"r": 1, "g": 1, "b": 1}}}
+]}
+```
+
+`params` are the plugin params (colors go in `color`). Creations need `parentId`. `delete_node` needs `allowDestructive: true` and runs last. The plugin stops and undoes the batch after 90 s. A failure reports `failedAt`, `error`, `rolledBack` and `rollbackErrors`. Limits: values changed inside an instance stay as overrides equal to the old value, and closing the plugin in the middle leaves the batch half applied.
+
 ## Modification tools
 
 | Command | Purpose | Usage example |

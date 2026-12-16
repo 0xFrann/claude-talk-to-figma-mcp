@@ -72,7 +72,7 @@ describe("plugin: writes are read back", () => {
     const exempt = [
       "set_multiple_text_contents", "set_selection_colors", "set_current_page", "set_annotation",
       "set_reactions", "set_svg", "set_variable_mode",
-      "bind_text_style_variables", "bind_component_property", "apply_image_transform",
+      "bind_text_style_variables", "bind_component_property", "apply_image_transform", "apply_operations",
     ];
     const writes = Array.from(CODE.matchAll(/case "((?:set|rename|resize|move|rotate|apply|bind|switch)_[a-z_]+)":/g), (m) => m[1]);
     expect(writes.filter((c) => !checked.includes(c) && !exempt.includes(c))).toEqual([]);

@@ -1,0 +1,27 @@
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { sendCommandToFigma } from "../utils/websocket";
+import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
+
+export function registerBatchTools(server: McpServer): void {
+  server.tool(
+    "apply_operations",
+    "Run up to 200 write commands in one call, atomically: if one fails, the earlier ones are undone. Each operation is {command, params, ref?}; params are those of the single command (colors as params.color {r,g,b,a}); a later operation can use \"$ref.id\". Creations need parentId. Allowed: create_rectangle/frame/text/ellipse/polygon/star/line/section, create_component_instance, clone_node, the node setters, apply_variable_to_node, set_variable, and delete_node only with allowDestructive (deletions run last).",
+    {
+      operations: coerceJson(z.array(z.object({
+        ref: z.string().regex(/^[A-Za-z0-9_-]+$/).optional(),
+        command: z.string(),
+        params: z.record(z.any()),
+      })).min(1).max(200)),
+      allowDestructive: coerceBoolean.optional().describe("Allow delete_node operations"),
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("apply_operations", args);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error applying operations: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+}
