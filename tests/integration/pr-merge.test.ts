@@ -112,7 +112,7 @@ describe("pr-merge", () => {
   it("uses each session's last verdict", () => {
     refuses({ comments: [ok(), notOk()] }, /says NOT OK/);
     refuses({ comments: [ok()], reviews: [notOk(`orca_session_id:${uuid("3")}`)] }, /says NOT OK/);
-    refuses({ comments: [ok(), note("NOT OK: this breaks x")] }, /without a session says NOT OK/);
+    refuses({ comments: [ok(), note("NOT OK: this breaks x")] }, /without a session says NOT OK.*edit it to add its session, or delete it/);
     expect(merge({ comments: [notOk(REVIEWER, OLD), notOk(), ok()] }).code).toBe(0);
   });
 
@@ -138,6 +138,31 @@ describe("pr-merge", () => {
     const r = merge({ files, comments: [ok(), note(`franco-ok ${HEAD}`)] });
     expect(r.code).toBe(0);
     expect(r.merged!.join("\n")).toMatch(/Franco-OK: https:\/\/x\/c\//);
+  });
+
+  it.each([
+    ["in a code block", `If you agree, comment:\n\n\`\`\`\nfranco-ok ${HEAD}\n\`\`\``],
+    ["alone in a code block", `\`\`\`\nfranco-ok ${HEAD}\n\`\`\``],
+    ["in inline code", `\`franco-ok ${HEAD}\``],
+    ["in a quote", `> franco-ok ${HEAD}`],
+    ["after other text", `This needs:\nfranco-ok ${HEAD}`],
+    ["before text on the same line", `franco-ok ${HEAD} not yet, it needs a test`],
+    ["before text on the next line", `franco-ok ${HEAD}\nNot yet.`],
+    ["with a short sha", `franco-ok ${HEAD.slice(0, 12)}`],
+  ])("does not take a franco-ok %s as Franco's permission", (_name, body) => {
+    refuses({ files: [{ now: "src/socket.ts", before: null }], comments: [ok(), note(body)] }, /paths that need Franco/);
+  });
+
+  it("ignores spaces and line breaks around franco-ok", () => {
+    expect(merge({ files: [{ now: "src/socket.ts", before: null }], comments: [ok(), note(`\r\n franco-ok ${HEAD} \r\n`)] }).code).toBe(0);
+  });
+
+  it("copies every Fixes-Rollback line, wherever it is in the body", () => {
+    const body = `Fixes-Rollback: rollback-20261216-1\r\nFixes-Rollback: rollback-20261216-2\r\n\r\nText.\r\n` +
+      `Fixes-Rollback: rollback-20261216-3, rollback-20261216-1\nFixes-Rollback: rollback-20261216-4 not yet\n\nAuthor-Session: ${AUTHOR}`;
+    const r = merge({ pr: { body } });
+    expect(r.code).toBe(0);
+    expect(r.merged!.join("\n").match(/^Fixes-Rollback: .*$/gm)).toEqual([1, 2, 3].map((n) => `Fixes-Rollback: rollback-20261216-${n}`));
   });
 
   it("refuses when it can't tell the upstream repo", () => {

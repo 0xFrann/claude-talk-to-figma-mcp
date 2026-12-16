@@ -23,6 +23,7 @@ Options:
   --channel <id>   plugin channel to restart and check (default: every channel with a plugin)
   --ref <ref>      what deploy moves to (default origin/main)
   --retry <tag>    deploy again a commit that was rolled back, when the cause was not the commit
+                   (repeat it for each rollback that deploy lists)
   --ping-timeout <s>  seconds a plugin has to answer after a restart (default 45)
   --no-build       skip bun run build (relay, plugin, all)
   --no-record      do not tag the deploy or restart
@@ -65,7 +66,7 @@ const IDLE_S = Number(opt("idle", 120));
 const WAIT_S = Math.max(Number(opt("wait", IDLE_S)), IDLE_S);
 const ONLY_CHANNEL = opt("channel", null);
 const REF = opt("ref", "origin/main");
-const RETRY = opt("retry", null);
+const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
 const DRY = flag("dry-run");
 const FORCE = flag("force");
@@ -609,14 +610,17 @@ function prsBetween(from, to) {
   return [...new Set(found)].reverse();
 }
 
+const fixedRollbacks = (text) =>
+  [...(text || "").matchAll(/^Fixes-Rollback:[ \t]*(rollback-\d{8}-\d+(?:[ \t,]+rollback-\d{8}-\d+)*)[ \t\r]*$/gim)]
+    .flatMap((m) => m[1].split(/[ \t,]+/));
+
 function unresolvedRollbacks(from, to) {
   const isIn = (sha, ref) => gitOk("merge-base", "--is-ancestor", sha, ref);
   return git("for-each-ref", "--format=%(refname:short) %(*objectname)", "refs/tags/rollback-*")
     .split("\n").filter(Boolean).map((l) => l.split(" "))
     .filter(([tag, sha]) => {
-      if (tag === RETRY || !sha || !isIn(sha, to) || isIn(sha, from)) return false;
-      const fixes = git("log", "--format=%(trailers:key=Fixes-Rollback,valueonly)", `${sha}..${to}`).split(/\s+/);
-      return !fixes.includes(tag);
+      if (RETRY.includes(tag) || !sha || !isIn(sha, to) || isIn(sha, from)) return false;
+      return !fixedRollbacks(git("log", "--format=%B", `${sha}..${to}`)).includes(tag);
     })
     .map(([tag]) => tag);
 }
@@ -703,12 +707,17 @@ async function deploy(state, proc) {
   const blocked = unresolvedRollbacks(from, to);
   if (blocked.length) {
     throw new Refused(
-      `${REF} still has a commit that was rolled back (${blocked.join(", ")}) and no later commit says "Fixes-Rollback: ${blocked[0]}". ` +
-      `Merge a fix or a revert with that line, or pass --retry ${blocked[0]} if the cause was not the commit.`
+      `${REF} still has what was rolled back in ${blocked.join(", ")}. Merge a fix or a revert whose PR body has:\n` +
+      `${blocked.map((tag) => `Fixes-Rollback: ${tag}`).join("\n")}\n` +
+      `If the cause was not the commit, run deploy with ${blocked.map((tag) => `--retry ${tag}`).join(" ")}.`
     );
   }
 
   const pieces = changedPieces(from, to);
+  const restarted = left?.restarted ?? { relay: false, plugins: [] };
+  pieces.relay ||= restarted.relay;
+  pieces.plugin ||= restarted.plugins.length > 0;
+  pieces.install ||= Boolean(left?.install);
   const prs = prsBetween(from, to);
   const restarts = { relay: pieces.relay && state !== "down", plugin: pieces.plugin && state !== "down" };
   const needsQuiet = restarts.relay || restarts.plugin;
@@ -728,7 +737,7 @@ async function deploy(state, proc) {
     from,
     to,
     install: pieces.install,
-    restarted: left?.restarted ?? { relay: false, plugins: [] },
+    restarted,
     expect: [],
     ping: "skipped",
     reason: null,
@@ -767,9 +776,9 @@ async function deploy(state, proc) {
     }
   } catch (e) {
     if (e instanceof Refused) {
-      log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back; nothing was restarted.`);
+      log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back without restarting anything.`);
       moveTo(from, pieces.install, "back");
-      writeDeployState({ deployed: from, pending: null });
+      writeDeployState({ deployed: from, pending: restarted.relay || restarted.plugins.length ? pending : null });
       throw e;
     }
     pending.reason = (e.stderr || e.message || String(e)).toString().trim();

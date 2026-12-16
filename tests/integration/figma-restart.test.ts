@@ -151,6 +151,52 @@ describe("figma-restart deploy", () => {
     expect(f.tags("rollback")).toHaveLength(2);
   });
 
+  it("lets one fix close every rollback after the retries fail too", async () => {
+    f.markDeployed();
+    broken("feat(mcp): broken (#3)");
+    const retry = () => f.tags("rollback").flatMap((tag) => ["--retry", tag]);
+    expect((await f.run("deploy").done).code).toBe(1);
+    expect((await f.run("deploy", ...retry()).done).code).toBe(1);
+    expect((await f.run("deploy", ...retry()).done).code).toBe(1);
+    const tags = f.tags("rollback");
+    expect(tags).toHaveLength(3);
+
+    const builds = f.builds();
+    const refused = await f.run("deploy", "--retry", tags[0]).done;
+    expect(refused.code).toBe(2);
+    expect(refused.out).toContain(`Fixes-Rollback: ${tags[1]}\nFixes-Rollback: ${tags[2]}`);
+    expect(refused.out).toContain(`--retry ${tags[1]} --retry ${tags[2]}`);
+    expect(f.builds()).toBe(builds);
+
+    const lines = tags.map((tag) => `Fixes-Rollback: ${tag}`).join("\n");
+    const to = f.commit(`fix(mcp): repair (#5)\n\n${lines}\n\nText after the lines.`, { "src/broken": null });
+    expect((await f.run("deploy").done).code).toBe(0);
+    expect(f.deployState().deployed).toBe(to);
+  });
+
+  it("restarts what an interrupted deploy had restarted, even if main reverted it since", async () => {
+    f.markDeployed();
+    const from = f.head();
+    const before = f.git(f.live, "show", "HEAD:src/socket.ts");
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.comesBack = false;
+    f.relayChange();
+    const cut = f.run("deploy", "--idle", "1");
+    await until("the new relay", () => Boolean(f.relayPid()) && f.relayPid() !== pid);
+    await f.kill(cut);
+    const changed = f.relayPid();
+    expect(f.deployState().pending).toMatchObject({ step: "deploy", restarted: { relay: true } });
+
+    const to = f.commit("fix(relay): revert (#2)", { "src/socket.ts": `${before}\n` });
+    f.git(f.live, "fetch", "-q", "origin");
+    expect(f.git(f.live, "diff", "--name-only", from, to)).toBe("");
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relayPid()).not.toBe(changed);
+    expect(f.tagText(f.tags("live")[0])).toContain("what: relay");
+  });
+
   it("finishes a deploy that was interrupted during the build", async () => {
     f.markDeployed();
     const pid = await f.startRelay();
