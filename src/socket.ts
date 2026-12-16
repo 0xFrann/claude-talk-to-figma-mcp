@@ -79,7 +79,19 @@ interface ChannelQueueState {
 }
 
 // Per-command timeout: safety net if plugin hangs or disconnects
-const COMMAND_TIMEOUT_MS = Number(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS) || 120_000;
+const COMMAND_TIMEOUT_MS = 120_000; // 2 minutes
+const MIN_COMMAND_TIMEOUT_MS = 90_000;
+const MAX_TIMER_MS = 2_147_483_647;
+
+function parseCommandTimeout(raw: string | undefined): number {
+  if (!raw) return COMMAND_TIMEOUT_MS;
+  const value = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+  if (value >= MIN_COMMAND_TIMEOUT_MS && value <= MAX_TIMER_MS) return value;
+  logger.warn(`Ignoring FIGMA_SOCKET_COMMAND_TIMEOUT_MS=${raw}: it must be a whole number of milliseconds from ${MIN_COMMAND_TIMEOUT_MS} to ${MAX_TIMER_MS}. Using ${COMMAND_TIMEOUT_MS}.`);
+  return COMMAND_TIMEOUT_MS;
+}
+
+const commandTimeoutMs = parseCommandTimeout(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS);
 
 const channelQueues = new Map<string, ChannelQueueState>();
 const MAX_QUEUE_SIZE = 100;
@@ -201,7 +213,7 @@ function armCommandTimeout(channelName: string, requestId: string) {
   queueState.currentCommandTimeout = setTimeout(() => {
     if (queueState.currentRequestId !== requestId) return;
 
-    logger.warn(`Command ${requestId} timed out after ${COMMAND_TIMEOUT_MS}ms in channel ${channelName}`);
+    logger.warn(`Command ${requestId} timed out after ${commandTimeoutMs}ms in channel ${channelName}`);
     const entry = requestToClient.get(requestId);
     if (entry && entry.ws.readyState === WebSocket.OPEN) {
       try {
@@ -221,7 +233,7 @@ function armCommandTimeout(channelName: string, requestId: string) {
     queueState.currentCommandTimeout = undefined;
     queueState.currentRequestId = undefined;
     processQueue(channelName);
-  }, COMMAND_TIMEOUT_MS);
+  }, commandTimeoutMs);
 }
 
 function processQueue(channelName: string): void {
