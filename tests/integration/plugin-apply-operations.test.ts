@@ -205,3 +205,78 @@ describe("plugin: apply_operations review fixes", () => {
     expect(statuses).toContain("rolling_back");
   });
 });
+
+describe("plugin: apply_operations rollback touches only its own changes", () => {
+  function tokens() {
+    const { h, frame } = setup();
+    const variables: any[] = [];
+    const make = (id: string, name: string, value: number) => ({
+      id, name, resolvedType: "FLOAT", variableCollectionId: "c1", description: "", hiddenFromPublishing: false,
+      scopes: ["ALL_SCOPES"], codeSyntax: {}, valuesByMode: { m1: value } as Record<string, number>,
+      setValueForMode(mode: string, v: number) { this.valuesByMode[mode] = v; },
+      remove() { variables.splice(variables.indexOf(this), 1); },
+    });
+    variables.push(make("v1", "space/1", 4), make("v2", "space/2", 8));
+    const collection = {
+      id: "c1", name: "Tokens", defaultModeId: "m1", modes: [{ modeId: "m1", name: "Mode 1" }],
+      get variableIds() { return variables.map((v) => v.id); },
+    };
+    h.figma.variables = {
+      getLocalVariableCollectionsAsync: async () => [collection],
+      getVariableByIdAsync: async (id: string) => variables.find((v) => v.id === id) ?? null,
+      getVariableCollectionByIdAsync: async () => collection,
+      createVariable: (name: string) => { const v = make("v3", name, 0); variables.push(v); return v; },
+    };
+    return { h, frame, variables, make };
+  }
+
+  const set = (name: string, value: number) => ({ command: "set_variable", params: { collectionId: "c1", name, value } });
+
+  it("keeps what a person created or edited during the batch", async () => {
+    const { h, variables, make } = tokens();
+    const rename = h.figma.getNodeByIdAsync;
+    h.figma.getNodeByIdAsync = async (id: string) => {
+      if (id === "9:9") {
+        variables.push(make("user", "by/hand", 1));
+        variables[1].valuesByMode.m1 = 99;
+      }
+      return rename(id);
+    };
+    await expect(h.run("apply_operations", { operations: [set("space/1", 6), { command: "set_variable", params: { collectionId: "c1", name: "space/3", value: 12, resolvedType: "FLOAT" } }, broken] }))
+      .rejects.toThrow(/"failedAt":2.*"rolledBack":true/);
+    expect(variables.map((v) => [v.name, v.valuesByMode.m1])).toEqual([["space/1", 4], ["space/2", 99], ["by/hand", 1]]);
+  });
+
+  it("leaves a value someone changed after the batch did and says so", async () => {
+    const { h, variables } = tokens();
+    const read = h.figma.getNodeByIdAsync;
+    h.figma.getNodeByIdAsync = async (id: string) => {
+      if (id === "9:9") variables[0].valuesByMode.m1 = 77;
+      return read(id);
+    };
+    await expect(h.run("apply_operations", { operations: [set("space/1", 6), broken] }))
+      .rejects.toThrow(/edited by someone else/);
+    expect(variables[0].valuesByMode.m1).toBe(77);
+  });
+
+  it("restores grandchildren and the sizing of ancestors", async () => {
+    const { h, frame } = setup();
+    const inner = h.mk("1:5", "GROUP", {
+      width: 10, height: 10,
+      resize(this: any, w: number, ht: number) {
+        this.width = w; this.height = ht;
+        leaf.x = 50;
+        frame.primaryAxisSizingMode = "FIXED";
+      },
+    });
+    const leaf = h.mk("1:6", "RECTANGLE", { x: 1 });
+    const mid = h.mk("1:7", "GROUP");
+    mid.appendChild(leaf);
+    inner.appendChild(mid);
+    frame.appendChild(inner);
+    frame.primaryAxisSizingMode = "AUTO";
+    const operations = [{ command: "resize_node", params: { nodeId: "1:5", width: 30, height: 30 } }, broken];
+    await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"rolledBack":true/);
+    expect([leaf.x, frame.primaryAxisSizingMode, inner.width]).toEqual([1, "AUTO", 10]);
+  });
+});
