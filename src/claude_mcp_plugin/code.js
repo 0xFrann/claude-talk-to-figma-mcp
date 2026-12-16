@@ -1192,13 +1192,822 @@ async function getDesignContext(params) {
 }
 
 const SCRIPT_MAX_CODE_LENGTH = 50000;
+const SCRIPT_MAX_STEPS = 2000000;
+const SCRIPT_MAX_SIZE = 100000;
+const SCRIPT_MAX_DEPTH = 100;
+const SCRIPT_FORBIDDEN_KEYS = ["__proto__", "constructor", "prototype"];
+const SCRIPT_RESERVED = [
+  "this", "new", "class", "function", "var", "try", "catch", "finally", "switch", "do", "import", "export",
+  "delete", "instanceof", "yield", "with", "super", "void", "in", "eval", "arguments"
+];
+const SCRIPT_PUNCTUATION = [
+  "...", "===", "!==", "**=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=",
+  "{", "}", "(", ")", "[", "]", ";", ",", ".", "<", ">", "+", "-", "*", "/", "%", "!", "?", ":", "="
+];
+const SCRIPT_PRECEDENCE = {
+  "??": 1, "||": 2, "&&": 3, "===": 4, "!==": 4, "==": 4, "!=": 4,
+  "<": 5, ">": 5, "<=": 5, ">=": 5, "+": 6, "-": 6, "*": 7, "/": 7, "%": 7
+};
+const SCRIPT_ESCAPES = { n: "\n", t: "\t", r: "\r" };
 
-function parseScript(code) {
-  try {
-    return eval("(async function (api, figma, globalThis, Function) {\n" + code + "\n})");
-  } catch (error) {
-    throw new Error("The script could not be parsed: " + error.message);
+function readTemplate(code, start) {
+  const parts = [];
+  let text = "";
+  let i = start + 1;
+  while (i < code.length) {
+    if (code[i] === "`") {
+      parts.push(text);
+      return { parts: parts, end: i + 1 };
+    }
+    if (code[i] === "\\") {
+      text += SCRIPT_ESCAPES[code[i + 1]] || code[i + 1];
+      i += 2;
+    } else if (code[i] === "$" && code[i + 1] === "{") {
+      let depth = 1;
+      let j = i + 2;
+      for (; j < code.length && depth; j++) {
+        if (code[j] === "\"" || code[j] === "'") {
+          const quote = code[j];
+          for (j++; j < code.length && code[j] !== quote; j++) if (code[j] === "\\") j++;
+        } else if (code[j] === "{") depth++;
+        else if (code[j] === "}") depth--;
+      }
+      if (depth) break;
+      parts.push(text, { source: code.slice(i + 2, j - 1) });
+      text = "";
+      i = j;
+    } else {
+      text += code[i++];
+    }
   }
+  throw new Error("Unterminated template string");
+}
+
+function tokenize(code) {
+  const tokens = [];
+  let i = 0;
+  let line = false;
+  const push = function (type, value) {
+    tokens.push({ type: type, value: value, line: line });
+    line = false;
+  };
+  while (i < code.length) {
+    const c = code[i];
+    if (c === "\n") {
+      line = true;
+      i++;
+    } else if (/\s/.test(c)) {
+      i++;
+    } else if (code.startsWith("//", i)) {
+      while (i < code.length && code[i] !== "\n") i++;
+    } else if (code.startsWith("/*", i)) {
+      const end = code.indexOf("*/", i + 2);
+      if (end === -1) throw new Error("Unterminated comment");
+      i = end + 2;
+    } else if (/[A-Za-z_$]/.test(c)) {
+      const word = /^[A-Za-z0-9_$]+/.exec(code.slice(i))[0];
+      push("name", word);
+      i += word.length;
+    } else if (/[0-9]/.test(c)) {
+      const number = /^(0x[0-9a-fA-F]+|[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?)/.exec(code.slice(i))[0];
+      push("number", Number(number));
+      i += number.length;
+    } else if (c === "\"" || c === "'") {
+      let text = "";
+      for (i++; i < code.length && code[i] !== c; i++) {
+        if (code[i] === "\\") {
+          i++;
+          text += SCRIPT_ESCAPES[code[i]] || code[i];
+        } else text += code[i];
+      }
+      if (code[i] !== c) throw new Error("Unterminated string");
+      i++;
+      push("string", text);
+    } else if (c === "`") {
+      const template = readTemplate(code, i);
+      push("template", template.parts);
+      i = template.end;
+    } else {
+      const punctuation = SCRIPT_PUNCTUATION.find(function (p) { return code.startsWith(p, i); });
+      if (!punctuation || punctuation === "**=") throw new Error("Unsupported character: " + c);
+      push("punct", punctuation);
+      i += punctuation.length;
+    }
+  }
+  tokens.push({ type: "end", value: "end of script", line: true });
+  return tokens;
+}
+
+function parseProgram(code, depth) {
+  const tokens = tokenize(code);
+  let position = 0;
+  let nesting = depth || 0;
+
+  const peek = function (offset) { return tokens[Math.min(position + (offset || 0), tokens.length - 1)]; };
+  const next = function () { return tokens[position++]; };
+  const is = function (value, offset) {
+    const token = peek(offset);
+    return (token.type === "punct" || token.type === "name") && token.value === value;
+  };
+  const eat = function (value) {
+    if (!is(value)) return false;
+    position++;
+    return true;
+  };
+  const expect = function (value) {
+    if (!eat(value)) throw new Error("Unsupported syntax: expected " + value + ", found " + peek().value);
+  };
+  const identifier = function () {
+    const token = next();
+    if (token.type !== "name" || SCRIPT_RESERVED.indexOf(token.value) !== -1) {
+      throw new Error("Unsupported syntax: " + token.value);
+    }
+    return token.value;
+  };
+  const list = function (close, item) {
+    const items = [];
+    while (!eat(close)) {
+      items.push(item());
+      if (!is(close)) expect(",");
+    }
+    return items;
+  };
+  const element = function () {
+    return eat("...") ? { type: "spread", value: expression() } : expression();
+  };
+
+  const pattern = function () {
+    if (eat("[")) return { type: "arrayPattern", names: list("]", identifier) };
+    if (eat("{")) {
+      return {
+        type: "objectPattern",
+        entries: list("}", function () {
+          const key = identifier();
+          return { key: key, name: eat(":") ? identifier() : key };
+        })
+      };
+    }
+    return { type: "name", name: identifier() };
+  };
+
+  const isArrow = function () {
+    if (!is("(")) return false;
+    let open = 0;
+    for (let i = position; i < tokens.length - 1; i++) {
+      if (tokens[i].type !== "punct") continue;
+      if (tokens[i].value === "(") open++;
+      if (tokens[i].value === ")" && --open === 0) return tokens[i + 1].type === "punct" && tokens[i + 1].value === "=>";
+    }
+    return false;
+  };
+
+  const arrowBody = function (params) {
+    expect("=>");
+    return { type: "arrow", params: params, body: is("{") ? block() : [{ type: "return", value: expression() }] };
+  };
+
+  const primary = function () {
+    if (is("async") && (peek(1).type === "name" || is("(", 1))) position++;
+    if (isArrow()) {
+      expect("(");
+      return arrowBody(list(")", pattern));
+    }
+    const token = next();
+    if (token.type === "number" || token.type === "string") return { type: "literal", value: token.value };
+    if (token.type === "template") {
+      return {
+        type: "template",
+        parts: token.value.map(function (part) {
+          if (typeof part === "string") return part;
+          const program = parseProgram(part.source, nesting + 1);
+          if (program.length !== 1 || program[0].type !== "expression") throw new Error("Unsupported template expression");
+          return program[0].value;
+        })
+      };
+    }
+    if (token.value === "(") {
+      const inner = expression();
+      expect(")");
+      return inner;
+    }
+    if (token.value === "[") return { type: "array", items: list("]", element) };
+    if (token.value === "{") {
+      return {
+        type: "object",
+        entries: list("}", function () {
+          if (eat("...")) return { spread: expression() };
+          if (eat("[")) {
+            const computed = expression();
+            expect("]");
+            expect(":");
+            return { key: computed, value: expression() };
+          }
+          const name = next();
+          if (name.type !== "name" && name.type !== "string" && name.type !== "number") {
+            throw new Error("Unsupported syntax: " + name.value);
+          }
+          const key = { type: "literal", value: String(name.value) };
+          if (eat(":")) return { key: key, value: expression() };
+          return { key: key, value: { type: "identifier", name: String(name.value) } };
+        })
+      };
+    }
+    if (token.type === "name") {
+      if (token.value === "true" || token.value === "false") return { type: "literal", value: token.value === "true" };
+      if (token.value === "null") return { type: "literal", value: null };
+      position--;
+      const name = identifier();
+      if (is("=>")) return arrowBody([{ type: "name", name: name }]);
+      return { type: "identifier", name: name };
+    }
+    throw new Error("Unsupported syntax: " + token.value);
+  };
+
+  const postfix = function () {
+    let node = primary();
+    for (;;) {
+      const optional = eat("?.");
+      if (optional && !is("(") && !is("[")) {
+        node = { type: "member", object: node, property: { type: "literal", value: identifier() }, optional: true };
+      } else if (eat(".")) {
+        node = { type: "member", object: node, property: { type: "literal", value: String(next().value) } };
+      } else if (eat("[")) {
+        const property = expression();
+        expect("]");
+        node = { type: "member", object: node, property: property, optional: optional };
+      } else if (eat("(")) {
+        node = { type: "call", callee: node, args: list(")", element), optional: optional };
+      } else if ((is("++") || is("--")) && !peek().line) {
+        node = { type: "update", operator: next().value, target: node, prefix: false };
+      } else {
+        return node;
+      }
+    }
+  };
+
+  const unary = function () {
+    if (eat("await")) return unary();
+    if (is("!") || is("-") || is("+") || is("typeof")) {
+      const operator = next().value;
+      return { type: "unary", operator: operator, value: unary() };
+    }
+    if (is("++") || is("--")) {
+      const operator = next().value;
+      return { type: "update", operator: operator, target: unary(), prefix: true };
+    }
+    return postfix();
+  };
+
+  const binary = function (minimum) {
+    let left = unary();
+    for (;;) {
+      const token = peek();
+      const precedence = token.type === "punct" ? SCRIPT_PRECEDENCE[token.value] : undefined;
+      if (!precedence || precedence <= minimum) return left;
+      position++;
+      left = { type: "binary", operator: token.value, left: left, right: binary(precedence) };
+    }
+  };
+
+  const expression = function () {
+    if (++nesting > SCRIPT_MAX_DEPTH) throw new Error("The script is nested too deeply");
+    let node = binary(0);
+    if (eat("?")) {
+      const then = expression();
+      expect(":");
+      node = { type: "conditional", test: node, then: then, otherwise: expression() };
+    } else if (is("=") || is("+=") || is("-=") || is("*=") || is("/=")) {
+      const operator = next().value;
+      if (node.type !== "identifier" && node.type !== "member") throw new Error("Invalid assignment target");
+      node = { type: "assign", operator: operator, target: node, value: expression() };
+    }
+    nesting--;
+    return node;
+  };
+
+  const block = function () {
+    expect("{");
+    const body = [];
+    while (!eat("}")) body.push(statement());
+    return body;
+  };
+
+  const declaration = function (kind) {
+    const entries = [];
+    do {
+      const target = pattern();
+      entries.push({ target: target, value: eat("=") ? expression() : null });
+    } while (eat(","));
+    return { type: "declare", constant: kind === "const", entries: entries };
+  };
+
+  const condition = function () {
+    expect("(");
+    const test = expression();
+    expect(")");
+    return test;
+  };
+
+  const statementBody = function () {
+    if (eat(";")) return { type: "block", body: [] };
+    if (is("{")) return { type: "block", body: block() };
+    if (is("const") || is("let")) {
+      const node = declaration(next().value);
+      eat(";");
+      return node;
+    }
+    if (eat("if")) {
+      const test = condition();
+      const then = statement();
+      return { type: "if", test: test, then: then, otherwise: eat("else") ? statement() : null };
+    }
+    if (eat("while")) {
+      const test = condition();
+      return { type: "for", init: null, test: test, update: null, body: statement() };
+    }
+    if (eat("for")) {
+      expect("(");
+      let init = null;
+      if (is("const") || is("let")) {
+        const kind = next().value;
+        const start = position;
+        const target = pattern();
+        if (eat("of")) {
+          const iterable = expression();
+          expect(")");
+          return { type: "forOf", constant: kind === "const", target: target, iterable: iterable, body: statement() };
+        }
+        position = start;
+        init = declaration(kind);
+      } else if (!is(";")) {
+        init = { type: "expression", value: expression() };
+      }
+      expect(";");
+      const test = is(";") ? null : expression();
+      expect(";");
+      const update = is(")") ? null : expression();
+      expect(")");
+      return { type: "for", init: init, test: test, update: update, body: statement() };
+    }
+    if (eat("return")) {
+      const value = is(";") || is("}") || peek().line ? null : expression();
+      eat(";");
+      return { type: "return", value: value };
+    }
+    if (eat("break")) {
+      eat(";");
+      return { type: "break" };
+    }
+    if (eat("continue")) {
+      eat(";");
+      return { type: "continue" };
+    }
+    if (eat("throw")) {
+      if (eat("new")) expect("Error");
+      else position += is("Error") ? 1 : 0;
+      const value = expression();
+      eat(";");
+      return { type: "throw", value: value };
+    }
+    const value = expression();
+    eat(";");
+    return { type: "expression", value: value };
+  };
+
+  const statement = function () {
+    if (++nesting > SCRIPT_MAX_DEPTH) throw new Error("The script is nested too deeply");
+    const node = statementBody();
+    nesting--;
+    return node;
+  };
+
+  const program = [];
+  while (peek().type !== "end") program.push(statement());
+  return program;
+}
+
+function ScriptFunction(call) {
+  this.call = call;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+function isData(value) {
+  return value === null || typeof value !== "object" && typeof value !== "function" ||
+    Array.isArray(value) || isPlainObject(value);
+}
+
+function toData(value) {
+  const seen = [];
+  const check = function (item, depth) {
+    if (item instanceof ScriptFunction || typeof item === "function") throw new Error("A function is not a JSON value");
+    if (item === null || typeof item !== "object") return;
+    if (depth > SCRIPT_MAX_DEPTH || seen.indexOf(item) !== -1) throw new Error("A cyclic or too deep value is not a JSON value");
+    seen.push(item);
+    Object.keys(item).forEach(function (key) { check(item[key], depth + 1); });
+    seen.pop();
+  };
+  check(value, 0);
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function limited(value) {
+  if ((typeof value === "string" || Array.isArray(value)) && value.length > SCRIPT_MAX_SIZE) {
+    throw new Error("A string or array grew past " + SCRIPT_MAX_SIZE);
+  }
+  return value;
+}
+
+function text(value) {
+  if (value !== null && typeof value === "object") return limited(JSON.stringify(toData(value)));
+  if (value instanceof ScriptFunction || typeof value === "function") throw new Error("A function cannot be used as text");
+  return String(value);
+}
+
+function native(fn) {
+  return new ScriptFunction(async function (args) { return fn.apply(null, args); });
+}
+
+function namespace(entries) {
+  const out = Object.create(null);
+  Object.keys(entries).forEach(function (key) { out[key] = entries[key]; });
+  return Object.freeze(out);
+}
+
+function scriptGlobals(api) {
+  const math = {};
+  ["abs", "ceil", "floor", "round", "max", "min", "pow", "sqrt", "sign", "trunc"].forEach(function (name) {
+    math[name] = native(function () { return Math[name].apply(Math, arguments); });
+  });
+  const apiEntries = {};
+  Object.keys(api).forEach(function (name) {
+    apiEntries[name] = native(api[name]);
+  });
+  return {
+    api: namespace(apiEntries),
+    Math: namespace(math),
+    JSON: namespace({
+      stringify: native(function (value) { return limited(JSON.stringify(toData(value))); }),
+      parse: native(function (value) { return JSON.parse(String(value)); })
+    }),
+    Object: namespace({
+      keys: native(function (value) { return Object.keys(toData(value)); }),
+      values: native(function (value) { return Object.values(toData(value)); }),
+      entries: native(function (value) { return Object.entries(toData(value)); })
+    }),
+    Array: namespace({ isArray: native(function (value) { return Array.isArray(value); }) }),
+    Number: native(function (value) { return Number(toData(value)); }),
+    String: native(function (value) { return text(value); }),
+    Boolean: native(function (value) { return Boolean(value); }),
+    undefined: undefined,
+    NaN: NaN,
+    Infinity: Infinity
+  };
+}
+
+async function eachItem(items, fn, visit) {
+  if (!(fn instanceof ScriptFunction)) throw new Error("Expected a function");
+  for (let i = 0; i < items.length; i++) {
+    if (await visit(await fn.call([items[i], i]), items[i], i) === false) return;
+  }
+}
+
+const SCRIPT_ARRAY_METHODS = {
+  push: function (list, args) {
+    if (Object.isFrozen(list)) throw new Error("This list is read only");
+    list.push.apply(list, args);
+    limited(list);
+    return list.length;
+  },
+  pop: function (list) { return list.pop(); },
+  slice: function (list, args) { return list.slice(args[0], args[1]); },
+  indexOf: function (list, args) { return list.indexOf(args[0]); },
+  includes: function (list, args) { return list.indexOf(args[0]) !== -1; },
+  join: function (list, args) {
+    return limited(list.map(text).join(args[0] === undefined ? "," : text(args[0])));
+  },
+  concat: function (list, args) {
+    return limited(args.reduce(function (all, item) { return all.concat(item); }, list.slice()));
+  },
+  reverse: function (list) { return list.reverse(); },
+  map: async function (list, args) {
+    const out = [];
+    await eachItem(list, args[0], function (result) { out.push(result); });
+    return out;
+  },
+  filter: async function (list, args) {
+    const out = [];
+    await eachItem(list, args[0], function (result, item) { if (result) out.push(item); });
+    return out;
+  },
+  forEach: async function (list, args) {
+    await eachItem(list, args[0], function () {});
+  },
+  find: async function (list, args) {
+    let found;
+    await eachItem(list, args[0], function (result, item) {
+      if (!result) return true;
+      found = item;
+      return false;
+    });
+    return found;
+  },
+  some: async function (list, args) {
+    let found = false;
+    await eachItem(list, args[0], function (result) {
+      found = Boolean(result);
+      return !found;
+    });
+    return found;
+  },
+  every: async function (list, args) {
+    let all = true;
+    await eachItem(list, args[0], function (result) {
+      all = Boolean(result);
+      return all;
+    });
+    return all;
+  },
+  reduce: async function (list, args) {
+    if (!(args[0] instanceof ScriptFunction)) throw new Error("Expected a function");
+    let total = args.length > 1 ? args[1] : list[0];
+    for (let i = args.length > 1 ? 0 : 1; i < list.length; i++) {
+      total = await args[0].call([total, list[i], i]);
+    }
+    return total;
+  }
+};
+const SCRIPT_STRING_METHODS = [
+  "includes", "startsWith", "endsWith", "indexOf", "slice", "split", "toUpperCase", "toLowerCase", "trim", "replace"
+];
+
+function readMember(object, key) {
+  if (object === null || object === undefined) throw new Error("Cannot read " + key + " of " + object);
+  if (SCRIPT_FORBIDDEN_KEYS.indexOf(key) !== -1) throw new Error("Not available in scripts: " + key);
+  if (typeof object === "string" || Array.isArray(object)) {
+    if (key === "length") return object.length;
+    if (/^\d+$/.test(key)) return object[key];
+    if (Array.isArray(object) && Object.prototype.hasOwnProperty.call(SCRIPT_ARRAY_METHODS, key)) {
+      return native(function () { return SCRIPT_ARRAY_METHODS[key](object, Array.prototype.slice.call(arguments)); });
+    }
+    if (typeof object === "string" && SCRIPT_STRING_METHODS.indexOf(key) !== -1) {
+      return native(function () {
+        const args = Array.prototype.slice.call(arguments).map(function (a) { return toData(a); });
+        return limited(String.prototype[key].apply(object, args));
+      });
+    }
+    return undefined;
+  }
+  if (typeof object === "number" && key === "toFixed") {
+    return native(function (digits) { return object.toFixed(digits); });
+  }
+  if (isPlainObject(object) && Object.prototype.hasOwnProperty.call(object, key)) return object[key];
+  return undefined;
+}
+
+function writeMember(object, key, value) {
+  if (SCRIPT_FORBIDDEN_KEYS.indexOf(key) !== -1) throw new Error("Not available in scripts: " + key);
+  if (!object || Object.isFrozen(object) || !(Array.isArray(object) || isPlainObject(object))) {
+    throw new Error("Cannot assign to " + key);
+  }
+  if (Array.isArray(object) && !(/^\d+$/.test(key) && Number(key) < SCRIPT_MAX_SIZE)) {
+    throw new Error("Cannot assign to " + key);
+  }
+  object[key] = value;
+}
+
+function applyOperator(operator, left, right) {
+  if (operator === "===") return left === right;
+  if (operator === "!==") return left !== right;
+  if (operator === "==") return left === null || left === undefined ? right === null || right === undefined : left === right;
+  if (operator === "!=") return !applyOperator("==", left, right);
+  if (operator === "+") {
+    if (typeof left === "number" && typeof right === "number") return left + right;
+    return limited(text(left) + text(right));
+  }
+  const a = toData(left);
+  const b = toData(right);
+  if (operator === "-") return a - b;
+  if (operator === "*") return a * b;
+  if (operator === "/") return a / b;
+  if (operator === "%") return a % b;
+  if (operator === "<") return a < b;
+  if (operator === ">") return a > b;
+  if (operator === "<=") return a <= b;
+  return a >= b;
+}
+
+async function interpret(program, globals, tick) {
+  let calls = 0;
+  const createScope = function (parent) { return { values: new Map(), parent: parent }; };
+  const lookup = function (scope, name) {
+    for (let current = scope; current; current = current.parent) {
+      if (current.values.has(name)) return current.values.get(name);
+    }
+    throw new Error(name + " is not defined");
+  };
+  const bind = function (scope, target, value, constant) {
+    const define = function (name, item) {
+      if (scope.values.has(name)) throw new Error(name + " is already declared");
+      scope.values.set(name, { value: item, constant: constant });
+    };
+    if (target.type === "name") define(target.name, value);
+    else if (target.type === "arrayPattern") {
+      target.names.forEach(function (name, i) { define(name, readMember(value, String(i))); });
+    } else {
+      target.entries.forEach(function (entry) { define(entry.name, readMember(value, entry.key)); });
+    }
+  };
+
+  const spreadInto = async function (items, scope) {
+    let out = [];
+    for (const item of items) {
+      if (item.type !== "spread") out.push(await evaluate(item, scope));
+      else {
+        const value = await evaluate(item.value, scope);
+        if (!Array.isArray(value)) throw new Error("Only arrays can be spread here");
+        out = limited(out.concat(value));
+      }
+    }
+    return out;
+  };
+
+  const reference = async function (node, scope) {
+    if (node.type === "identifier") {
+      const slot = lookup(scope, node.name);
+      return {
+        get: function () { return slot.value; },
+        set: function (value) {
+          if (slot.constant) throw new Error(node.name + " is constant");
+          slot.value = value;
+        }
+      };
+    }
+    if (node.type !== "member") throw new Error("Invalid assignment target");
+    const object = await evaluate(node.object, scope);
+    const key = text(await evaluate(node.property, scope));
+    return {
+      get: function () { return readMember(object, key); },
+      set: function (value) { writeMember(object, key, value); }
+    };
+  };
+
+  const evaluate = async function (node, scope) {
+    tick();
+    switch (node.type) {
+      case "literal":
+        return node.value;
+      case "identifier":
+        return lookup(scope, node.name).value;
+      case "template": {
+        let out = "";
+        for (const part of node.parts) {
+          out = limited(out + (typeof part === "string" ? part : text(await evaluate(part, scope))));
+        }
+        return out;
+      }
+      case "array":
+        return await spreadInto(node.items, scope);
+      case "object": {
+        const out = {};
+        for (const entry of node.entries) {
+          if (entry.spread) {
+            const value = await evaluate(entry.spread, scope);
+            if (value === null || value === undefined) continue;
+            if (!isPlainObject(value)) throw new Error("Only objects can be spread here");
+            Object.keys(value).forEach(function (key) { writeMember(out, key, value[key]); });
+          } else {
+            const key = text(await evaluate(entry.key, scope));
+            writeMember(out, key, await evaluate(entry.value, scope));
+          }
+        }
+        return out;
+      }
+      case "arrow":
+        return new ScriptFunction(async function (args) {
+          if (++calls > SCRIPT_MAX_DEPTH) throw new Error("Too much recursion");
+          const local = createScope(scope);
+          node.params.forEach(function (param, i) { bind(local, param, args[i], false); });
+          const signal = await runBlock(node.body, local);
+          calls--;
+          return signal && signal.type === "return" ? signal.value : undefined;
+        });
+      case "member": {
+        const object = await evaluate(node.object, scope);
+        if (node.optional && (object === null || object === undefined)) return undefined;
+        return readMember(object, text(await evaluate(node.property, scope)));
+      }
+      case "call": {
+        const callee = await evaluate(node.callee, scope);
+        if (node.optional && (callee === null || callee === undefined)) return undefined;
+        if (!(callee instanceof ScriptFunction)) throw new Error("Not a function");
+        return await callee.call(await spreadInto(node.args, scope));
+      }
+      case "unary": {
+        const value = await evaluate(node.value, scope);
+        if (node.operator === "!") return !value;
+        if (node.operator === "typeof") return value instanceof ScriptFunction ? "function" : typeof value;
+        return node.operator === "-" ? -toData(value) : Number(toData(value));
+      }
+      case "binary": {
+        const left = await evaluate(node.left, scope);
+        if (node.operator === "&&") return left && await evaluate(node.right, scope);
+        if (node.operator === "||") return left || await evaluate(node.right, scope);
+        if (node.operator === "??") {
+          return left === null || left === undefined ? await evaluate(node.right, scope) : left;
+        }
+        return applyOperator(node.operator, left, await evaluate(node.right, scope));
+      }
+      case "conditional":
+        return await evaluate(await evaluate(node.test, scope) ? node.then : node.otherwise, scope);
+      case "assign": {
+        const target = await reference(node.target, scope);
+        let value = await evaluate(node.value, scope);
+        if (node.operator !== "=") value = applyOperator(node.operator.charAt(0), target.get(), value);
+        target.set(value);
+        return value;
+      }
+      case "update": {
+        const target = await reference(node.target, scope);
+        const before = Number(toData(target.get()));
+        const after = node.operator === "++" ? before + 1 : before - 1;
+        target.set(after);
+        return node.prefix ? after : before;
+      }
+      default:
+        throw new Error("Unsupported syntax");
+    }
+  };
+
+  const runBlock = async function (body, scope) {
+    for (const statement of body) {
+      const signal = await execute(statement, scope);
+      if (signal) return signal;
+    }
+    return null;
+  };
+
+  const execute = async function (node, scope) {
+    tick();
+    switch (node.type) {
+      case "expression":
+        await evaluate(node.value, scope);
+        return null;
+      case "declare":
+        for (const entry of node.entries) {
+          bind(scope, entry.target, entry.value ? await evaluate(entry.value, scope) : undefined, node.constant);
+        }
+        return null;
+      case "block":
+        return await runBlock(node.body, createScope(scope));
+      case "if":
+        if (await evaluate(node.test, scope)) return await execute(node.then, createScope(scope));
+        return node.otherwise ? await execute(node.otherwise, createScope(scope)) : null;
+      case "for": {
+        let local = createScope(scope);
+        if (node.init) await execute(node.init, local);
+        for (;;) {
+          tick();
+          if (node.test && !(await evaluate(node.test, local))) return null;
+          const signal = await execute(node.body, createScope(local));
+          if (signal && signal.type === "break") return null;
+          if (signal && signal.type === "return") return signal;
+          const copy = createScope(scope);
+          local.values.forEach(function (slot, name) {
+            copy.values.set(name, { value: slot.value, constant: slot.constant });
+          });
+          local = copy;
+          if (node.update) await evaluate(node.update, local);
+        }
+      }
+      case "forOf": {
+        const items = await evaluate(node.iterable, scope);
+        if (!Array.isArray(items) && typeof items !== "string") throw new Error("for...of needs an array or a string");
+        for (let i = 0; i < items.length; i++) {
+          const local = createScope(scope);
+          bind(local, node.target, items[i], node.constant);
+          const signal = await execute(node.body, local);
+          if (signal && signal.type === "break") return null;
+          if (signal && signal.type === "return") return signal;
+        }
+        return null;
+      }
+      case "return":
+        return { type: "return", value: node.value ? await evaluate(node.value, scope) : undefined };
+      case "throw":
+        throw new Error(text(await evaluate(node.value, scope)));
+      default:
+        return { type: node.type };
+    }
+  };
+
+  const root = createScope(null);
+  Object.keys(globals).forEach(function (name) { root.values.set(name, { value: globals[name], constant: true }); });
+  const signal = await runBlock(program, createScope(root));
+  return signal && signal.type === "return" ? signal.value : undefined;
 }
 
 async function runScript(params) {
@@ -1206,7 +2015,12 @@ async function runScript(params) {
   if (typeof code !== "string" || !code.trim()) throw new Error("Missing code parameter");
   if (code.length > SCRIPT_MAX_CODE_LENGTH) throw new Error("code is longer than " + SCRIPT_MAX_CODE_LENGTH + " characters");
   const timeoutMs = Math.min(Number(params.timeoutMs) || BATCH_DEFAULT_TIMEOUT_MS, BATCH_DEFAULT_TIMEOUT_MS);
-  const script = parseScript(code);
+  let program;
+  try {
+    program = parseProgram(code);
+  } catch (error) {
+    throw new Error("The script could not be parsed: " + error.message);
+  }
 
   const journal = [];
   const removals = [];
@@ -1229,6 +2043,14 @@ async function runScript(params) {
     return next;
   };
 
+  let steps = 0;
+  const tick = function () {
+    if (closed) throw new Error("The script already finished");
+    if (failure) throw failure;
+    if (++steps > SCRIPT_MAX_STEPS) throw new Error("The script ran more than " + SCRIPT_MAX_STEPS + " steps");
+    if (steps % 500 === 0 && Date.now() > deadline) throw new Error("Script exceeded " + timeoutMs + " ms");
+  };
+
   const api = {
     run: function (command, commandParams) {
       return enqueue(async function () {
@@ -1236,7 +2058,7 @@ async function runScript(params) {
           throw new Error(command + " is not allowed. Use api.remove to delete; allowed: " +
             BATCH_COMMANDS.filter(function (c) { return c !== "delete_node"; }).join(", "));
         }
-        const merged = Object.assign({}, commandParams);
+        const merged = Object.assign({}, toData(commandParams));
         if (BATCH_CREATES.indexOf(command) !== -1) {
           merged.parentId = merged.parentId || params.parentId;
           if (!merged.parentId) throw new Error(command + " needs parentId (or pass parentId to run_script)");
@@ -1244,26 +2066,26 @@ async function runScript(params) {
         reportProgress(params.commandId, "run_script", "in_progress", writes, BATCH_MAX_OPERATIONS);
         writes++;
         if (writes > BATCH_MAX_OPERATIONS) throw new Error("More than " + BATCH_MAX_OPERATIONS + " writes; split the script");
-        return await executeOperation(command, merged, journal);
+        return JSON.parse(JSON.stringify(await executeOperation(command, merged, journal)));
       });
     },
     get: function (nodeId, fields) {
       return enqueue(async function () {
         const node = await getNodeByIdSafe(nodeId);
         if (!node) return null;
-        const item = describeNode(node, (fields || []).filter(function (f) { return FIND_FIELDS.indexOf(f) !== -1; }));
+        const item = describeNode(node, (toData(fields) || []).filter(function (f) { return FIND_FIELDS.indexOf(f) !== -1; }));
         if (node.children) item.childIds = childIds(node);
         return JSON.parse(JSON.stringify(item));
       });
     },
     find: function (findParams) {
       return enqueue(async function () {
-        return JSON.parse(JSON.stringify(await findNodes(findParams)));
+        return JSON.parse(JSON.stringify(await findNodes(toData(findParams))));
       });
     },
     variables: function (variableParams) {
       return enqueue(async function () {
-        return JSON.parse(JSON.stringify(await getVariables(variableParams || {})));
+        return JSON.parse(JSON.stringify(await getVariables(toData(variableParams) || {})));
       });
     },
     remove: function (nodeId) {
@@ -1284,14 +2106,15 @@ async function runScript(params) {
   };
 
   const removed = [];
-  let value;
+  let serialized;
   try {
     let timer;
     const timeout = new Promise(function (_, reject) {
       timer = setTimeout(function () { reject(new Error("Script exceeded " + timeoutMs + " ms")); }, timeoutMs);
     });
     try {
-      value = await Promise.race([script(api), timeout]);
+      const value = await Promise.race([interpret(program, scriptGlobals(api), tick), timeout]);
+      serialized = value === undefined ? "null" : JSON.stringify(toData(value));
     } finally {
       clearTimeout(timer);
     }
@@ -1316,7 +2139,6 @@ async function runScript(params) {
     }));
   }
 
-  const serialized = value === undefined ? "null" : JSON.stringify(value);
   if (serialized.length > BATCH_MAX_RESPONSE_BYTES) {
     return { ok: true, writes: writes, removed: removed, truncated: true, value: null };
   }

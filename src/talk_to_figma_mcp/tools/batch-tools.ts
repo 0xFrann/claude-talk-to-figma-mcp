@@ -6,7 +6,7 @@ import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 export function registerBatchTools(server: McpServer): void {
   server.tool(
     "run_script",
-    "Run JavaScript in the Figma plugin with a bounded api, for loops and conditions in one call. Body of an async function; return a JSON value. api.run(command, params) does the writes allowed in apply_operations (atomic: an error or unawaited failure undoes all), api.get(id, fields), api.find({rootId, ...}) like find_nodes, api.variables(), api.remove(id) only with allowRemove (runs last). The figma object is not available.",
+    "Run a script in the Figma plugin with a bounded api, for loops and conditions in one call. It is interpreted, not evaluated, and supports a JavaScript subset: const/let, destructuring, if, for, for...of, while, arrows, template strings, spread, ?. and ??, array and string basics, Math, JSON, Object.keys/values/entries. No function, class, new, this, try/catch, regex or switch. End with return <JSON value>. api.run(command, params) does the writes allowed in apply_operations (atomic: an error or unawaited failure undoes all), api.get(id, fields), api.find({rootId, ...}) like find_nodes, api.variables(), api.remove(id) only with allowRemove (runs last). Nothing else of the plugin, including figma, is reachable.",
     {
       code: z.string().min(1).max(50000).describe("e.g. const r = await api.find({rootId: '1:2', types: ['TEXT']}); for (const n of r.nodes) await api.run('set_text_case', {nodeId: n.id, textCase: 'UPPER'}); return r.nodes.length;"),
       parentId: z.string().optional().describe("Default parent for creations"),
