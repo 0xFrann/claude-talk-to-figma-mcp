@@ -65,7 +65,7 @@ Every command that writes reads the document again. The answer shows `applied` w
 
 ## Batch
 
-`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails.
+`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails. References like `$box.id` work only in id fields (`nodeId`, `parentId`, `variableId`…), so text such as `$10` is written as is. The same node, or a node and its descendant, cannot be deleted twice. The plugin reports progress and the relay restarts its 120 s timer with it.
 
 ```json
 {"operations": [

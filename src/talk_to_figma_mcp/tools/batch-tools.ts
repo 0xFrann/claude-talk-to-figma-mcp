@@ -6,7 +6,7 @@ import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 export function registerBatchTools(server: McpServer): void {
   server.tool(
     "apply_operations",
-    "Run up to 200 write commands in one call, atomically: if one fails, the earlier ones are undone. Each operation is {command, params, ref?}; params are those of the single command (colors as params.color {r,g,b,a}); a later operation can use \"$ref.id\". Creations need parentId. Allowed: create_rectangle/frame/text/ellipse/polygon/star/line/section, create_component_instance, clone_node, the node setters, apply_variable_to_node, set_variable, and delete_node only with allowDestructive (deletions run last).",
+    "Run up to 200 write commands in one call, atomically: if one fails, the earlier ones are undone. Each operation is {command, params, ref?}; params are the plugin's (same names as the single tools, but without their string coercion or defaults; colors as params.color {r,g,b,a}); in id fields (nodeId, parentId, variableId...) a later operation can use \"$ref.id\". Creations need parentId. Allowed: create_rectangle/frame/text/ellipse/polygon/star/line/section, create_component_instance, clone_node, the node setters, apply_variable_to_node, set_variable, and delete_node only with allowDestructive (deletions run last).",
     {
       operations: coerceJson(z.array(z.object({
         ref: z.string().regex(/^[A-Za-z0-9_-]+$/).optional(),

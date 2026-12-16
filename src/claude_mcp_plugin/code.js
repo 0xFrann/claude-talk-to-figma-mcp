@@ -228,7 +228,7 @@ const SNAPSHOT_STYLES = [
 ];
 const TEXT_SEGMENT_FIELDS = [
   "fontName", "fontSize", "fills", "textDecoration", "textCase", "letterSpacing", "lineHeight",
-  "textStyleId", "fillStyleId"
+  "textStyleId", "fillStyleId", "boundVariables"
 ];
 
 function copyValue(value) {
@@ -298,6 +298,11 @@ async function snapshotNode(node, withChildren) {
   return saved;
 }
 
+function textChanged(node, text) {
+  return node.characters !== text.characters ||
+    JSON.stringify(node.getStyledTextSegments(TEXT_SEGMENT_FIELDS)) !== JSON.stringify(text.segments);
+}
+
 async function restoreText(node, text) {
   await loadTextFonts(node);
   for (const segment of text.segments) await figma.loadFontAsync(segment.fontName);
@@ -312,6 +317,25 @@ async function restoreText(node, text) {
     node.setRangeLineHeight(s.start, s.end, s.lineHeight);
     if (s.textStyleId) await node.setRangeTextStyleIdAsync(s.start, s.end, s.textStyleId);
     if (s.fillStyleId) await node.setRangeFillStyleIdAsync(s.start, s.end, s.fillStyleId);
+    for (const field of Object.keys(s.boundVariables || {})) {
+      const alias = s.boundVariables[field];
+      if (!alias || !alias.id) continue;
+      node.setRangeBoundVariable(s.start, s.end, field, await figma.variables.getVariableByIdAsync(alias.id));
+    }
+  }
+}
+
+async function restoreBindings(node, saved, attempt) {
+  const current = node.boundVariables || {};
+  const fields = Object.keys(saved.bound).concat(Object.keys(current).filter(function (f) { return !(f in saved.bound); }));
+  for (const field of fields) {
+    const now = current[field];
+    if (Array.isArray(now) || (now && now.id) === saved.bound[field]) continue;
+    await attempt(field, async function () {
+      const previous = saved.bound[field] ? await figma.variables.getVariableByIdAsync(saved.bound[field]) : null;
+      if (saved.bound[field] && !previous) throw new Error("variable no longer exists: " + saved.bound[field]);
+      node.setBoundVariable(field, previous);
+    });
   }
 }
 
@@ -328,15 +352,11 @@ async function restoreNode(saved, errors) {
       errors.push(saved.id + " " + label + ": " + e.message);
     }
   };
-  for (const field of Object.keys(node.boundVariables || {})) {
-    const now = node.boundVariables[field];
-    if (!now || Array.isArray(now) || now.id === saved.bound[field]) continue;
-    await attempt(field, async function () {
-      const previous = saved.bound[field] ? await figma.variables.getVariableByIdAsync(saved.bound[field]) : null;
-      node.setBoundVariable(field, previous);
+  if (saved.text) {
+    await attempt("text", async function () {
+      if (textChanged(node, saved.text)) await restoreText(node, saved.text);
     });
   }
-  if (saved.text) await attempt("text", function () { return restoreText(node, saved.text); });
   for (const key of SNAPSHOT_PROPS) {
     if (!(key in saved.props) || !differs(node, key, saved.props[key])) continue;
     if (saved.text && key === "fills") continue;
@@ -351,6 +371,7 @@ async function restoreNode(saved, errors) {
   if (saved.text && saved.text.textStyleId && node.textStyleId !== saved.text.textStyleId) {
     await attempt("textStyleId", function () { return node.setTextStyleIdAsync(saved.text.textStyleId); });
   }
+  await restoreBindings(node, saved, attempt);
   for (const child of saved.children) await restoreNode(child, errors);
 }
 
@@ -411,28 +432,39 @@ async function restoreVariables(saved, errors) {
   }
 }
 
-function resolveRefs(value, refs) {
-  if (typeof value === "string" && value.charAt(0) === "$") {
+function isReference(value, key) {
+  return typeof value === "string" && value.charAt(0) === "$" && /(^id|Id|Ids)$/.test(key || "");
+}
+
+function resolveRefs(value, refs, key) {
+  if (isReference(value, key)) {
     const parts = value.slice(1).split(".");
     const found = refs[parts[0]] ? refs[parts[0]][parts[1] || "id"] : undefined;
     if (found === undefined) throw new Error("Unresolved reference: " + value);
     return found;
   }
-  if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs); });
+  if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs, key); });
   if (value && typeof value === "object") {
     const out = {};
-    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs); });
+    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs, k); });
     return out;
   }
   return value;
 }
 
-function collectRefs(value, found) {
-  if (typeof value === "string" && value.charAt(0) === "$") found.push(value.slice(1).split(".")[0]);
+function collectRefs(value, found, key) {
+  if (isReference(value, key)) found.push(value.slice(1).split(".")[0]);
   else if (value && typeof value === "object") {
-    Object.keys(value).forEach(function (k) { collectRefs(value[k], found); });
+    Object.keys(value).forEach(function (k) { collectRefs(value[k], found, Array.isArray(value) ? key : k); });
   }
   return found;
+}
+
+function isWithin(node, id) {
+  for (let current = node; current; current = current.parent) {
+    if (current.id === id) return true;
+  }
+  return false;
 }
 
 async function validateOperations(operations, allowDestructive) {
@@ -446,6 +478,7 @@ async function validateOperations(operations, allowDestructive) {
     throw new Error("Operations are larger than " + BATCH_MAX_INPUT_BYTES + " bytes; split the batch");
   }
   const declared = [];
+  const doomed = [];
   for (let i = 0; i < operations.length; i++) {
     const op = operations[i] || {};
     const at = "operation " + i + " (" + op.command + "): ";
@@ -468,6 +501,10 @@ async function validateOperations(operations, allowDestructive) {
       if (!node || node.type === "PAGE" || node.type === "DOCUMENT") {
         throw new Error(at + "node cannot be deleted: " + params.nodeId);
       }
+      if (doomed.some(function (other) { return isWithin(node, other.id) || isWithin(other, node.id); })) {
+        throw new Error(at + "node is already deleted by an earlier operation, or contains one that is: " + params.nodeId);
+      }
+      doomed.push(node);
     }
     if (op.ref) {
       if (declared.indexOf(op.ref) !== -1) throw new Error(at + "duplicate ref " + op.ref);
@@ -524,9 +561,16 @@ async function executeOperation(command, params, journal) {
   return await handleCommand(command, params);
 }
 
-async function rollback(journal) {
+function reportProgress(commandId, commandType, status, done, total) {
+  if (!commandId) return;
+  const percent = total ? Math.round((done / total) * 100) : 100;
+  sendProgressUpdate(commandId, commandType, status, percent, total, done, status + " " + done + "/" + total);
+}
+
+async function rollback(journal, commandId, commandType) {
   const errors = [];
   for (let i = journal.length - 1; i >= 0; i--) {
+    reportProgress(commandId, commandType, "rolling_back", journal.length - 1 - i, journal.length);
     try {
       await journal[i](errors);
     } catch (e) {
@@ -560,6 +604,7 @@ async function applyOperations(params) {
   try {
     for (index = 0; index < operations.length; index++) {
       if (Date.now() - started > timeoutMs) throw new Error("Batch exceeded " + timeoutMs + " ms; split it");
+      reportProgress(params.commandId, "apply_operations", "in_progress", index, operations.length);
       const op = operations[index];
       const opParams = resolveRefs(op.params || {}, refs);
       if (op.command === "delete_node") {
@@ -577,7 +622,7 @@ async function applyOperations(params) {
       results.push(summarizeOperation(deletion.op, Object.assign({ id: deletion.params.nodeId }, result)));
     }
   } catch (error) {
-    const rollbackErrors = await rollback(journal);
+    const rollbackErrors = await rollback(journal, params.commandId, "apply_operations");
     throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
       failedAt: index,
       command: operations[index].command,
