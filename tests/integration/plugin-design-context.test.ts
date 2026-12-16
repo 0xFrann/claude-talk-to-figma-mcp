@@ -60,3 +60,49 @@ describe("plugin: get_design_context", () => {
     await expect(h.run("get_design_context", { nodeId: "0:1" })).rejects.toThrow(/not a page/);
   });
 });
+
+describe("plugin: get_design_context review fixes", () => {
+  const color = { name: "bg", codeSyntax: { WEB: "--x-bg" }, resolveForConsumer: () => ({ value: { r: 0, g: 0, b: 0 } }) };
+  const paint = { type: "SOLID", opacity: 0.5, boundVariables: { color: { id: "v:bg" } } };
+
+  function harness() {
+    const h = createHarness();
+    h.figma.variables = { getVariableByIdAsync: async () => color };
+    return h;
+  }
+
+  it("uses the node's mode, paint opacity, side strokes and icon colors", async () => {
+    const h = harness();
+    const root = h.mk("1:0", "FRAME", { fills: [paint], boundVariables: { strokeTopWeight: { id: "v:bg" } } });
+    const icon = h.mk("1:1", "FRAME", { exportAsync: async () => "<svg/>" });
+    icon.appendChild(h.mk("1:2", "VECTOR", { fills: [{ ...paint, opacity: 1 }] }));
+    root.appendChild(icon);
+    const result = await h.run("get_design_context", { nodeId: "1:0" });
+    expect(result.tree.tokens.background).toBe("color-mix(in srgb, var(--x-bg, #000000) 50%, transparent)");
+    expect(result.tree.tokens["border-top-width"]).toContain("--x-bg");
+    expect(result.tree.children[0].iconTokens).toEqual({ fill: "var(--x-bg, #000000)" });
+  });
+
+  it("stays small with 20,000 layers and a 3 MB icon", async () => {
+    const h = harness();
+    const root = h.mk("1:0", "FRAME");
+    root.appendChild(h.mk("1:1", "VECTOR", { exportAsync: async () => "x".repeat(3 * 1024 * 1024) }));
+    for (let i = 0; i < 20000; i++) root.appendChild(h.mk(`2:${i}`, "RECTANGLE"));
+    const result = await h.run("get_design_context", { nodeId: "1:0" });
+    expect(JSON.stringify(result).length).toBeLessThan(56 * 1024);
+    expect(result.truncated).toBe(true);
+    expect(result.tree.childCount).toBe(20001);
+    expect(result.tree.children[0].assetOmitted).toBeGreaterThan(3000000);
+  });
+
+  it("degrades a layer whose export or CSS fails", async () => {
+    const h = harness();
+    const root = h.mk("1:0", "FRAME");
+    const fail = async () => { throw new Error("nope"); };
+    root.appendChild(h.mk("1:1", "VECTOR", { exportAsync: fail }));
+    root.appendChild(h.mk("1:2", "RECTANGLE", { getCSSAsync: fail }));
+    const result = await h.run("get_design_context", { nodeId: "1:0" });
+    expect(result.warnings).toEqual(["1:1: SVG export failed: nope", "1:2: CSS unavailable: nope"]);
+    expect(result.tree.children).toHaveLength(2);
+  });
+});

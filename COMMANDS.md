@@ -23,9 +23,9 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `rename_page` | Rename page | Change a page's name |
 | `set_current_page` | Switch page | Go to a specific page |
 
-`find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A changed tree fails with `CURSOR_STALE`.
+`find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A page stops near 48 KB. A removed or moved last node fails with `CURSOR_STALE`; if only its siblings were reordered the pages can skip or repeat nodes.
 
-`get_design_context` gives what is needed to implement a layer: `tree` (CSS from the Inspect panel plus `tokens` as `var(--name, fallback)`), `variables` (var to value, default mode), `unmapped` (bound variables without WEB code syntax), `styles`, `assets` (icons as SVG) and a screenshot. Params: `nodeId`, `depth` (8), `includeSvg`, `includeScreenshot`. Up to 500 layers or 200 KB, then `truncated` with stubs.
+`get_design_context` gives what is needed to implement a layer: `tree` (CSS from the Inspect panel plus `tokens` as `var(--name, fallback)`), `variables` (var to value, default mode), `unmapped` (bound variables without WEB code syntax), `styles`, `assets` (icons as SVG) and a screenshot. Params: `nodeId`, `depth` (8), `includeSvg`, `includeScreenshot`. Token fallbacks use the mode each layer is shown in. Exported icons list their colors in `iconTokens`. Up to 500 layers or about 48 KB, and 8 KB per SVG: then `truncated` is true, cut parents carry `childCount` (list the rest with `get_node_children`) and skipped SVGs carry `assetOmitted`. A layer whose CSS or export fails is listed in `warnings`.
 
 ## Image tools
 
@@ -69,7 +69,7 @@ Every command that writes reads the document again. The answer shows `applied` w
 
 ## Batch
 
-`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails.
+`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails. References like `$box.id` work only in id fields (`nodeId`, `parentId`, `variableId`…), so text such as `$10` is written as is. The same node, or a node and its descendant, cannot be deleted twice. The plugin reports progress and the relay restarts its 120 s timer with it.
 
 ```json
 {"operations": [

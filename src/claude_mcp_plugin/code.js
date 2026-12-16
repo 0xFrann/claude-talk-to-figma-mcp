@@ -228,7 +228,7 @@ const SNAPSHOT_STYLES = [
 ];
 const TEXT_SEGMENT_FIELDS = [
   "fontName", "fontSize", "fills", "textDecoration", "textCase", "letterSpacing", "lineHeight",
-  "textStyleId", "fillStyleId"
+  "textStyleId", "fillStyleId", "boundVariables"
 ];
 
 function copyValue(value) {
@@ -298,6 +298,11 @@ async function snapshotNode(node, withChildren) {
   return saved;
 }
 
+function textChanged(node, text) {
+  return node.characters !== text.characters ||
+    JSON.stringify(node.getStyledTextSegments(TEXT_SEGMENT_FIELDS)) !== JSON.stringify(text.segments);
+}
+
 async function restoreText(node, text) {
   await loadTextFonts(node);
   for (const segment of text.segments) await figma.loadFontAsync(segment.fontName);
@@ -312,6 +317,25 @@ async function restoreText(node, text) {
     node.setRangeLineHeight(s.start, s.end, s.lineHeight);
     if (s.textStyleId) await node.setRangeTextStyleIdAsync(s.start, s.end, s.textStyleId);
     if (s.fillStyleId) await node.setRangeFillStyleIdAsync(s.start, s.end, s.fillStyleId);
+    for (const field of Object.keys(s.boundVariables || {})) {
+      const alias = s.boundVariables[field];
+      if (!alias || !alias.id) continue;
+      node.setRangeBoundVariable(s.start, s.end, field, await figma.variables.getVariableByIdAsync(alias.id));
+    }
+  }
+}
+
+async function restoreBindings(node, saved, attempt) {
+  const current = node.boundVariables || {};
+  const fields = Object.keys(saved.bound).concat(Object.keys(current).filter(function (f) { return !(f in saved.bound); }));
+  for (const field of fields) {
+    const now = current[field];
+    if (Array.isArray(now) || (now && now.id) === saved.bound[field]) continue;
+    await attempt(field, async function () {
+      const previous = saved.bound[field] ? await figma.variables.getVariableByIdAsync(saved.bound[field]) : null;
+      if (saved.bound[field] && !previous) throw new Error("variable no longer exists: " + saved.bound[field]);
+      node.setBoundVariable(field, previous);
+    });
   }
 }
 
@@ -328,15 +352,11 @@ async function restoreNode(saved, errors) {
       errors.push(saved.id + " " + label + ": " + e.message);
     }
   };
-  for (const field of Object.keys(node.boundVariables || {})) {
-    const now = node.boundVariables[field];
-    if (!now || Array.isArray(now) || now.id === saved.bound[field]) continue;
-    await attempt(field, async function () {
-      const previous = saved.bound[field] ? await figma.variables.getVariableByIdAsync(saved.bound[field]) : null;
-      node.setBoundVariable(field, previous);
+  if (saved.text) {
+    await attempt("text", async function () {
+      if (textChanged(node, saved.text)) await restoreText(node, saved.text);
     });
   }
-  if (saved.text) await attempt("text", function () { return restoreText(node, saved.text); });
   for (const key of SNAPSHOT_PROPS) {
     if (!(key in saved.props) || !differs(node, key, saved.props[key])) continue;
     if (saved.text && key === "fills") continue;
@@ -351,6 +371,7 @@ async function restoreNode(saved, errors) {
   if (saved.text && saved.text.textStyleId && node.textStyleId !== saved.text.textStyleId) {
     await attempt("textStyleId", function () { return node.setTextStyleIdAsync(saved.text.textStyleId); });
   }
+  await restoreBindings(node, saved, attempt);
   for (const child of saved.children) await restoreNode(child, errors);
 }
 
@@ -411,28 +432,39 @@ async function restoreVariables(saved, errors) {
   }
 }
 
-function resolveRefs(value, refs) {
-  if (typeof value === "string" && value.charAt(0) === "$") {
+function isReference(value, key) {
+  return typeof value === "string" && value.charAt(0) === "$" && /(^id|Id|Ids)$/.test(key || "");
+}
+
+function resolveRefs(value, refs, key) {
+  if (isReference(value, key)) {
     const parts = value.slice(1).split(".");
     const found = refs[parts[0]] ? refs[parts[0]][parts[1] || "id"] : undefined;
     if (found === undefined) throw new Error("Unresolved reference: " + value);
     return found;
   }
-  if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs); });
+  if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs, key); });
   if (value && typeof value === "object") {
     const out = {};
-    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs); });
+    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs, k); });
     return out;
   }
   return value;
 }
 
-function collectRefs(value, found) {
-  if (typeof value === "string" && value.charAt(0) === "$") found.push(value.slice(1).split(".")[0]);
+function collectRefs(value, found, key) {
+  if (isReference(value, key)) found.push(value.slice(1).split(".")[0]);
   else if (value && typeof value === "object") {
-    Object.keys(value).forEach(function (k) { collectRefs(value[k], found); });
+    Object.keys(value).forEach(function (k) { collectRefs(value[k], found, Array.isArray(value) ? key : k); });
   }
   return found;
+}
+
+function isWithin(node, id) {
+  for (let current = node; current; current = current.parent) {
+    if (current.id === id) return true;
+  }
+  return false;
 }
 
 async function validateOperations(operations, allowDestructive) {
@@ -446,6 +478,7 @@ async function validateOperations(operations, allowDestructive) {
     throw new Error("Operations are larger than " + BATCH_MAX_INPUT_BYTES + " bytes; split the batch");
   }
   const declared = [];
+  const doomed = [];
   for (let i = 0; i < operations.length; i++) {
     const op = operations[i] || {};
     const at = "operation " + i + " (" + op.command + "): ";
@@ -468,6 +501,10 @@ async function validateOperations(operations, allowDestructive) {
       if (!node || node.type === "PAGE" || node.type === "DOCUMENT") {
         throw new Error(at + "node cannot be deleted: " + params.nodeId);
       }
+      if (doomed.some(function (other) { return isWithin(node, other.id) || isWithin(other, node.id); })) {
+        throw new Error(at + "node is already deleted by an earlier operation, or contains one that is: " + params.nodeId);
+      }
+      doomed.push(node);
     }
     if (op.ref) {
       if (declared.indexOf(op.ref) !== -1) throw new Error(at + "duplicate ref " + op.ref);
@@ -524,9 +561,16 @@ async function executeOperation(command, params, journal) {
   return await handleCommand(command, params);
 }
 
-async function rollback(journal) {
+function reportProgress(commandId, commandType, status, done, total) {
+  if (!commandId) return;
+  const percent = total ? Math.round((done / total) * 100) : 100;
+  sendProgressUpdate(commandId, commandType, status, percent, total, done, status + " " + done + "/" + total);
+}
+
+async function rollback(journal, commandId, commandType) {
   const errors = [];
   for (let i = journal.length - 1; i >= 0; i--) {
+    reportProgress(commandId, commandType, "rolling_back", journal.length - 1 - i, journal.length);
     try {
       await journal[i](errors);
     } catch (e) {
@@ -560,6 +604,7 @@ async function applyOperations(params) {
   try {
     for (index = 0; index < operations.length; index++) {
       if (Date.now() - started > timeoutMs) throw new Error("Batch exceeded " + timeoutMs + " ms; split it");
+      reportProgress(params.commandId, "apply_operations", "in_progress", index, operations.length);
       const op = operations[index];
       const opParams = resolveRefs(op.params || {}, refs);
       if (op.command === "delete_node") {
@@ -577,7 +622,7 @@ async function applyOperations(params) {
       results.push(summarizeOperation(deletion.op, Object.assign({ id: deletion.params.nodeId }, result)));
     }
   } catch (error) {
-    const rollbackErrors = await rollback(journal);
+    const rollbackErrors = await rollback(journal, params.commandId, "apply_operations");
     throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
       failedAt: index,
       command: operations[index].command,
@@ -600,7 +645,7 @@ async function applyOperations(params) {
 const FIND_DEFAULT_LIMIT = 200;
 const FIND_MAX_LIMIT = 1000;
 const FIND_SCAN_BUDGET = 20000;
-const FIND_BYTE_BUDGET = 256 * 1024;
+const FIND_BYTE_BUDGET = 48 * 1024;
 const FIND_YIELD_EVERY = 500;
 const FIND_FIELDS = [
   "x", "y", "width", "height", "visible", "parentId", "characters", "fills", "strokes", "effects",
@@ -610,15 +655,36 @@ const FIND_FIELDS = [
 const RAW_SPACING = ["itemSpacing", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight"];
 const RAW_CORNERS = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"];
 
+function hasRawPaint(paints) {
+  return Array.isArray(paints) && paints.some(function (paint) {
+    return paint.type === "SOLID" && paint.visible !== false && !(paint.boundVariables && paint.boundVariables.color);
+  });
+}
+
+function addMixedTextRaw(node, raw) {
+  const mixed = ["fills", "textStyleId", "fontSize"].some(function (key) { return typeof node[key] === "symbol"; });
+  if (!mixed) return;
+  if (typeof node.getStyledTextSegments !== "function") {
+    raw.push("mixed");
+    return;
+  }
+  const segments = node.getStyledTextSegments(["fills", "fillStyleId", "textStyleId", "fontSize", "boundVariables"]);
+  if (raw.indexOf("fills") === -1 && segments.some(function (s) { return !s.fillStyleId && hasRawPaint(s.fills); })) {
+    raw.push("fills");
+  }
+  if (raw.indexOf("textStyle") === -1 && segments.some(function (s) {
+    return !s.textStyleId && !(s.boundVariables && s.boundVariables.fontSize);
+  })) {
+    raw.push("textStyle");
+  }
+}
+
 function rawValuesOf(node) {
   const raw = [];
   const bound = node.boundVariables || {};
   [["fills", "fillStyleId"], ["strokes", "strokeStyleId"]].forEach(function (pair) {
     if (node[pair[1]] || !Array.isArray(node[pair[0]])) return;
-    const hasRawPaint = node[pair[0]].some(function (paint) {
-      return paint.type === "SOLID" && paint.visible !== false && !(paint.boundVariables && paint.boundVariables.color);
-    });
-    if (hasRawPaint) raw.push(pair[0]);
+    if (hasRawPaint(node[pair[0]])) raw.push(pair[0]);
   });
   if (node.layoutMode && node.layoutMode !== "NONE") {
     RAW_SPACING.forEach(function (key) {
@@ -626,7 +692,10 @@ function rawValuesOf(node) {
     });
   }
   if (RAW_CORNERS.some(function (key) { return node[key] > 0 && !bound[key]; })) raw.push("cornerRadius");
-  if (node.type === "TEXT" && !node.textStyleId && !bound.fontSize) raw.push("textStyle");
+  if (node.type === "TEXT") {
+    if (!node.textStyleId && !bound.fontSize) raw.push("textStyle");
+    addMixedTextRaw(node, raw);
+  }
   return raw;
 }
 
@@ -756,7 +825,10 @@ async function findNodes(params) {
 
 const DESIGN_DEFAULT_DEPTH = 8;
 const DESIGN_NODE_BUDGET = 500;
-const DESIGN_BYTE_BUDGET = 200 * 1024;
+const DESIGN_BYTE_BUDGET = 48 * 1024;
+const DESIGN_MAX_ASSET_BYTES = 8 * 1024;
+const DESIGN_MAX_TEXT = 2000;
+const DESIGN_MAX_WARNINGS = 20;
 const DESIGN_MAX_ASSETS = 30;
 const DESIGN_VECTOR_TYPES = ["VECTOR", "BOOLEAN_OPERATION", "STAR", "LINE", "ELLIPSE", "POLYGON"];
 const DESIGN_FIELD_CSS = {
@@ -778,6 +850,14 @@ const DESIGN_FIELD_CSS = {
   minHeight: "min-height",
   maxHeight: "max-height",
   strokeWeight: "border-width",
+  strokeTopWeight: "border-top-width",
+  strokeBottomWeight: "border-bottom-width",
+  strokeLeftWeight: "border-left-width",
+  strokeRightWeight: "border-right-width",
+  gridRowGap: "row-gap",
+  gridColumnGap: "column-gap",
+  paragraphSpacing: "paragraph-spacing",
+  fontStyle: "font-style",
   opacity: "opacity",
   fontSize: "font-size",
   fontFamily: "font-family",
@@ -815,42 +895,90 @@ async function resolveLiteral(variable, seen) {
   return value;
 }
 
-async function tokenFor(id, field, context) {
+async function tokenFor(id, field, node, context) {
   const variable = await figma.variables.getVariableByIdAsync(id);
   if (!variable) return null;
-  const literal = await resolveLiteral(variable, [id]);
+  const literal = typeof variable.resolveForConsumer === "function"
+    ? variable.resolveForConsumer(node).value
+    : await resolveLiteral(variable, [id]);
   const fallback = literal === undefined ? "" : cssLiteral(literal, field);
   let syntax = variable.codeSyntax ? variable.codeSyntax.WEB : undefined;
   if (!syntax) {
-    if (context.unmapped.indexOf(variable.name) === -1) context.unmapped.push(variable.name);
+    if (context.unmapped.indexOf(variable.name) === -1) {
+      context.unmapped.push(variable.name);
+      context.bytes += variable.name.length + 3;
+    }
     return fallback || null;
   }
   if (syntax.indexOf("--") === 0) syntax = "var(" + syntax + ")";
-  context.variables[syntax] = fallback;
+  if (!(syntax in context.variables)) {
+    context.variables[syntax] = fallback;
+    context.bytes += syntax.length + fallback.length + 6;
+  }
   const match = syntax.match(/^var\((--[^,)]+)\)$/);
   return match && fallback ? "var(" + match[1] + ", " + fallback + ")" : syntax;
+}
+
+function addToken(tokens, key, value) {
+  if (value === null) return;
+  if (!(key in tokens)) {
+    tokens[key] = value;
+    return;
+  }
+  const list = [].concat(tokens[key]);
+  if (list.indexOf(value) === -1) tokens[key] = list.concat(value);
+}
+
+async function paintToken(alias, paint, node, context) {
+  const token = await tokenFor(alias.id, "color", node, context);
+  if (token === null || paint.opacity === undefined || paint.opacity >= 1) return token;
+  return "color-mix(in srgb, " + token + " " + Math.round(paint.opacity * 100) + "%, transparent)";
 }
 
 async function tokensOf(node, context) {
   const tokens = {};
   const bound = node.boundVariables || {};
-  for (const field of Object.keys(DESIGN_FIELD_CSS)) {
-    const entry = bound[field];
-    const alias = Array.isArray(entry) ? entry[0] : entry;
-    if (!alias) continue;
-    const token = await tokenFor(alias.id, field, context);
-    if (token !== null) tokens[DESIGN_FIELD_CSS[field]] = token;
+  for (const field of Object.keys(bound)) {
+    if (field === "fills" || field === "strokes" || field === "effects") continue;
+    if (field === "textRangeFills" && Array.isArray(node.fills)) continue;
+    const key = field === "textRangeFills" ? "color" : DESIGN_FIELD_CSS[field] || field;
+    for (const alias of [].concat(bound[field])) {
+      if (alias && alias.id) addToken(tokens, key, await tokenFor(alias.id, field, node, context));
+    }
   }
   const paintProps = [["fills", node.type === "TEXT" ? "color" : "background"], ["strokes", "border-color"]];
   for (const pair of paintProps) {
     if (!Array.isArray(node[pair[0]])) continue;
     for (const paint of node[pair[0]]) {
-      if (paint.visible === false || !paint.boundVariables || !paint.boundVariables.color) continue;
-      const token = await tokenFor(paint.boundVariables.color.id, "color", context);
-      if (token !== null) tokens[pair[1]] = token;
+      if (paint.visible === false) continue;
+      if (paint.boundVariables && paint.boundVariables.color) {
+        addToken(tokens, pair[1], await paintToken(paint.boundVariables.color, paint, node, context));
+      }
+      for (const stop of paint.gradientStops || []) {
+        if (stop.boundVariables && stop.boundVariables.color) {
+          addToken(tokens, pair[1] + "-gradient-stops", await paintToken(stop.boundVariables.color, paint, node, context));
+        }
+      }
+    }
+  }
+  for (const effect of Array.isArray(node.effects) ? node.effects : []) {
+    if (effect.visible === false) continue;
+    for (const field of Object.keys(effect.boundVariables || {})) {
+      addToken(tokens, "effect-" + field, await tokenFor(effect.boundVariables[field].id, field, node, context));
     }
   }
   return tokens;
+}
+
+async function iconTokensOf(node, context, found) {
+  const tokens = await tokensOf(node, context);
+  [["background", "fill"], ["color", "fill"], ["border-color", "stroke"]].forEach(function (pair) {
+    if (pair[0] in tokens) [].concat(tokens[pair[0]]).forEach(function (value) { addToken(found, pair[1], value); });
+  });
+  for (const child of node.children || []) {
+    if (child.visible !== false) await iconTokensOf(child, context, found);
+  }
+  return found;
 }
 
 async function styleName(id, context) {
@@ -881,19 +1009,55 @@ async function componentInfo(node) {
   return { name: set ? set.name : main.name, key: (set || main).key, props: props };
 }
 
+function warn(item, context, message) {
+  item.warning = message;
+  if (context.warnings.length < DESIGN_MAX_WARNINGS) context.warnings.push(item.id + ": " + message);
+}
+
+async function exportIcon(node, item, context) {
+  if (Object.keys(context.assets).length >= DESIGN_MAX_ASSETS) {
+    context.truncated = true;
+    return false;
+  }
+  let svg;
+  try {
+    svg = await node.exportAsync({ format: "SVG_STRING" });
+  } catch (error) {
+    warn(item, context, "SVG export failed: " + error.message);
+    return false;
+  }
+  const size = JSON.stringify(svg).length;
+  if (size > DESIGN_MAX_ASSET_BYTES || context.bytes + size > DESIGN_BYTE_BUDGET) {
+    context.truncated = true;
+    item.assetOmitted = size;
+    return false;
+  }
+  context.assets[node.id] = svg;
+  context.bytes += size;
+  item.asset = node.id;
+  const iconTokens = await iconTokensOf(node, context, {});
+  if (Object.keys(iconTokens).length) item.iconTokens = iconTokens;
+  return true;
+}
+
 async function describeDesign(node, depth, context) {
   const item = { id: node.id, name: node.name, type: node.type };
-  if (context.nodes >= DESIGN_NODE_BUDGET || context.bytes >= DESIGN_BYTE_BUDGET) {
-    context.truncated = true;
-    item.stub = true;
-    return item;
-  }
   context.nodes++;
-  if (typeof node.getCSSAsync === "function") item.css = await node.getCSSAsync();
+  if (typeof node.getCSSAsync === "function") {
+    try {
+      item.css = await node.getCSSAsync();
+    } catch (error) {
+      warn(item, context, "CSS unavailable: " + error.message);
+    }
+  }
   const tokens = await tokensOf(node, context);
   if (Object.keys(tokens).length) item.tokens = tokens;
   if (node.type === "TEXT") {
-    item.text = node.characters;
+    item.text = node.characters.slice(0, DESIGN_MAX_TEXT);
+    if (node.characters.length > DESIGN_MAX_TEXT) {
+      item.textLength = node.characters.length;
+      context.truncated = true;
+    }
     const textStyle = await styleName(node.textStyleId, context);
     if (textStyle) item.textStyle = textStyle;
   }
@@ -901,15 +1065,10 @@ async function describeDesign(node, depth, context) {
   if (effectStyle) item.effectStyle = effectStyle;
   const component = await componentInfo(node);
   if (component) item.component = component;
-  if (context.includeSvg && node.id !== context.rootId && isIcon(node) &&
-      Object.keys(context.assets).length < DESIGN_MAX_ASSETS && typeof node.exportAsync === "function") {
-    const svg = await node.exportAsync({ format: "SVG_STRING" });
-    context.assets[node.id] = svg;
-    context.bytes += svg.length;
-    item.asset = node.id;
-    return item;
-  }
+  const exported = context.includeSvg && node.id !== context.rootId && isIcon(node) &&
+    typeof node.exportAsync === "function" && await exportIcon(node, item, context);
   context.bytes += JSON.stringify(item).length;
+  if (exported) return item;
   const children = (node.children || []).filter(function (child) { return child.visible !== false; });
   if (!children.length) return item;
   if (depth <= 0) {
@@ -919,6 +1078,11 @@ async function describeDesign(node, depth, context) {
   }
   item.children = [];
   for (const child of children) {
+    if (context.nodes >= DESIGN_NODE_BUDGET || context.bytes >= DESIGN_BYTE_BUDGET) {
+      context.truncated = true;
+      item.childCount = children.length;
+      break;
+    }
     item.children.push(await describeDesign(child, depth - 1, context));
   }
   return item;
@@ -934,7 +1098,7 @@ async function getDesignContext(params) {
   }
   const context = {
     rootId: node.id, includeSvg: p.includeSvg !== false, variables: {}, unmapped: [], styles: [],
-    assets: {}, nodes: 0, bytes: 0, truncated: false
+    assets: {}, warnings: [], nodes: 0, bytes: 0, truncated: false
   };
   const depth = p.depth === undefined ? DESIGN_DEFAULT_DEPTH : Number(p.depth);
   const tree = await describeDesign(node, depth, context);
@@ -944,6 +1108,7 @@ async function getDesignContext(params) {
     unmapped: context.unmapped,
     styles: context.styles,
     assets: context.assets,
+    warnings: context.warnings,
     truncated: context.truncated
   };
 }

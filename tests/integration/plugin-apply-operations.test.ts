@@ -140,3 +140,68 @@ describe("plugin: apply_operations rollback of text and variables", () => {
     expect(variables.map((v) => [v.name, v.valuesByMode.m1])).toEqual([["space/1", 4]]);
   });
 });
+
+describe("plugin: apply_operations review fixes", () => {
+  const variables = (h: any) => {
+    h.figma.variables = { getVariableByIdAsync: async (id: string) => ({ id }) };
+  };
+
+  it("binds again a variable that the write removed", async () => {
+    const { h, frame } = setup();
+    variables(h);
+    let spacing = 8;
+    frame.boundVariables = { itemSpacing: { id: "v:space" } };
+    Object.defineProperty(frame, "itemSpacing", {
+      get: () => spacing,
+      set: (value: number) => { spacing = value; delete frame.boundVariables.itemSpacing; },
+      enumerable: true,
+    });
+    frame.layoutMode = "VERTICAL";
+    frame.setBoundVariable = (field: string, v: any) => { frame.boundVariables[field] = { id: v.id }; };
+    const operations = [{ command: "set_auto_layout", params: { nodeId: "1:1", layoutMode: "VERTICAL", itemSpacing: 16 } }, broken];
+    await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"rolledBack":true/);
+    expect(spacing).toBe(8);
+    expect(frame.boundVariables.itemSpacing).toEqual({ id: "v:space" });
+  });
+
+  it("writes text that starts with $ as it is", async () => {
+    const { h } = setup();
+    await h.run("apply_operations", { operations: [rename("$10")] });
+    expect(h.registry.get("1:1")!.name).toBe("$10");
+  });
+
+  it("does not rewrite the text of a node that did not change", async () => {
+    const { h } = setup();
+    const calls: string[] = [];
+    h.mk("2:1", "TEXT", {
+      name: "label", characters: "a", fontName: { family: "Inter", style: "Bold" },
+      getStyledTextSegments: () => [{ start: 0, end: 1, fontName: { family: "Inter", style: "Bold" } }],
+      getRangeAllFontNames: () => [],
+      setRangeFontName: () => { calls.push("font"); },
+    });
+    const operations = [{ command: "rename_node", params: { nodeId: "2:1", name: "x" } }, broken];
+    await expect(h.run("apply_operations", { operations })).rejects.toThrow(/"rolledBack":true/);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ["the same node twice", ["1:1", "1:1"]],
+    ["a parent and then its child", ["1:1", "1:5"]],
+    ["a child and then its parent", ["1:5", "1:1"]],
+  ])("rejects deleting %s", async (_label, ids) => {
+    const { h, frame } = setup();
+    frame.appendChild(h.mk("1:5", "RECTANGLE"));
+    const operations = ids.map((nodeId) => ({ command: "delete_node", params: { nodeId } }));
+    await expect(h.run("apply_operations", { operations, allowDestructive: true })).rejects.toThrow(/already deleted/);
+    expect(h.registry.has("1:5")).toBe(true);
+  });
+
+  it("reports progress while running and while rolling back", async () => {
+    const { h } = setup();
+    const statuses: string[] = [];
+    h.figma.ui.postMessage = (m: any) => { if (m.type === "command_progress") statuses.push(m.status); };
+    await expect(h.run("apply_operations", { commandId: "c", operations: [rename("A"), broken] })).rejects.toThrow();
+    expect(statuses).toContain("in_progress");
+    expect(statuses).toContain("rolling_back");
+  });
+});

@@ -194,6 +194,36 @@ function enqueueCommand(data: any, ws: ServerWebSocket<any>, channelName: string
   processQueue(channelName);
 }
 
+function armCommandTimeout(channelName: string, requestId: string) {
+  const queueState = channelQueues.get(channelName);
+  if (!queueState) return;
+  clearTimeout(queueState.currentCommandTimeout);
+  queueState.currentCommandTimeout = setTimeout(() => {
+    if (queueState.currentRequestId !== requestId) return;
+
+    logger.warn(`Command ${requestId} timed out after ${COMMAND_TIMEOUT_MS}ms in channel ${channelName}`);
+    const entry = requestToClient.get(requestId);
+    if (entry && entry.ws.readyState === WebSocket.OPEN) {
+      try {
+        entry.ws.send(JSON.stringify({
+          type: "broadcast",
+          message: { id: requestId, error: "Command timed out waiting for Figma plugin response" },
+          sender: "User",
+          channel: channelName,
+        }));
+        stats.messagesSent++;
+      } catch (e) {
+        logger.error(`Failed to send timeout error:`, e);
+      }
+    }
+    requestToClient.delete(requestId);
+    queueState.isProcessing = false;
+    queueState.currentCommandTimeout = undefined;
+    queueState.currentRequestId = undefined;
+    processQueue(channelName);
+  }, COMMAND_TIMEOUT_MS);
+}
+
 function processQueue(channelName: string): void {
   const queueState = channelQueues.get(channelName);
   if (!queueState || queueState.isProcessing || queueState.queue.length === 0) return;
@@ -265,36 +295,7 @@ function processQueue(channelName: string): void {
   // Track current command for timeout/disconnect handling
   queueState.currentRequestId = item.requestId;
 
-  // Start per-command timeout (safety net if plugin hangs)
-  queueState.currentCommandTimeout = setTimeout(() => {
-    // Guard: verify this timeout is still for the current in-flight command.
-    // If handleResponseFromPlugin already processed this request, currentRequestId
-    // will have been cleared — skip to avoid double-dequeue.
-    if (queueState.currentRequestId !== item.requestId) return;
-
-    logger.warn(`Command ${item.requestId} timed out after ${COMMAND_TIMEOUT_MS}ms in channel ${channelName}`);
-    // Send timeout error to the requesting agent
-    const entry = requestToClient.get(item.requestId);
-    if (entry && entry.ws.readyState === WebSocket.OPEN) {
-      try {
-        entry.ws.send(JSON.stringify({
-          type: "broadcast",
-          message: { id: item.requestId, error: "Command timed out waiting for Figma plugin response" },
-          sender: "User",
-          channel: channelName,
-        }));
-        stats.messagesSent++;
-      } catch (e) {
-        logger.error(`Failed to send timeout error:`, e);
-      }
-    }
-    requestToClient.delete(item.requestId);
-    // Unblock queue
-    queueState.isProcessing = false;
-    queueState.currentCommandTimeout = undefined;
-    queueState.currentRequestId = undefined;
-    processQueue(channelName);
-  }, COMMAND_TIMEOUT_MS);
+  armCommandTimeout(channelName, item.requestId);
 
   // Echo back to sender (for command echo filtering in websocket.ts)
   if (item.senderWs.readyState === WebSocket.OPEN) {
@@ -810,6 +811,9 @@ const server = Bun.serve({
 
           // Route progress update to the requesting agent (unicast) if tracked
           const requestId = data.id;
+          if (requestId && channelQueues.get(channelName)?.currentRequestId === requestId && !agentClients.has(ws)) {
+            armCommandTimeout(channelName, requestId);
+          }
           const entry = requestId ? requestToClient.get(requestId) : null;
 
           if (entry && entry.ws.readyState === WebSocket.OPEN) {
