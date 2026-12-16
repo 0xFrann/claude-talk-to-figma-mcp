@@ -207,6 +207,12 @@ const BATCH_NODE_WRITES = [
 ];
 const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, ["set_variable", "delete_node"]);
 
+const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout", "set_node_properties"];
+const BATCH_MAX_SNAPSHOT_NODES = 500;
+const ANCESTOR_PROPS = [
+  "size", "primaryAxisSizingMode", "counterAxisSizingMode", "layoutSizingHorizontal", "layoutSizingVertical"
+];
+
 const SNAPSHOT_PROPS = [
   "layoutMode", "layoutWrap",
   "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing", "counterAxisSpacing",
@@ -269,8 +275,8 @@ async function loadTextFonts(node) {
   }
 }
 
-async function snapshotNode(node, withChildren) {
-  const saved = { id: node.id, props: {}, styles: {}, bound: {}, text: null, children: [] };
+async function snapshotNode(node, budget) {
+  const saved = { id: node.id, props: {}, styles: {}, bound: {}, text: null, children: [], ancestors: [], unsaved: 0 };
   SNAPSHOT_PROPS.forEach(function (key) {
     const value = readProp(node, key);
     if (value !== undefined) saved.props[key] = value;
@@ -290,12 +296,43 @@ async function snapshotNode(node, withChildren) {
       textStyleId: typeof node.textStyleId === "string" ? node.textStyleId : undefined
     };
   }
-  if (withChildren && node.children) {
+  if (budget && node.children) {
     for (const child of node.children) {
-      saved.children.push(await snapshotNode(child, false));
+      if (budget.left <= 0) {
+        saved.unsaved++;
+        continue;
+      }
+      budget.left--;
+      saved.children.push(await snapshotNode(child, budget));
     }
   }
   return saved;
+}
+
+async function snapshotGeometry(node) {
+  const saved = await snapshotNode(node, { left: BATCH_MAX_SNAPSHOT_NODES });
+  for (let parent = node.parent; parent && parent.type !== "PAGE" && parent.type !== "DOCUMENT"; parent = parent.parent) {
+    const props = {};
+    ANCESTOR_PROPS.forEach(function (key) {
+      const value = readProp(parent, key);
+      if (value !== undefined) props[key] = value;
+    });
+    saved.ancestors.push({ id: parent.id, props: props });
+  }
+  return saved;
+}
+
+async function restoreAncestor(saved, errors) {
+  const node = await figma.getNodeByIdAsync(saved.id);
+  if (!node) return;
+  ANCESTOR_PROPS.forEach(function (key) {
+    if (!(key in saved.props) || !differs(node, key, saved.props[key])) return;
+    try {
+      writeProp(node, key, saved.props[key]);
+    } catch (e) {
+      errors.push(saved.id + " " + key + ": " + e.message);
+    }
+  });
 }
 
 function textChanged(node, text) {
@@ -373,63 +410,106 @@ async function restoreNode(saved, errors) {
   }
   await restoreBindings(node, saved, attempt);
   for (const child of saved.children) await restoreNode(child, errors);
+  if (saved.unsaved) errors.push(saved.id + ": " + saved.unsaved + " children were too many to save and may stay changed");
+  for (const ancestor of saved.ancestors) await restoreAncestor(ancestor, errors);
 }
 
-async function snapshotVariables() {
-  assertVariablesApi();
-  const collections = await figma.variables.getLocalVariableCollectionsAsync();
-  const variables = await figma.variables.getLocalVariablesAsync();
-  const saved = { collectionIds: collections.map(function (c) { return c.id; }), variables: {} };
-  variables.forEach(function (v) {
-    saved.variables[v.id] = {
-      name: v.name,
-      description: v.description,
-      hiddenFromPublishing: v.hiddenFromPublishing,
-      scopes: copyValue(v.scopes),
-      codeSyntax: copyValue(v.codeSyntax || {}),
-      valuesByMode: copyValue(v.valuesByMode)
-    };
+function variableState(v) {
+  const state = {
+    name: v.name,
+    description: v.description,
+    hiddenFromPublishing: v.hiddenFromPublishing,
+    scopes: copyValue(v.scopes)
+  };
+  ["WEB", "ANDROID", "iOS"].forEach(function (platform) {
+    state["codeSyntax." + platform] = (v.codeSyntax || {})[platform];
   });
-  return saved;
+  Object.keys(v.valuesByMode).forEach(function (modeId) {
+    state["mode." + modeId] = copyValue(v.valuesByMode[modeId]);
+  });
+  return state;
 }
 
-async function restoreVariables(saved, errors) {
-  const variables = await figma.variables.getLocalVariablesAsync();
-  for (const v of variables) {
-    const before = saved.variables[v.id];
-    try {
-      if (!before) {
-        v.remove();
-        continue;
-      }
-      Object.keys(before.valuesByMode).forEach(function (modeId) {
-        if (JSON.stringify(v.valuesByMode[modeId]) !== JSON.stringify(before.valuesByMode[modeId])) {
-          v.setValueForMode(modeId, before.valuesByMode[modeId]);
-        }
-      });
-      ["name", "description", "hiddenFromPublishing", "scopes"].forEach(function (key) {
-        if (JSON.stringify(v[key]) !== JSON.stringify(before[key])) v[key] = before[key];
-      });
-      ["WEB", "ANDROID", "iOS"].forEach(function (platform) {
-        const was = before.codeSyntax[platform];
-        if ((v.codeSyntax || {})[platform] === was) return;
-        if (was === undefined) v.removeVariableCodeSyntax(platform);
-        else v.setVariableCodeSyntax(platform, was);
-      });
-    } catch (e) {
-      errors.push(v.id + ": " + e.message);
-    }
+function writeVariableField(v, field, value) {
+  if (field.indexOf("mode.") === 0) {
+    v.setValueForMode(field.slice(5), value);
+  } else if (field.indexOf("codeSyntax.") === 0) {
+    if (value === undefined) v.removeVariableCodeSyntax(field.slice(11));
+    else v.setVariableCodeSyntax(field.slice(11), value);
+  } else {
+    v[field] = value;
   }
+}
+
+async function findCollection(params) {
+  if (params.collectionId) return figma.variables.getVariableCollectionByIdAsync(params.collectionId);
   const collections = await figma.variables.getLocalVariableCollectionsAsync();
-  for (const c of collections) {
-    if (saved.collectionIds.indexOf(c.id) === -1) {
-      try {
-        c.remove();
-      } catch (e) {
-        errors.push(c.id + ": " + e.message);
-      }
-    }
+  return collections.find(function (c) { return c.name === params.collectionName; }) || null;
+}
+
+async function findTargetVariable(params) {
+  if (params.variableId) return figma.variables.getVariableByIdAsync(params.variableId);
+  const collection = await findCollection(params);
+  if (!collection) return null;
+  for (const id of collection.variableIds) {
+    const v = await figma.variables.getVariableByIdAsync(id);
+    if (v && v.name === params.name) return v;
   }
+  return null;
+}
+
+async function setVariableWithJournal(params, journal) {
+  assertVariablesApi();
+  const hadCollection = Boolean(params.variableId || (await findCollection(params)));
+  const existing = await findTargetVariable(params);
+  const before = existing ? variableState(existing) : null;
+  try {
+    return await handleCommand("set_variable", params);
+  } finally {
+    const target = existing || (await findTargetVariable(params));
+    const collection = hadCollection ? null : await findCollection(params);
+    if (target) journal.push(variableUndo(target.id, before, variableState(target)));
+    if (collection) journal.splice(journal.length - (target ? 1 : 0), 0, collectionUndo(collection.id));
+  }
+}
+
+function variableUndo(id, before, after) {
+  return async function (errors) {
+    const v = await figma.variables.getVariableByIdAsync(id);
+    if (!v) {
+      if (before) errors.push(id + ": variable no longer exists");
+      return;
+    }
+    if (!before) {
+      v.remove();
+      return;
+    }
+    const current = variableState(v);
+    Object.keys(after).forEach(function (field) {
+      if (JSON.stringify(after[field]) === JSON.stringify(before[field])) return;
+      if (JSON.stringify(current[field]) !== JSON.stringify(after[field])) {
+        errors.push(id + " " + field + ": edited by someone else during the batch, left as it is");
+        return;
+      }
+      try {
+        writeVariableField(v, field, before[field]);
+      } catch (e) {
+        errors.push(id + " " + field + ": " + e.message);
+      }
+    });
+  };
+}
+
+function collectionUndo(id) {
+  return async function (errors) {
+    const collection = await figma.variables.getVariableCollectionByIdAsync(id);
+    if (!collection) return;
+    if (collection.variableIds.length) {
+      errors.push(id + ": new collection kept, it holds variables the batch did not create");
+      return;
+    }
+    collection.remove();
+  };
 }
 
 function isReference(value, key) {
@@ -549,14 +629,12 @@ async function executeOperation(command, params, journal) {
       throw error;
     }
   }
-  if (command === "set_variable") {
-    const saved = await snapshotVariables();
-    journal.push(function (errors) { return restoreVariables(saved, errors); });
-    return await handleCommand(command, params);
-  }
+  if (command === "set_variable") return await setVariableWithJournal(params, journal);
   const node = await getNodeByIdSafe(params.nodeId);
   if (!node) throw new Error("Node not found with ID: " + params.nodeId);
-  const saved = await snapshotNode(node, command === "set_auto_layout" || command === "resize_node");
+  const saved = BATCH_GEOMETRY_WRITES.indexOf(command) === -1
+    ? await snapshotNode(node)
+    : await snapshotGeometry(node);
   journal.push(function (errors) { return restoreNode(saved, errors); });
   return await handleCommand(command, params);
 }
