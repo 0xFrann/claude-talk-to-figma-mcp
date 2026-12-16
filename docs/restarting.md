@@ -48,13 +48,14 @@ A tool change usually touches the plugin too (`code.js` handles the command). Wi
 
 If you are joined to a channel yourself (your session's MCP called `join_channel`), you count as an agent: pass `--allow-agents 1`.
 
-`--dry-run` shows what would happen. `--port` and `FIGMA_SOCKET_PORT` run against a second relay, which is how the script is tested without touching the real one (see below).
+`--dry-run` shows what would happen. `--port` and `FIGMA_SOCKET_PORT` run against a second relay, which is how the script is tested without touching the real one (see below). The plugin's manifest only allows `ws://localhost:3055`, so a relay on another port can't reach the real plugin.
 
 ## How clients recover by themselves
 
 - **Plugin** (`ui.html`): on close it reconnects with backoff, then every 5 s forever, and rejoins the same channel (the channel id is stored per file). After a relay restart it is back in a few seconds.
-- **MCP server** (from 2026-12-16 on): reconnects with backoff (2–10 s) and **joins its last channel again** by itself. Older MCP servers reconnect but stay without a channel: their next command fails with "Must join a channel before sending commands".
+- **MCP server** (from 2026-12-16 on): reconnects with backoff (2–10 s) and **joins its last channel again** by itself. It doesn't ping when it rejoins: the plugin may still be reconnecting, and the next command autolaunches it if it is missing. Older MCP servers reconnect but stay without a channel: their next command fails with "Must join a channel before sending commands".
 - **Command in flight** during a relay restart: fails with `Connection closed with code 1012` on the MCP side. During a plugin restart: `Figma plugin disconnected while processing command`. Whether it applied in Figma is unknown.
+- **Reopening the plugin by hand**: `node dist/talk_to_figma_mcp/relaunch-plugin.js [channel]` does what the autolaunch does. macOS only; the app running it needs Accessibility permission.
 - **Plugin missing** (Figma restarted, plugin closed): the MCP server's autolaunch reopens it on the next command (macOS, see `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`).
 
 ## If a restart cut someone off
