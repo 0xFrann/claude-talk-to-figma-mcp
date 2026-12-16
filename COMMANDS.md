@@ -65,6 +65,8 @@ Every command that writes reads the document again. The answer shows `applied` w
 
 ## Modification tools
 
+New in these tools: `resize_node` works on sections; `set_node_properties` takes `arcData` (`startingAngle`, `endingAngle` in radians, `innerRadius` 0-1; ellipses) and `isExposedInstance` (instances inside a component); `set_auto_layout` takes `layoutMode: "GRID"` with `gridRowCount`, `gridColumnCount`, `gridRowGap`, `gridColumnGap`; `get_node_info` returns `component.key` for components and component sets.
+
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
 | `set_fill_color` | Element colors | Apply brand colors |
@@ -101,6 +103,8 @@ Every command that writes reads the document again. The answer shows `applied` w
 | `get_styled_text_segments` | Text analysis | Rich text inspection |
 | `load_font_async` | Font loading | Custom font access |
 | `set_text_properties` | Truncation and per-range colors | Ellipsis after N lines, color one word |
+
+`set_text_properties` takes `textTruncation` (`DISABLED`/`ENDING`), `maxLines` (null removes it) and `ranges` (`{start, end, color | variableId}`, end excluded, no overlaps).
 
 ## Component tools
 

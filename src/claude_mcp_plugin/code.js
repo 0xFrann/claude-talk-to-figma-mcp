@@ -340,7 +340,7 @@ const WRITE_CHECKS = {
   set_text_content: function (node, p) {
     return [["characters", p.text, node.characters]];
   },
-  set_text_properties: function (node, p) {
+  set_text_properties: function (node, p, result) {
     const checks = requestedProps(node, p, ["textTruncation", "maxLines"]);
     (p.ranges || []).forEach(function (range, i) {
       const fills = node.getRangeFills(range.start, range.end);
@@ -350,7 +350,7 @@ const WRITE_CHECKS = {
       }
       if (range.variableId) {
         const bound = paint && paint.boundVariables ? paint.boundVariables.color : null;
-        checks.push(["ranges." + i + ".variable", true, boundIds(bound).length > 0]);
+        checks.push(["ranges." + i + ".variableId", result.rangeVariableIds[i], boundIds(bound)[0]]);
       }
     });
     return checks;
@@ -3512,7 +3512,14 @@ async function setTextProperties(params) {
   }
 
   const length = node.characters.length;
+  const ordered = (ranges || []).slice().sort(function (a, b) { return a.start - b.start; });
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i].start < ordered[i - 1].end) {
+      throw new Error(`Ranges overlap: ${ordered[i - 1].start}-${ordered[i - 1].end} and ${ordered[i].start}-${ordered[i].end}`);
+    }
+  }
   const paints = [];
+  const rangeVariableIds = [];
   for (const range of ranges || []) {
     if (!(range.start >= 0 && range.end > range.start && range.end <= length)) {
       throw new Error(`Invalid range ${range.start}-${range.end}: the text has ${length} characters`);
@@ -3525,6 +3532,7 @@ async function setTextProperties(params) {
       const variable = await resolveVariableRef(range.variableId);
       if (variable.resolvedType !== "COLOR") throw new Error(`Variable "${variable.name}" is not a COLOR`);
       paint = figma.variables.setBoundVariableForPaint(paint, "color", variable);
+      rangeVariableIds[paints.length] = variable.id;
     }
     paints.push({ start: range.start, end: range.end, paint });
   }
@@ -3551,7 +3559,8 @@ async function setTextProperties(params) {
     name: node.name,
     textTruncation: node.textTruncation,
     maxLines: node.maxLines,
-    ranges: paints.length
+    ranges: paints.length,
+    rangeVariableIds: rangeVariableIds
   };
 }
 
@@ -5813,6 +5822,11 @@ async function setNodeProperties(params) {
   if (isExposedInstance !== undefined) {
     if (node.type !== "INSTANCE") {
       throw new Error(`Only instances can be exposed, got ${node.type}`);
+    }
+    let owner = node.parent;
+    while (owner && owner.type !== "COMPONENT" && owner.type !== "COMPONENT_SET") owner = owner.parent;
+    if (!owner) {
+      throw new Error("Only an instance inside a component or component set can be exposed");
     }
     node.isExposedInstance = isExposedInstance;
   }
