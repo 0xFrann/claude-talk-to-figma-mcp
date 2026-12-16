@@ -67,6 +67,7 @@ export type FigmaCommand =
   | "ping"
   | "set_corner_radius"
   | "clone_node"
+  | "set_text_align"
   | "set_text_content"
   | "scan_text_nodes"
   | "set_multiple_text_contents"
