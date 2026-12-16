@@ -77,3 +77,14 @@ describe("get_design_context (MCP side)", () => {
     expect(response.content[1].text).toBe("No screenshot: timeout");
   });
 });
+
+describe("run_script (MCP side)", () => {
+  it("forwards the code and marks failures as errors", async () => {
+    sendCommandToFigma.mockRejectedValueOnce(new Error("SCRIPT_FAILED: {}"));
+    const { run_script } = tools();
+    const response = await run_script.run({ code: "return 1", allowRemove: "false" });
+    expect(sendCommandToFigma).toHaveBeenCalledWith("run_script", { code: "return 1", allowRemove: false });
+    expect(response.isError).toBe(true);
+    expect(run_script.schema.safeParse({ code: "" }).success).toBe(false);
+  });
+});

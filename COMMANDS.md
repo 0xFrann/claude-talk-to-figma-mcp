@@ -80,6 +80,8 @@ Every command that writes reads the document again. The answer shows `applied` w
 
 `params` are the plugin params (colors go in `color`). Creations need `parentId`. `delete_node` needs `allowDestructive: true` and runs last. The plugin stops and undoes the batch after 90 s. A failure reports `failedAt`, `error`, `rolledBack` and `rollbackErrors`. Limits: values changed inside an instance stay as overrides equal to the old value, and closing the plugin in the middle leaves the batch half applied.
 
+`run_script` runs JavaScript with a bounded `api` instead of `figma`: `api.run(command, params)` (the writes of `apply_operations`), `api.get(id, fields)`, `api.find(params)`, `api.variables()`, `api.remove(id)` (needs `allowRemove`, runs last). It is atomic like the batch, stops at 90 s, 200 writes or 50,000 characters, and returns the script's JSON value (up to 48 KB). The guards protect against accidents, not against hostile code. A loop that never calls `api` cannot be interrupted.
+
 ## Modification tools
 
 New in these tools: `resize_node` works on sections; `set_node_properties` takes `arcData` (`startingAngle`, `endingAngle` in radians, `innerRadius` 0-1; ellipses) and `isExposedInstance` (instances inside a component); `set_auto_layout` takes `layoutMode: "GRID"` with `gridRowCount`, `gridColumnCount`, `gridRowGap`, `gridColumnGap`; `get_node_info` returns `component.key` for components and component sets.

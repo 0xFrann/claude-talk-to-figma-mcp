@@ -948,6 +948,132 @@ async function getDesignContext(params) {
   };
 }
 
+const SCRIPT_MAX_CODE_LENGTH = 50000;
+
+function parseScript(code) {
+  try {
+    return eval("(async function (api, figma, globalThis, Function) {\n" + code + "\n})");
+  } catch (error) {
+    throw new Error("The script could not be parsed: " + error.message);
+  }
+}
+
+async function runScript(params) {
+  const code = params.code;
+  if (typeof code !== "string" || !code.trim()) throw new Error("Missing code parameter");
+  if (code.length > SCRIPT_MAX_CODE_LENGTH) throw new Error("code is longer than " + SCRIPT_MAX_CODE_LENGTH + " characters");
+  const timeoutMs = Math.min(Number(params.timeoutMs) || BATCH_DEFAULT_TIMEOUT_MS, BATCH_DEFAULT_TIMEOUT_MS);
+  const script = parseScript(code);
+
+  const journal = [];
+  const removals = [];
+  const deadline = Date.now() + timeoutMs;
+  let writes = 0;
+  let closed = false;
+  let failure = null;
+  let queue = Promise.resolve();
+
+  const enqueue = function (task) {
+    const next = queue.then(function () {
+      if (closed) throw new Error("The script already finished");
+      if (failure) throw failure;
+      if (Date.now() > deadline) throw new Error("Script exceeded " + timeoutMs + " ms");
+      return task();
+    });
+    queue = next.catch(function (error) {
+      failure = failure || error;
+    });
+    return next;
+  };
+
+  const api = {
+    run: function (command, commandParams) {
+      return enqueue(async function () {
+        if (command === "delete_node" || BATCH_COMMANDS.indexOf(command) === -1) {
+          throw new Error(command + " is not allowed. Use api.remove to delete; allowed: " +
+            BATCH_COMMANDS.filter(function (c) { return c !== "delete_node"; }).join(", "));
+        }
+        const merged = Object.assign({}, commandParams);
+        if (BATCH_CREATES.indexOf(command) !== -1) {
+          merged.parentId = merged.parentId || params.parentId;
+          if (!merged.parentId) throw new Error(command + " needs parentId (or pass parentId to run_script)");
+        }
+        writes++;
+        if (writes > BATCH_MAX_OPERATIONS) throw new Error("More than " + BATCH_MAX_OPERATIONS + " writes; split the script");
+        return await executeOperation(command, merged, journal);
+      });
+    },
+    get: function (nodeId, fields) {
+      return enqueue(async function () {
+        const node = await getNodeByIdSafe(nodeId);
+        if (!node) return null;
+        const item = describeNode(node, (fields || []).filter(function (f) { return FIND_FIELDS.indexOf(f) !== -1; }));
+        if (node.children) item.childIds = childIds(node);
+        return JSON.parse(JSON.stringify(item));
+      });
+    },
+    find: function (findParams) {
+      return enqueue(async function () {
+        return JSON.parse(JSON.stringify(await findNodes(findParams)));
+      });
+    },
+    variables: function (variableParams) {
+      return enqueue(async function () {
+        return JSON.parse(JSON.stringify(await getVariables(variableParams || {})));
+      });
+    },
+    remove: function (nodeId) {
+      return enqueue(async function () {
+        if (params.allowRemove !== true) throw new Error("api.remove needs allowRemove: true");
+        const node = await getNodeByIdSafe(nodeId);
+        if (!node || node.type === "PAGE" || node.type === "DOCUMENT" || String(nodeId).charAt(0) === "I") {
+          throw new Error("Node cannot be removed: " + nodeId);
+        }
+        removals.push(nodeId);
+      });
+    }
+  };
+
+  const removed = [];
+  let value;
+  try {
+    let timer;
+    const timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () { reject(new Error("Script exceeded " + timeoutMs + " ms")); }, timeoutMs);
+    });
+    try {
+      value = await Promise.race([script(api), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    await queue;
+    if (failure) throw failure;
+    closed = true;
+    for (const nodeId of removals) {
+      await handleCommand("delete_node", { nodeId: nodeId });
+      removed.push(nodeId);
+    }
+  } catch (error) {
+    failure = failure || error;
+    await queue;
+    closed = true;
+    const rollbackErrors = await rollback(journal);
+    throw new Error("SCRIPT_FAILED: " + JSON.stringify({
+      error: error.message,
+      writes: writes,
+      rolledBack: rollbackErrors.length === 0 && removed.length === 0,
+      rollbackErrors: rollbackErrors,
+      deletedNotRestorable: removed
+    }));
+  }
+
+  const serialized = value === undefined ? "null" : JSON.stringify(value);
+  if (serialized.length > BATCH_MAX_RESPONSE_BYTES) {
+    return { ok: true, writes: writes, removed: removed, truncated: true, value: null };
+  }
+  return { ok: true, writes: writes, removed: removed, value: JSON.parse(serialized) };
+}
+
 async function handleCommand(command, params) {
   const result = await runCommand(command, params);
   return await verifyWrite(command, params || {}, result);
@@ -1485,6 +1611,8 @@ async function verifyWrite(command, params, result) {
 
 async function runCommand(command, params) {
   switch (command) {
+    case "run_script":
+      return await runScript(params || {});
     case "apply_operations":
       return await applyOperations(params || {});
     case "ping":
