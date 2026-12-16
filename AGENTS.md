@@ -1,0 +1,89 @@
+# AGENTS.md: working on claude-talk-to-figma-mcp
+
+This is Franco's fork (`origin`, 0xFrann/claude-talk-to-figma-mcp) of arinspunk/claude-talk-to-figma-mcp (`upstream`). It lets agents read and change Figma files. Landing Factory's design workers use it every day through the MCP server `ClaudeTalkToFigma`, often while you work on it: treat it as shared infrastructure. A broken build, a relay restart or a plugin reload reaches every agent connected at that moment.
+
+If you came here from another repo (Landing Factory, a worktree) to change a tool: read this file, then the `change-figma-plugin` skill (`.claude/skills/change-figma-plugin/SKILL.md`), then [docs/adding-a-tool.md](docs/adding-a-tool.md).
+
+## How the pieces fit
+
+```
+Claude session ──stdio──► MCP server ──ws──► relay :3055 ──ws──► Figma plugin ──► Figma Plugin API
+ (one per session)        src/talk_to_figma_mcp   src/socket.ts      src/claude_mcp_plugin
+                          node, dist/…/server.js  bun, dist/socket.js code.js + ui.html (no build)
+```
+
+- **MCP server** (`src/talk_to_figma_mcp`, TypeScript → `dist/talk_to_figma_mcp/server.js`). Defines the tools (`tools/*.ts`, zod schemas), sends each call as a command over the websocket (`utils/websocket.ts`) and turns the plugin's answer into text. One process per Claude session: the server is in the user-scope MCP config, so every session starts one, even if it never touches Figma. It starts the relay if port 3055 is free (`utils/socket-autostart.ts`, `FIGMA_SOCKET_AUTOSTART=0` to disable), and on macOS reopens the plugin when a command gets "No Figma plugin connected" (`utils/plugin-autolaunch.ts`, `FIGMA_PLUGIN_AUTOLAUNCH=0`). After a reconnect it joins its last channel again.
+- **Relay** (`src/socket.ts` → `dist/socket.js`, needs Bun). One shared process on `127.0.0.1:3055`. Clients join a **channel** (one per Figma file; the plugin shows its id). Per channel it queues agent commands and sends one at a time to the plugin, routes each answer back to the agent that asked, blocks `set_current_page`, and rejects creates without `parentId` (`CREATION_COMMANDS`). `GET /status` says who is connected.
+- **Plugin** (`src/claude_mcp_plugin`). `ui.html` holds the websocket (reconnects forever, same channel); `code.js` runs in Figma's sandbox: `handleCommand(command, params)` is one big `switch` that calls a handler per command. No build step: Figma loads the files when the plugin opens.
+- **Landing Factory** connects through its `figma-connect` skill (`.claude/skills/figma-connect/` there): `scripts/figma-up.sh` checks the relay, then `join_channel pcgm5u5y`. Its scripts (`docs/design/figma/tools/relay-build.mjs`) also talk to the relay directly with the same command names.
+
+The **live checkout** is `~/dev/tools/claude-talk-to-figma-mcp` (the path in the MCP config and in `figma-up.sh`). Agents run what is built there. Work in a worktree or branch; nothing you build there reaches anyone until it is merged to `main`, pulled into the live checkout and built.
+
+## Files
+
+| Path | What |
+|---|---|
+| `src/talk_to_figma_mcp/tools/*-tools.ts` | MCP tools by area (document, creation, modification, text, component, image, svg, variable, figjam, style); `tools/index.ts` registers them |
+| `src/talk_to_figma_mcp/types/index.ts` | `FigmaCommand`: the union of every command name |
+| `src/talk_to_figma_mcp/utils/` | websocket client, relay autostart, plugin autolaunch, node filtering (`figma-helpers.ts`), `coerceJson` / `coerceBoolean` for params that arrive as strings |
+| `src/claude_mcp_plugin/code.js` | every command handler (`handleCommand` near the top) |
+| `src/socket.ts` | the relay |
+| `scripts/figma-restart.mjs` | safe restart (see below) |
+| `tests/integration/plugin-*.test.ts` | plugin handlers run in a vm with a fake `figma` (`tests/helpers/plugin-sandbox.ts` for variables and styles, `plugin-harness.ts` for nodes) |
+| `tests/integration/*-tools.test.ts` | MCP tools with `sendCommandToFigma` mocked: schema, payload, result text |
+| `COMMANDS.md` | the tool reference agents read |
+| `CAPABILITY-GAPS.md` | the backlog: what agents needed and could not do |
+| `docs/` | [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [where-the-plugin-lives.md](docs/where-the-plugin-lives.md) |
+
+## Build and test
+
+```sh
+bun install          # once per checkout or worktree
+bun run build        # tsup → dist/ (MCP server, relay, relaunch-plugin CLI)
+npx jest             # all tests (bun run test does the same)
+```
+
+Both must pass before a PR. There is no lint step. `tests/unit/socket-queue.test.ts` is a Bun test, excluded from jest.
+
+## Adding or changing a tool
+
+The short version (the full walk-through with code is in [docs/adding-a-tool.md](docs/adding-a-tool.md)):
+
+1. **Check the backlog.** Find or add the row in `CAPABILITY-GAPS.md` (slug, what was needed, where it showed up, the Figma Plugin API that does it).
+2. **Plugin handler** in `code.js`: a `case "<command>":` in `handleCommand`, and an `async function` that validates params (`Missing <name> parameter`), does the work, and returns plain JSON (ids, names, what changed).
+3. **Command name** in `FigmaCommand` (`types/index.ts`).
+4. **MCP tool** in the right `tools/*-tools.ts`: `server.tool(name, description, zodSchema, handler)`. Same snake_case name as the command. The description says what it does and what it returns; agents only see that.
+5. **Relay**: if it creates nodes, add it to `CREATION_COMMANDS` in `src/socket.ts` (and require `parentId`).
+6. **Tests**: plugin side (`tests/integration/plugin-*.test.ts`) and MCP side (`tests/integration/*-tools.test.ts`).
+7. **Docs**: a row in `COMMANDS.md`; move the gap row to `implemented`.
+8. **PR** (see Git), then after merge: build in the live checkout and restart what the change needs ([docs/restarting.md](docs/restarting.md)). Check it live, then mark the gap `verified` with the date and what you saw.
+
+## Conventions
+
+- **Names**: tools and commands are snake_case verbs (`get_style_consumers`, `rename_style`); the MCP tool, the `FigmaCommand` entry and the plugin `case` share one name. Params are camelCase (`nodeId`, `styleId`, `parentId`).
+- **Plugin code is plain JavaScript** run by Figma's sandbox. Keep to the syntax `code.js` already uses (no optional chaining `?.` or `??`; there are none in the file). No imports, no build.
+- **`documentAccess: dynamic-page`**: use the async APIs (`figma.getNodeByIdAsync`, `getStyleByIdAsync`, `getLocal*StylesAsync`, `node.set*StyleIdAsync`, `figma.variables.*Async`). The sync ones throw.
+- **Never depend on the current page.** No `figma.currentPage` as a default target, no `set_current_page`. Creates take `parentId`; reads take ids. Several agents share one file.
+- **Big reads must stay small**: respect the node budget (`READ_NODE_BUDGET`) and `depth` in the plugin, page with `get_node_children`, cap lists (`limit`, `maxResults`) and say when a result is `truncated`. A reply above 8 MB is refused; one that hangs the plugin drops it for everyone.
+- **Return values**: return the node's `id` (and name) for anything created or changed. `figma.mixed` can't be serialised: return `"mixed"`. Don't write to the document from a read (no highlight, no selection change) unless the caller asks.
+- **Errors**: throw `Error` with a message an agent can act on (`Style not found with ID: S:…`, `Missing styleId parameter`). The MCP tool catches it and returns `Error <doing what>: <message>` as text.
+- **Params that arrive as strings** (some clients send JSON and booleans as strings): wrap with `coerceJson` / `coerceBoolean`.
+- **Backwards compatible**: Landing Factory's scripts call commands by name with today's params. Add params; don't rename or remove them. Accept an alias when names drift (`instanceId` / `nodeId`).
+- **Writing**: code, commit titles, branch names and docs in English; PR bodies in plain Spanish for Franco.
+
+## Rules
+
+1. **Never restart while other agents are connected.** Not the relay, not the plugin. Check `node scripts/figma-restart.mjs status` (or `curl -s http://127.0.0.1:3055/status`). The script refuses on its own; `--wait` waits. If a restart must happen anyway (Franco says so), follow the recovery in [docs/restarting.md](docs/restarting.md) and tell the agents on that channel.
+2. **Don't change Figma documents to test** unless your task says so. A live check reads (`get_node_info`, `get_styles`) or works in a place the task names. Landing Factory's page rules (never touch Franco's frames, never `set_current_page`, writes in groups of 5 or fewer) apply to anything you run against its file.
+3. **The live checkout only moves forward through `main`.** Don't build a branch there, and don't switch its branch while agents are connected (new sessions would start a different server). The one accepted local change there is new rows in `CAPABILITY-GAPS.md` (Landing Factory's `figma-connect` skill sends workers to write them there); the next PR that touches the plugin brings them in.
+4. **Gaps are written down, not worked around silently**: a missing capability gets a row in `CAPABILITY-GAPS.md`.
+5. **No force pushes. No pushes to `upstream`.**
+
+## Git and PRs
+
+- `main` is the only long-lived branch. Branch from the current `main` (`feat/<thing>`, `fix/<thing>`, `docs/<thing>`), one change per PR.
+- Commit titles: `type(area): what changes` (`feat(styles): rename styles in place`). Types: feat, fix, docs, test, refactor, chore. Areas: the tool area (`styles`, `variables`, `components`, `reads`…), `relay`, `plugin`, `mcp`, `restart`, `agents`.
+- Open the PR against `main` of **origin** (`gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main`; without `-R` gh may target upstream). Body in Spanish: what it does, how it was tested (build, jest, what was checked live), and what has to restart after merging.
+- **Squash merge only, and only with Franco's go.** A dispatched worker reports the PR ready to its coordinator; it does not merge.
+- After merging: pull and build in the live checkout, restart what the change needs (safely), check it live, update the gap row.
+- Upstream changes: `git fetch upstream` and bring them in through a PR like any other change.
