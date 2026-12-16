@@ -44,14 +44,14 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 
 - Commit `type(area): what changes` in English. Push the branch to `origin`.
 - `gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main` (the `-R` matters: the repo is a fork). Body in plain Spanish: what it does, how it was tested, what has to restart after merging (MCP reconnect, relay, plugin).
-- End the body with `Author-Session: <your session id>` (in Orca, `orca_session_id:$ORCA_AGENT_SESSION_ID`).
-- Get a review from another agent session (AGENTS.md, "Reviewing a PR"). When checks are green and `Review OK <head sha>` is in, merge with `node scripts/pr-merge.mjs <n>`. If it refuses, do what it says. Paths that need Franco wait for his `franco-ok` label.
+- End the body with `Author-Session: orca_session_id:<uuid>` (the uuid is `$ORCA_AGENT_SESSION_ID`).
+- Get a review from another agent session (AGENTS.md, "Reviewing a PR"). When checks are green and `Review OK <head sha>` is in, merge with `node scripts/pr-merge.mjs <n>`. If it refuses, do what it says. Paths that need Franco wait for a comment from him that says exactly `franco-ok <full head sha>`; never write it yourself.
 - As a dispatched worker, follow your coordinator: if the task says not to merge, report the PR ready and stop.
 
 ## 6. After the merge: reach the agents without breaking them
 
-- `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900` (path in `docs/ops.md`). It fast-forwards the live checkout to `origin/main`, builds, and restarts only what changed, once nothing has run for 2 minutes. If the plugin stops answering, it rolls back. It tags `live-*` or `rollback-*`.
-- Exit 2 ("deferred" or "refused") means nothing changed: run it again later. Exit 1 means it rolled back: read why, and fix forward with a new PR.
+- `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900` (path in `docs/ops.md`). It fast-forwards the live checkout to `origin/main`, builds, and restarts only what changed, once nothing has run for 2 minutes (run it in the background). If the build, the MCP server or the plugin fails, it goes back to the last good version. It tags `live-*` or `rollback-*`.
+- Exit 2 ("Refused") means nothing was restarted: read why, and run it again later. Exit 1 means it failed: read why. If it tagged `rollback-*`, every deploy is refused until you merge a PR whose body says `Fixes-Rollback: <rollback tag>` (one line per rollback it lists), or pass `--retry <rollback tag>` when the cause was not the commit. Without a tag, run `deploy` again: it finishes a rollback that was left halfway.
 - MCP-only change: deploy just builds; the session that needs it runs `/mcp` → Reconnect (then `join_channel` again).
 - Check it live with a read, or where your task allows writes. Then set the gap row to `verified` with the date and what you saw (a `docs(gaps)` PR).
 - Never `--force` unless Franco asks; if he does, follow the recovery in `docs/restarting.md` and tell the agents on that channel.

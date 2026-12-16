@@ -1,7 +1,6 @@
 // This is the main code file for the Claude MCP Figma plugin
 // It handles Figma API commands
 
-// When this copy of the plugin started (returned by ping).
 const PLUGIN_STARTED_AT = new Date().toISOString();
 
 // Safe color channel parser: returns a valid 0-1 number or NaN.
@@ -712,8 +711,6 @@ async function runCommand(command, params) {
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
       // after Figma restarts (see plugin-autolaunch.ts).
-      // startedAt changes when the plugin is reopened: scripts/figma-restart.mjs
-      // uses it to tell the restarted plugin from the old one.
       return { status: "ok", fileKey: figma.fileKey || null, fileName: figma.root.name, startedAt: PLUGIN_STARTED_AT };
     case "get_document_info":
       return await getDocumentInfo();
@@ -6831,7 +6828,6 @@ async function setVariable(params) {
   }
 
   const metadataChanged = applyVariableMetadata(variable, params);
-  // Rename: an existing variable found by variableId takes the new name (keeps its id and every binding).
   if (variableId && name && name !== variable.name) {
     variable.name = name;
     metadataChanged.push("name");
@@ -8003,7 +7999,6 @@ async function createEffectStyle(params) {
 
 
 
-// Rename a local style (paint, text, effect or grid) by id. The id and every use stay.
 async function renameStyle(params) {
   const { styleId, name } = params || {};
   if (!styleId) throw new Error("Missing styleId parameter");
@@ -8015,7 +8010,6 @@ async function renameStyle(params) {
   return { id: style.id, oldName, name: style.name, type: style.type };
 }
 
-// List the nodes that use a local style (id, name, type, page, fields), without walking any page.
 async function getStyleConsumers(params) {
   const { styleId, limit = 200 } = params || {};
   if (!styleId) throw new Error("Missing styleId parameter");
