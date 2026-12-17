@@ -1,0 +1,31 @@
+name: pr-names
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: pr-names-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Branch and title follow the git conventions
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          types='feat|fix|docs|refactor|chore|ci|test|spike'
+          ok=1
+          if ! printf '%s' "$BRANCH" | grep -Eq "^($types)/[a-z0-9][a-z0-9.-]*$"; then
+            echo "::error::Branch '$BRANCH' should be <type>/<slug>, type one of: ${types//|/, }"; ok=0
+          fi
+          if ! printf '%s' "$TITLE" | grep -Eq "^($types)\([a-z0-9][a-z0-9-]*\): .+"; then
+            echo "::error::Title '$TITLE' should be <type>(<area>): <what changes>"; ok=0
+          fi
+          [ "$ok" = 1 ] && echo "branch and title ok"
+          [ "$ok" = 1 ]
