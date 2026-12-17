@@ -206,7 +206,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
     setBoundVariableForEffect(effect: any, field: string, variable: FakeVariable) {
       const value = Object.values(variable.valuesByMode)[0];
       const next = { ...effect, boundVariables: { ...effect.boundVariables, [field]: { type: "VARIABLE_ALIAS", id: variable.id } } };
-      if (!(effect.boundVariables && effect.boundVariables.spread) && field !== "spread") delete next.spread;
+      if ("offset" in effect && field !== "spread" && !(effect.boundVariables && effect.boundVariables.spread)) next.spread = 0;
       if (value === undefined) return next;
       if (field === "offsetX") next.offset = { ...next.offset, x: value };
       else if (field === "offsetY") next.offset = { ...next.offset, y: value };
