@@ -196,8 +196,8 @@ export class DeployFixture {
     return run.done;
   }
 
-  async plugin() {
-    const p = new FakePlugin(this);
+  async plugin(channel = CHANNEL) {
+    const p = new FakePlugin(this, channel);
     this.clients.push(p);
     await until("the plugin", () => p.joined);
     return p;
@@ -231,15 +231,16 @@ class FakePlugin {
   comesBack = true;
   frozenStartedAt?: string;
   autoReload: boolean | number[] = false;
+  dieAt: number[] = [];
   private codeMtime = 0;
-  private codeChanges = 0;
+  codeChanges = 0;
   held: (() => void)[] = [];
-  private startedAt = new Date().toISOString();
+  startedAt = new Date().toISOString();
   private ws?: WebSocket;
   private stopped = false;
   private timer: NodeJS.Timeout;
 
-  constructor(private fixture: DeployFixture) {
+  constructor(private fixture: DeployFixture, private channel: string = CHANNEL) {
     this.connect();
     let seen = 0;
     const code = path.join(fixture.live, "src/claude_mcp_plugin/code.js");
@@ -250,7 +251,16 @@ class FakePlugin {
         this.codeMtime = mtime;
         this.codeChanges++;
         const reloads = this.autoReload === true || (Array.isArray(this.autoReload) && this.autoReload.includes(this.codeChanges));
-        if (reloads) this.startedAt = new Date().toISOString();
+        if (reloads) {
+          this.startedAt = new Date().toISOString();
+          if (this.dieAt.includes(this.codeChanges)) {
+            this.comesBack = false;
+            this.ws?.terminate();
+          } else if (!this.comesBack) {
+            this.comesBack = true;
+            this.connect();
+          }
+        }
       }
       const n = fixture.relaunched().length;
       if (n > seen) this.startedAt = new Date().toISOString();
@@ -262,13 +272,13 @@ class FakePlugin {
     if (this.stopped) return;
     const ws = new WebSocket(`ws://127.0.0.1:${this.fixture.port}`);
     this.ws = ws;
-    ws.on("open", () => ws.send(JSON.stringify({ id: "join", type: "join", channel: CHANNEL })));
+    ws.on("open", () => ws.send(JSON.stringify({ id: "join", type: "join", channel: this.channel })));
     ws.on("message", (raw: any) => {
       const m = JSON.parse(raw.toString()).message;
       if (m?.id === "join") this.joined = true;
       if (!m?.command || !this.answers) return;
       const reply = (result: unknown) =>
-        ws.send(JSON.stringify({ type: "message", channel: CHANNEL, message: { id: m.id, result } }));
+        ws.send(JSON.stringify({ type: "message", channel: this.channel, message: { id: m.id, result } }));
       if (m.command === "ping") reply({ status: "ok", fileName: "fake", startedAt: this.frozenStartedAt ?? this.startedAt });
       else this.held.push(() => reply({ ok: true }));
     });
@@ -277,6 +287,11 @@ class FakePlugin {
       this.joined = false;
       if (this.comesBack) setTimeout(() => this.connect(), 200);
     });
+  }
+
+  revive() {
+    this.comesBack = true;
+    this.connect();
   }
 
   stop() {

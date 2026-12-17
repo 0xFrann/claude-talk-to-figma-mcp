@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { DeployFixture, sleep, until } from "../helpers/deploy-fixture";
 
 jest.setTimeout(90_000);
@@ -329,7 +331,7 @@ describe("figma-restart plugin", () => {
     expect(r.out).toContain("only the copy from before the reopen answered");
   });
 
-  it("says the old copy answered, and rolls back with rollback_ping fail when it still does", async () => {
+  it("says the old copy answered, and does not count a plugin that never left the old code as a failed rollback", async () => {
     f.markDeployed();
     const from = f.head();
     await f.startRelay();
@@ -340,7 +342,7 @@ describe("figma-restart plugin", () => {
     expect(r.code).toBe(1);
     expect(r.out).toContain("only the copy from before the reopen answered");
     expect(f.head()).toBe(from);
-    expect(f.tagText(f.tags("rollback")[0])).toMatch(/rollback_ping: fail/);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/restarted: \[\][\s\S]*rollback_ping: skipped/);
   });
 
   it("accepts a plugin that started after the reopen when there was no startedAt before", async () => {
@@ -397,18 +399,7 @@ describe("figma-restart plugin reload by itself", () => {
     expect(r.out).toContain("the screen is locked");
     expect(f.head()).toBe(from);
     expect(f.relaunched()).toEqual([]);
-    expect(f.tagText(f.tags("rollback")[0])).toMatch(/screen is locked[\s\S]*rollback_ping: fail/);
-  });
-
-  it("applies the same wait in the rollback, and does not use the menu when the plugin reloads then", async () => {
-    await start([2], true);
-    const from = f.head();
-    codeChange();
-    const r = await f.run("deploy", "--idle", "1").done;
-    expect(r.code).toBe(1);
-    expect(f.head()).toBe(from);
-    expect(f.relaunched()).toEqual([]);
-    expect(f.tagText(f.tags("rollback")[0])).toContain("rollback_ping: ok");
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/screen is locked[\s\S]*rollback_ping: skipped/);
   });
 
   it("keeps using the menu when ui.html changes, even if the plugin reloads", async () => {
@@ -442,5 +433,189 @@ describe("figma-restart plugin reload by itself", () => {
     const refused = await f.run("plugin", "--idle", "1", "--no-build").done;
     expect(refused.code).toBe(2);
     expect(f.relaunched()).toEqual(["testchan"]);
+  });
+});
+
+describe("figma-restart review of the reload by itself", () => {
+  const ui = () => f.commit("fix(plugin): ui (#3)", { "src/claude_mcp_plugin/code.js": "3;\n", "src/claude_mcp_plugin/ui.html": "<html></html>\n" });
+  const code = () => f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n" });
+  const screen = (value: string) => { f.env.FIGMA_RESTART_SCREEN_LOCKED = value; };
+
+  it("does not pass a deploy whose new plugin code dies when it reloads", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    plugin.dieAt = [1];
+    screen("1");
+    code();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.relaunched()).toEqual([]);
+    expect(f.tags("live")).toEqual([]);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/restarted: \[plugin testchan\][\s\S]*rollback_ping: ok/);
+  });
+
+  it("requires every plugin that answered before, and rolls back when one is missing", async () => {
+    f.markDeployed();
+    await f.startRelay();
+    const one = await f.plugin("chan-one");
+    const two = await f.plugin("chan-two");
+    one.autoReload = true;
+    two.autoReload = true;
+    two.dieAt = [1];
+    code();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("chan-two");
+    expect(f.tags("live")).toEqual([]);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/plugin chan-one/);
+  });
+
+  it("reloads two plugins at once without cutting each other's ping", async () => {
+    f.markDeployed();
+    await f.startRelay();
+    const one = await f.plugin("chan-one");
+    const two = await f.plugin("chan-two");
+    one.autoReload = true;
+    two.autoReload = true;
+    code();
+    const r = await f.run("deploy", "--idle", "1", "--reload-wait", "2").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual([]);
+  });
+
+  it("records the plugin that reloaded when the build breaks", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    f.commit("fix(plugin): broken (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/restarted: \[plugin testchan\][\s\S]*rollback_ping: ok/);
+  });
+
+  it("says the plugin was reloaded and put back when the relay is not quiet after the build", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    const agent = await f.agent();
+    code();
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--wait", "2");
+    await until("the build", () => f.builds() === 1);
+    agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    f.release();
+    const done = run.done;
+    await sleep(5000);
+    plugin.held[0]();
+    const r = await done;
+    expect(r.code).toBe(2);
+    expect(r.out).not.toContain("Nothing was restarted");
+    expect(r.out).toContain("reloaded");
+    expect(f.head()).toBe(from);
+  });
+
+  it("does not call a plugin that never left the old code a failed rollback", async () => {
+    f.markDeployed();
+    await f.startRelay();
+    await f.plugin();
+    screen("1");
+    code();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    const tag = f.tagText(f.tags("rollback")[0]);
+    expect(tag).toContain("rollback_ping: skipped");
+    expect(tag).not.toContain("rollback_ping: fail");
+  });
+
+  it("refuses with an unknown screen when the menu is needed, saying why", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    await f.plugin();
+    screen("unknown");
+    ui();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("could not read");
+    expect(f.head()).toBe(from);
+    const refused = await f.run("plugin", "--idle", "1", "--no-build").done;
+    expect(refused.code).toBe(2);
+    expect(refused.out).toContain("could not read");
+  });
+
+  it("looks at the screen again right before moving the code", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    const agent = await f.agent();
+    const file = path.join(f.dir, "screen");
+    fs.writeFileSync(file, "0");
+    screen(`file:${file}`);
+    ui();
+    const id = agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    const run = f.run("deploy", "--idle", "1", "--wait", "30");
+    await sleep(1500);
+    fs.writeFileSync(file, "1");
+    plugin.held[0]();
+    await until("the answer", () => agent.results[id]);
+    const r = await run.done;
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("screen is locked");
+    expect(f.head()).toBe(from);
+    expect(f.builds()).toBe(0);
+  });
+
+  it("does not roll back a healthy deploy when the files were moved by hand", async () => {
+    f.markDeployed();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    const to = code();
+    f.git(f.live, "pull", "-q", "--ff-only");
+    await until("the plugin to reload", () => Date.parse((plugin as any).startedAt) > Date.now() - 5000 && (plugin as any).codeChanges === 1);
+    screen("1");
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual([]);
+    expect(f.deployState().deployed).toBe(to);
+  });
+
+  it("remembers plugins it could not check after a failed rollback and forces the menu next time", async () => {
+    f.markDeployed();
+    const plugin = await (async () => { await f.startRelay(); return f.plugin(); })();
+    plugin.autoReload = true;
+    plugin.dieAt = [1, 2];
+    code();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.tagText(f.tags("rollback")[0])).toContain("rollback_ping: fail");
+    expect(f.deployState().unverified).toEqual(["testchan"]);
+    plugin.revive();
+    await until("the plugin", () => plugin.joined);
+    screen("1");
+    f.commit("fix(plugin): again (#4)", { "src/claude_mcp_plugin/code.js": "4;\n" });
+    const again = await f.run("deploy", "--idle", "1", "--retry", f.tags("rollback")[0]).done;
+    expect(again.code).toBe(2);
+    expect(again.out).toContain("screen is locked");
+  });
+
+  it("tells sessions to reconnect when only the dependencies changed", async () => {
+    f.markDeployed();
+    f.commit("chore(deps): bump (#5)", { "package.json": JSON.stringify({ type: "module", scripts: { build: "bun build.mjs" }, license: "MIT" }) });
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Reconnect");
   });
 });

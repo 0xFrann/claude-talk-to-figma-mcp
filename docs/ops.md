@@ -75,7 +75,7 @@ Those three are rules for agents, and the record is there so that breaking them 
 | Changed | Deploy does |
 |---|---|
 | `src/socket.ts` | build, restart the relay, check the plugin answers `ping` |
-| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, first wait up to 15 s for the plugin to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
+| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, wait up to 15 s for every plugin that answered before the move to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
 | `src/talk_to_figma_mcp/**` | build. Sessions pick it up on `/mcp` → Reconnect or a new session |
 | anything else | fast-forward and build |
 | `package.json`, `bun.lock` | also `bun install --frozen-lockfile` |
@@ -90,7 +90,7 @@ If the cause was not the commit (Figma was being closed, the disk was full), `--
 
 **An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, and restarts again what the interrupted one had restarted, even if `main` reverted that change since. If it was in the middle of a rollback, it finishes the rollback.
 
-**Locked screen.** When a deploy needs the Figma menu (a plugin file other than `code.js` changed) and a plugin is connected, a locked screen makes `deploy` refuse with exit 2 before moving anything. With only `code.js` changed it goes on, and if the plugin does not reload by itself it rolls back and says so.
+**Screen.** When a deploy needs the Figma menu (a plugin file other than `code.js` changed, the deploy continues an interrupted one, or the last rollback left plugins unchecked) and a plugin is connected, a locked or unreadable screen makes `deploy` refuse with exit 2 before moving anything; it looks again right before moving. With only `code.js` changed it goes on, and if a plugin does not reload by itself it rolls back and says so. The plugins that answer are written down before the move, and a rollback restores only the ones that changed.
 
 **Exit codes.** 2: refused, nothing was restarted. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
 
