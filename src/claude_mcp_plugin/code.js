@@ -160,12 +160,30 @@ figma.ui.onmessage = async (msg) => {
         figma.ui.postMessage({
           type: "command-error",
           id: msg.id,
-          error: error.message || "Error executing command",
+          error: describeRejection(msg.command, error),
         });
       }
       break;
   }
 };
+
+function describeRejection(command, error) {
+  if (typeof error === "string") {
+    if (error) return error;
+  } else if (error && typeof error === "object") {
+    if (typeof error.message === "string" && error.message) return error.message;
+    try {
+      const text = JSON.stringify(error);
+      if (text && text !== "{}") return text;
+    } catch (e) {
+      const fallback = String(error);
+      if (fallback && fallback !== "[object Object]") return fallback;
+    }
+  } else if (error !== undefined && error !== null) {
+    return String(error);
+  }
+  return "Command " + command + " failed without a message";
+}
 
 // Update plugin settings
 function updateSettings(settings) {
@@ -853,12 +871,37 @@ async function findNodes(params) {
   const types = p.types && p.types.length ? p.types : null;
   const needle = p.nameContains ? String(p.nameContains).toLowerCase() : null;
 
-  const previousSkip = figma.skipInvisibleInstanceChildren;
-  figma.skipInvisibleInstanceChildren = p.includeHidden !== true;
+  const wantSkip = p.includeHidden !== true;
+  let previousSkip = figma.skipInvisibleInstanceChildren;
+  let engaged = false;
+  const engage = function () {
+    if (engaged) return;
+    previousSkip = figma.skipInvisibleInstanceChildren;
+    figma.skipInvisibleInstanceChildren = wantSkip;
+    engaged = true;
+  };
+  const release = function () {
+    if (!engaged) return;
+    figma.skipInvisibleInstanceChildren = previousSkip;
+    engaged = false;
+  };
+  const whileReleased = async function (work) {
+    release();
+    try {
+      return await work();
+    } finally {
+      engage();
+    }
+  };
+  const load = function (node) {
+    if (node.type === "PAGE" && typeof node.loadAsync === "function") return whileReleased(function () { return loadIfPage(node); });
+    return null;
+  };
   try {
     const chain = [root];
     const path = [];
-    await loadIfPage(root);
+    await load(root);
+    engage();
 
     const advance = async function () {
       const children = chain[chain.length - 1].children;
@@ -879,7 +922,7 @@ async function findNodes(params) {
         }
         if (!moved) return false;
       }
-      await loadIfPage(chain[chain.length - 1]);
+      await load(chain[chain.length - 1]);
       return true;
     };
 
@@ -891,7 +934,7 @@ async function findNodes(params) {
         if (!children || !children[index]) throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
         chain.push(children[index]);
         path.push(index);
-        await loadIfPage(children[index]);
+        await load(children[index]);
       }
       if (chain[chain.length - 1].id !== cursor.id) {
         throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
@@ -925,12 +968,12 @@ async function findNodes(params) {
         break;
       }
       if (scanned % FIND_YIELD_EVERY === 0) {
-        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+        await whileReleased(function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); });
       }
     }
     return { nodes: nodes, scanned: scanned, nextCursor: nextCursor };
   } finally {
-    figma.skipInvisibleInstanceChildren = previousSkip;
+    release();
   }
 }
 
@@ -2141,6 +2184,16 @@ function normalizeDepth(depth) {
 
 // Count descendants, stopping as soon as the count exceeds `cap` (returns cap + 1).
 function countDescendantsCapped(node, cap) {
+  const previousSkip = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = false;
+  try {
+    return countDescendantsRaw(node, cap);
+  } finally {
+    figma.skipInvisibleInstanceChildren = previousSkip;
+  }
+}
+
+function countDescendantsRaw(node, cap) {
   let count = 0;
   const stack = [node];
   while (stack.length > 0) {
@@ -2255,9 +2308,37 @@ function liteTextStyle(node) {
   return style;
 }
 
+function liteInteractions(node) {
+  let reactions = null;
+  try { reactions = "reactions" in node ? node.reactions : null; } catch (e) { reactions = null; }
+  if (!Array.isArray(reactions) || reactions.length === 0) return null;
+  return reactions.map(function (r) {
+    const actions = Array.isArray(r.actions) ? r.actions : r.action ? [r.action] : [];
+    return { trigger: r.trigger, actions: actions };
+  });
+}
+
+function liteStub(child) {
+  const stub = childStub(child);
+  const interactions = liteInteractions(child);
+  if (interactions) stub.interactions = interactions;
+  return stub;
+}
+
+function liteSkipsVector(child) {
+  return child.type === "VECTOR" && !liteInteractions(child);
+}
+
+function liteSkip(ctx, child) {
+  ctx.skipped = ctx.skipped || {};
+  ctx.skipped[child.type] = (ctx.skipped[child.type] || 0) + 1;
+}
+
 // REST-like document built by hand, walking only `depth` levels. No exportAsync.
 async function liteSerialize(node, depth, level, ctx) {
   const doc = { id: node.id, name: node.name, type: node.type };
+  const interactions = liteInteractions(node);
+  if (interactions) doc.interactions = interactions;
   if (node.visible === false) doc.visible = false;
   const fills = node.fills;
   if (Array.isArray(fills) && fills.length > 0) doc.fills = fills.map(litePaint);
@@ -2285,14 +2366,23 @@ async function liteSerialize(node, depth, level, ctx) {
   if (kids) {
     doc.childCount = kids.length;
     if (level >= depth) {
-      doc.children = kids.filter((c) => c.type !== "VECTOR").map(childStub);
+      doc.children = [];
+      for (let i = 0; i < kids.length; i++) {
+        if (liteSkipsVector(kids[i])) {
+          liteSkip(ctx, kids[i]);
+          continue;
+        }
+        doc.children.push(liteStub(kids[i]));
+      }
     } else {
       doc.children = [];
       for (let i = 0; i < kids.length; i++) {
-        if (kids[i].type === "VECTOR") continue;
+        if (liteSkipsVector(kids[i])) {
+          liteSkip(ctx, kids[i]);
+          continue;
+        }
         if (ctx.budget.left <= 0) {
-          // Budget spent: stub only (no serialization, no recursion)
-          const stub = childStub(kids[i]);
+          const stub = liteStub(kids[i]);
           try {
             if ("children" in kids[i] && kids[i].children) stub.childCount = kids[i].children.length;
           } catch (e) { /* unloaded page */ }
@@ -2323,6 +2413,8 @@ async function readNodeDoc(node, depth, budget) {
     ctx.budget.left--; // the root itself
     doc = await liteSerialize(node, d, 0, ctx);
     doc.serializedBy = "lite";
+    doc.interactionsSource = "reactions";
+    if (ctx.skipped) doc.skipped = ctx.skipped;
     if (exceeds) doc.descendantCountExceeds = READ_DESCENDANT_LIMIT;
     return markTruncated(doc, ctx); // liteSerialize already added localPosition and extras
   }
