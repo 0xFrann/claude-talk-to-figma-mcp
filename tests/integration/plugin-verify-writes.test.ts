@@ -111,4 +111,11 @@ describe("plugin: writes are read back", () => {
     expect(commands.length).toBeGreaterThan(80);
     expect(commands.filter((c) => !verified.includes(c) && !(c in unverified))).toEqual([]);
   });
+
+  it.each(["DROP_SHADOW", "LAYER_BLUR"])("keeps a radius of 0 on a %s", async (type) => {
+    const h = createHarness();
+    const node = h.mk("1:1", "FRAME", { effects: [] });
+    await h.run("set_effects", { nodeId: "1:1", effects: [{ type, radius: 0 }] });
+    expect(node.effects[0].radius).toBe(0);
+  });
 });
