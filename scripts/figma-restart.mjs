@@ -70,6 +70,7 @@ const REF = opt("ref", "origin/main");
 const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
 const RELOAD_WAIT_S = Number(opt("reload-wait", 15));
+const ROLLBACK_WAIT_S = Number(opt("rollback-wait", 60));
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const RECORD = !flag("no-record");
@@ -720,16 +721,28 @@ async function settle(seconds) {
   const until = Date.now() + seconds * 1000;
   for (;;) {
     const { state, s } = await relayState();
-    if (state !== "up" || !inFlight(s)) return;
-    if (Date.now() >= until) {
-      log(`Commands were still in flight after ${seconds} s; rolling back anyway.`);
-      return;
-    }
+    if (state !== "up" || !inFlight(s)) return true;
+    if (Date.now() >= until) return false;
     await sleep(500);
   }
 }
 
+class RollbackWaiting extends Error {}
+
+async function calmBeforeMove(pending) {
+  const { s } = await relayState();
+  if (!s || !s.pluginChannels.length) return;
+  if (await settle(ROLLBACK_WAIT_S)) return;
+  pending.deferred = (pending.deferred || 0) + 1;
+  writeDeployState({ deployed: pending.from, pending });
+  throw new RollbackWaiting(
+    `Commands were still in flight after ${ROLLBACK_WAIT_S} s. Putting ${pending.from.slice(0, 12)} back moves the plugin files and reloads the plugin, which would cut them, so nothing was moved: ` +
+    `${REPO} stays on ${pending.to.slice(0, 12)} until they finish. Run deploy again to finish it.`
+  );
+}
+
 async function putBack(pending) {
+  await calmBeforeMove(pending);
   const since = Date.now();
   try {
     moveTo(pending.from, pending.install, "back");
@@ -740,7 +753,6 @@ async function putBack(pending) {
     log("Nothing had been restarted, so nothing is restarted now.");
     return "skipped";
   }
-  await settle(60);
   try {
     const back = await restartPieces({
       relay: pending.restarted.relay,
@@ -799,6 +811,7 @@ async function rollback(pending) {
     restarted: [pending.restarted.relay && "relay", ...pending.restarted.plugins.map((ch) => `plugin ${ch}`)].filter(Boolean),
     reason: JSON.stringify(pending.reason.split("\n")[0]),
     rollback_ping: rollbackPing,
+    ...(pending.deferred ? { rollback_deferred: pending.deferred } : {}),
   });
   const unverified = rollbackPing === "ok" || rollbackPing === "skipped" ? [] : pending.restarted.plugins;
   writeDeployState({ deployed: pending.from, pending: null, unverified });
@@ -863,7 +876,7 @@ async function deploy(state, proc) {
   const menuNeeded = async () => {
     if (!restarts.plugin || autoReload) return false;
     const now = await relayState();
-    return Boolean(now.s && now.s.pluginChannels.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL).length);
+    return Boolean(unverified.length || (now.s && now.s.pluginChannels.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL).length));
   };
   const requireMenu = async () => {
     const blocked = (await menuNeeded()) ? menuBlocked() : null;
@@ -875,8 +888,9 @@ async function deploy(state, proc) {
     before = await quietBaseline(watch);
     await requireMenu();
   }
-  const priorPlugins = restarted.plugins.slice();
-  if (restarts.plugin) restarted.plugins = [...new Set([...priorPlugins, ...before.answering])];
+  const priorPlugins = [...new Set([...restarted.plugins, ...unverified])];
+  const toCheck = restarts.plugin ? [...new Set([...before.answering, ...unverified])] : before.answering;
+  if (restarts.plugin) restarted.plugins = [...new Set([...priorPlugins, ...toCheck])];
   const pending = {
     autoReload,
     step: "deploy",
@@ -884,7 +898,7 @@ async function deploy(state, proc) {
     to,
     install: pieces.install,
     restarted,
-    expect: before.answering,
+    expect: toCheck,
     snapshot: before.startedAt,
     mid: {},
     ping: "skipped",
@@ -912,8 +926,8 @@ async function deploy(state, proc) {
       waitedForReload = autoReload;
       const result = await restartPieces({
         relay: restarts.relay,
-        reopen: restarts.plugin ? before.answering : [],
-        expect: before.answering,
+        reopen: restarts.plugin ? toCheck : [],
+        expect: toCheck,
         startedAt: before.startedAt,
         since: autoReload ? since : null,
         onRestart: ({ relay }) => {

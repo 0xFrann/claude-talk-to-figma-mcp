@@ -232,6 +232,7 @@ class FakePlugin {
   frozenStartedAt?: string;
   autoReload: boolean | number[] = false;
   dieAt: number[] = [];
+  reviveOnRelaunch = false;
   private codeMtime = 0;
   codeChanges = 0;
   held: (() => void)[] = [];
@@ -246,7 +247,12 @@ class FakePlugin {
     const code = path.join(fixture.live, "src/claude_mcp_plugin/code.js");
     this.codeMtime = fs.statSync(code).mtimeMs;
     this.timer = setInterval(() => {
-      const mtime = fs.statSync(code).mtimeMs;
+      let mtime = this.codeMtime;
+      try {
+        mtime = fs.statSync(code).mtimeMs;
+      } catch {
+        return;
+      }
       if (mtime !== this.codeMtime) {
         this.codeMtime = mtime;
         this.codeChanges++;
@@ -263,7 +269,10 @@ class FakePlugin {
         }
       }
       const n = fixture.relaunched().length;
-      if (n > seen) this.startedAt = new Date().toISOString();
+      if (n > seen) {
+        this.startedAt = new Date().toISOString();
+        if (this.reviveOnRelaunch && !this.comesBack) this.revive();
+      }
       seen = n;
     }, 50);
   }
