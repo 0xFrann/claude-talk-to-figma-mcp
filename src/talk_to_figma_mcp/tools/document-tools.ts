@@ -227,7 +227,7 @@ export function registerDocumentTools(server: McpServer): void {
   // Get Styles Tool
   server.tool(
     "get_styles",
-    "Get all styles from the current Figma document. Effect styles include their effects, with the variable bound to each value in effects[].boundVariables. Effects are included for up to 100 effect styles; then `truncated` is true and `effectStyleIds` reads the others.",
+    "Get all styles from the current Figma document. Effect styles include their effects, with the variable bound to each value in effects[].boundVariables. Effects are included for up to 100 effect styles; then `truncated` is true and `effectStyleIds` reads the others. Ids in it that are not local effect styles come back in `effectStyleIdsNotFound`.",
     {
       effectStyleIds: coerceJson(z.array(z.string())).optional().describe("Include effects only for these effect styles"),
     },

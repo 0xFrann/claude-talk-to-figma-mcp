@@ -187,6 +187,43 @@ describe("plugin: effect values bound to variables", () => {
     expect(one.effects[100].effects).toEqual([]);
   });
 
+  it.each(["set_effects", "update_effect_style"])("%s still succeeds when a dropped variable cannot be read", async (command) => {
+    const { sb, color, node } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({ color: color.id })] });
+    const target = command === "set_effects" ? { nodeId: "1:1" } : { styleId: style.id };
+    if (command === "set_effects") await sb.run(command, { ...target, effects: [shadow({ color: color.id })] });
+    sb.figma.variables.getVariableByIdAsync = async () => {
+      throw new Error("unavailable");
+    };
+    const res = await sb.run(command, { ...target, effects: [shadow({})] });
+    expect(res.unbound).toEqual([{ index: 0, field: "color", variableId: color.id, variableName: null }]);
+    const written = command === "set_effects" ? node.effects : sb.effectStyles[0].effects;
+    expect(written[0].boundVariables).toBeUndefined();
+  });
+
+  it("names the effect style ids get_styles does not have", async () => {
+    const { sb } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [] });
+    const text = sb.figma.createTextStyle();
+    const res = await sb.run("get_styles", { effectStyleIds: [style.id, "S:404", text.id] });
+    expect(res.effectStyleIdsNotFound).toEqual(["S:404", text.id]);
+    expect((await sb.run("get_styles", { effectStyleIds: [style.id] })).effectStyleIdsNotFound).toBeUndefined();
+  });
+
+  it("explains a name Figma did not keep, without the spread hint", async () => {
+    const { sb } = setup();
+    const create = sb.figma.createEffectStyle;
+    sb.figma.createEffectStyle = () => {
+      const style = create();
+      Object.defineProperty(style, "name", { get: () => "Other", set: () => {} });
+      return style;
+    };
+    const error: Error = await sb.run("create_effect_style", { name: "X", effects: [] }).catch((e: Error) => e);
+    expect(error.message).toContain("did not keep the style name");
+    expect(error.message).not.toContain("spread");
+    expect(sb.effectStyles).toHaveLength(0);
+  });
+
   it("rolls back to the variables that were bound before", async () => {
     const { sb, color, size, node } = setup();
     const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({ color: color.id })] });

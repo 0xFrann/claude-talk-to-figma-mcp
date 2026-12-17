@@ -3042,6 +3042,10 @@ async function getStyles(params) {
       key: style.key,
     })),
   };
+  const notFound = (wanted || []).filter(function (id) {
+    return !styles.effects.some(function (style) { return style.id === id; });
+  });
+  if (notFound.length > 0) result.effectStyleIdsNotFound = notFound;
   if (omitted > 0) {
     result.truncated = true;
     result.truncatedReason = `effects of ${omitted} effect styles omitted (limit ${STYLE_EFFECTS_LIMIT}); pass their ids in effectStyleIds`;
@@ -5175,8 +5179,14 @@ async function unboundVariables(previous, bindings) {
         kept.splice(match, 1);
         continue;
       }
-      const variable = figma.variables ? await figma.variables.getVariableByIdAsync(id) : null;
-      unbound.push({ index: index, field: field, variableId: id, variableName: variable ? variable.name : null });
+      let variableName = null;
+      try {
+        const variable = await figma.variables.getVariableByIdAsync(id);
+        if (variable) variableName = variable.name;
+      } catch (error) {
+        console.warn(`Could not read the name of variable ${id}: ${error.message}`);
+      }
+      unbound.push({ index: index, field: field, variableId: id, variableName: variableName });
     }
   }
   return unbound;
@@ -9341,7 +9351,9 @@ async function createEffectStyle(params) {
   const style = figma.createEffectStyle();
   try {
     style.name = name;
-    if (style.name !== name) throw notAppliedError("create_effect_style", style.id, [["name", name, style.name]], RESTORED_HINT);
+    if (style.name !== name) {
+      throw notAppliedError("create_effect_style", style.id, [["name", name, style.name]], "Figma did not keep the style name. The new style was removed.");
+    }
     await assignEffects("create_effect_style", style, built, requested, async function () {});
   } catch (error) {
     try {
