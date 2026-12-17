@@ -251,7 +251,7 @@ describe("apply_operations: insert_child", () => {
     target.insertChild = (i: number, c: any) => { insert(i, c); size.value = 140; };
     const result = await report(h, [box(), { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } }, broken]);
     expect(result.rolledBack).toBe(false);
-    expect(result.rollbackErrors.join(" ")).toContain("3:1 size: expected [100,10], found [140,10]");
+    expect(result.rollbackErrors.join(" ")).toContain("3:1 width: expected 100, found 140");
   });
 });
 
@@ -421,5 +421,113 @@ describe("apply_operations: replacing a hand-made piece with a component", () =>
     const operations = [...replace(false), { command: "delete_node", params: { nodeId: "1:2" } }, { command: "delete_node", params: { nodeId: "1:3" } }];
     const result = await report(s.h, operations);
     expect(result).toMatchObject({ failedAt: 5, rolledBack: false, deletedNotRestorable: ["1:2"] });
+  });
+});
+
+describe("apply_operations: the node a batch modifies must be one it created", () => {
+  it.each([
+    ["insert_child", (id: string) => ({ command: "insert_child", params: { parentId: "3:1", childId: id } })],
+    ["set_reactions", (id: string) => ({ command: "set_reactions", params: { nodeId: id, reactions: [] } })],
+    ["set_instance_variant", (id: string) => ({ command: "set_instance_variant", params: { nodeId: id, properties: { State: "Hover" } } })],
+  ])("%s refuses $ref.parentId and never deletes the existing parent", async (_label, op) => {
+    const { h, card } = setup();
+    await expect(h.run("apply_operations", { operations: [box(), op("$box.parentId"), broken] })).rejects.toThrow(/created earlier in the same batch/);
+    expect(h.registry.has("1:1")).toBe(true);
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+    expect(created(h)).toEqual([]);
+  });
+
+  it.each(["$box.name", "$box.parentId", "box", "$box.id.x"])("refuses the form %s", async (form) => {
+    const { h } = setup();
+    await expect(h.run("apply_operations", { operations: [box(), { command: "insert_child", params: { parentId: "3:1", childId: form } }] })).rejects.toThrow(/created earlier in the same batch/);
+  });
+
+  it("never deletes an id the batch did not create", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [
+      box(),
+      { command: "insert_child", params: { parentId: "3:1", childId: "$box.id" } },
+      broken,
+    ]);
+    expect(result.rolledBack).toBe(true);
+    expect(h.registry.has("1:1")).toBe(true);
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+  });
+});
+
+describe("apply_operations: one rollback, then the parents are compared", () => {
+  it("says rolledBack for create, rename and insert", async () => {
+    const { h } = setup();
+    const result = await report(h, [
+      box(),
+      { command: "rename_node", params: { nodeId: "$box.id", name: "Named" } },
+      { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } },
+      broken,
+    ]);
+    expect(result).toMatchObject({ failedAt: 3, rolledBack: true, rollbackErrors: [] });
+  });
+
+  it("says rolledBack when two created nodes are reordered in the same parent", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [
+      box("a"),
+      box("b"),
+      { command: "insert_child", params: { parentId: "1:1", childId: "$b.id", index: 0 } },
+      { command: "insert_child", params: { parentId: "1:1", childId: "$a.id", index: 0 } },
+      broken,
+    ]);
+    expect(result).toMatchObject({ rolledBack: true, rollbackErrors: [] });
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+  });
+
+  it("says what did not come back after a direct creation in an existing parent", async () => {
+    const { h, card } = setup();
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); card.width = 260; };
+    const result = await report(h, [box(), broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("1:1 width: expected 200, found 260");
+  });
+
+  it("says what did not come back after create and reorder in the same parent", async () => {
+    const { h, card } = setup();
+    const insert = card.insertChild.bind(card);
+    card.insertChild = (i: number, c: any) => { insert(i, c); card.height = 140; };
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "1:1", childId: "$box.id", index: 0 } }, broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("1:1 height: expected 100, found 140");
+  });
+
+  it("says what did not come back in a grandparent", async () => {
+    const { h, card } = setup();
+    const outer: any = h.mk("6:1", "FRAME", { name: "Outer", x: 0, y: 0, width: 500, height: 400 });
+    h.pageA.appendChild(outer);
+    outer.appendChild(card);
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); outer.width = 520; };
+    const result = await report(h, [box(), broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("6:1 width: expected 500, found 520");
+  });
+
+  it("says what did not come back in a sibling", async () => {
+    const { h, card, other } = setup();
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); other.x = 99; other.width = 33; };
+    const result = await report(h, [box(), broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("1:3 x: expected 40, found 99");
+    expect(result.rollbackErrors.join(" ")).toContain("1:3 width: expected 20, found 33");
+  });
+
+  it("says what did not come back in a sibling of the parent", async () => {
+    const { h, card } = setup();
+    const neighbour: any = h.mk("6:2", "FRAME", { name: "Neighbour", x: 300, y: 0, width: 50, height: 50 });
+    h.pageA.appendChild(neighbour);
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); neighbour.x = 340; };
+    const result = await report(h, [box(), broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("6:2 x: expected 300, found 340");
   });
 });

@@ -583,9 +583,9 @@ async function validateOperations(operations, allowDestructive) {
     if (BATCH_CREATED_ONLY[op.command]) {
       const field = BATCH_CREATED_ONLY[op.command];
       const value = params[field];
-      const ref = typeof value === "string" && value.charAt(0) === "$" ? value.slice(1).split(".")[0] : null;
-      if (!ref || creations.indexOf(ref) === -1) {
-        throw new Error(at + field + " must be a node created earlier in the same batch ($ref.id of a create or clone operation). For a node that already exists, use the single command " + op.command + " outside the batch");
+      const match = typeof value === "string" ? value.match(/^\$([A-Za-z0-9_-]+)(\.id)?$/) : null;
+      if (!match || creations.indexOf(match[1]) === -1) {
+        throw new Error(at + field + " must be $ref or $ref.id of a node created earlier in the same batch (a create or clone operation). For a node that already exists, use the single command " + op.command + " outside the batch");
       }
     }
     if (op.command === "set_reactions" && JSON.stringify(params.reactions || []).indexOf('"OVERLAY"') !== -1) {
@@ -617,8 +617,12 @@ function childIds(node) {
   return node && node.children ? node.children.map(function (c) { return c.id; }) : [];
 }
 
-async function removeNodes(ids, errors) {
+async function removeNodes(ids, errors, allowed) {
   for (const id of ids) {
+    if (allowed && !allowed.has(id)) {
+      errors.push(id + ": not created by this batch, left alone");
+      continue;
+    }
     try {
       const node = await figma.getNodeByIdAsync(id);
       if (node && !node.removed) node.remove();
@@ -628,47 +632,83 @@ async function removeNodes(ids, errors) {
   }
 }
 
-function parentState(parent, childId) {
-  const children = childIds(parent);
-  const holdsChild = children.indexOf(childId) !== -1;
-  return {
-    id: parent.id,
-    children: children.filter(function (id) { return id !== childId; }),
-    size: !holdsChild && "width" in parent ? [parent.width, parent.height] : null
+function structureState(node) {
+  const state = { children: node.children ? childIds(node) : null };
+  if (node.type !== "PAGE" && node.type !== "DOCUMENT") {
+    ["x", "y", "width", "height"].forEach(function (key) {
+      if (typeof node[key] === "number") state[key] = node[key];
+    });
+  }
+  return state;
+}
+
+function structureAround(parent) {
+  const found = [];
+  const add = function (node) {
+    if (node && found.indexOf(node) === -1) found.push(node);
   };
+  add(parent);
+  for (let node = parent.parent; node; node = node.parent) add(node);
+  (parent.children || []).forEach(add);
+  if (parent.parent && parent.parent.children) parent.parent.children.forEach(add);
+  return found;
 }
 
-async function insertChildWithJournal(params, journal) {
-  const parent = await getNodeByIdSafe(params.parentId);
-  const child = await getNodeByIdSafe(params.childId);
-  if (!parent || !child) return await handleCommand("insert_child", params);
-  const before = parentState(parent, child.id);
-  journal.push(async function (errors) {
-    await removeNodes([child.id], errors);
-    const now = await figma.getNodeByIdAsync(before.id);
-    if (!now) return;
-    const after = parentState(now, child.id);
+function captureStructure(parent, structure) {
+  if (!parent || structure.parents[parent.id]) return;
+  structure.parents[parent.id] = true;
+  for (const node of structureAround(parent)) {
+    if (structure.nodes[node.id]) continue;
+    if (Object.keys(structure.nodes).length >= BATCH_MAX_SNAPSHOT_NODES) {
+      structure.unchecked++;
+      continue;
+    }
+    structure.nodes[node.id] = structureState(node);
+  }
+}
+
+async function verifyStructure(structure, errors) {
+  for (const id of Object.keys(structure.nodes)) {
+    const before = structure.nodes[id];
+    const node = await figma.getNodeByIdAsync(id);
+    if (!node) {
+      errors.push(id + ": no longer exists");
+      continue;
+    }
+    const after = structureState(node);
     if (JSON.stringify(after.children) !== JSON.stringify(before.children)) {
-      errors.push(before.id + " children: expected [" + before.children.join(", ") + "], found [" + after.children.join(", ") + "]");
+      errors.push(id + " children: expected [" + (before.children || []).join(", ") + "], found [" + (after.children || []).join(", ") + "]");
     }
-    if (before.size && JSON.stringify(after.size) !== JSON.stringify(before.size)) {
-      errors.push(before.id + " size: expected " + JSON.stringify(before.size) + ", found " + JSON.stringify(after.size));
-    }
-  });
-  return await handleCommand("insert_child", params);
+    ["x", "y", "width", "height"].forEach(function (key) {
+      if (before[key] !== after[key]) errors.push(id + " " + key + ": expected " + before[key] + ", found " + after[key]);
+    });
+  }
+  if (structure.unchecked > 0) {
+    errors.push(structure.unchecked + " nodes around the parents were too many to check and may have changed");
+  }
 }
 
-async function executeOperation(command, params, journal) {
-  if (command === "insert_child") return await insertChildWithJournal(params, journal);
+async function executeOperation(command, params, journal, batch) {
+  const field = BATCH_CREATED_ONLY[command];
+  if (field && !batch.created.has(params[field])) {
+    throw new Error(field + " " + params[field] + " was not created by this batch; use the single command " + command + " outside the batch");
+  }
+  if (command === "insert_child") {
+    const destination = await getNodeByIdSafe(params.parentId);
+    if (destination && !batch.created.has(destination.id)) captureStructure(destination, batch.structure);
+    return await handleCommand(command, params);
+  }
   if (command === "set_instance_variant" || command === "set_reactions") return await handleCommand(command, params);
   if (BATCH_CREATES.indexOf(command) !== -1) {
     const parent = await getNodeByIdSafe(params.parentId);
     if (!parent || !("appendChild" in parent)) throw new Error("Parent cannot hold children: " + params.parentId);
+    if (!batch.created.has(parent.id)) captureStructure(parent, batch.structure);
     const containers = [parent, figma.currentPage];
     const before = containers.map(childIds);
     try {
       const result = await handleCommand(command, params);
-      journal.push(function (errors) { return removeNodes([result.id], errors); });
+      batch.created.add(result.id);
+      journal.push(function (errors) { return removeNodes([result.id], errors, batch.created); });
       return result;
     } catch (error) {
       const orphans = [];
@@ -677,7 +717,8 @@ async function executeOperation(command, params, journal) {
           if (before[i].indexOf(id) === -1) orphans.push(id);
         });
       });
-      journal.push(function (errors) { return removeNodes(orphans, errors); });
+      orphans.forEach(function (id) { batch.created.add(id); });
+      journal.push(function (errors) { return removeNodes(orphans, errors, batch.created); });
       throw error;
     }
   }
@@ -780,8 +821,15 @@ async function applyOperations(params) {
   const deletions = [];
   const deleted = [];
   const touched = [];
+  const batch = { created: new Set(), structure: { parents: {}, nodes: {}, unchecked: 0 } };
   const started = Date.now();
   let index = 0;
+  for (const op of operations) {
+    const parentId = op.params && op.params.parentId;
+    if ((BATCH_CREATES.indexOf(op.command) !== -1 || op.command === "insert_child") && typeof parentId === "string" && parentId.charAt(0) !== "$") {
+      captureStructure(await getNodeByIdSafe(parentId), batch.structure);
+    }
+  }
   try {
     for (index = 0; index < operations.length; index++) {
       if (Date.now() - started > timeoutMs) throw new Error("Batch exceeded " + timeoutMs + " ms; split it");
@@ -792,7 +840,7 @@ async function applyOperations(params) {
         deletions.push({ op: op, params: opParams, index: index });
         continue;
       }
-      const result = await executeOperation(op.command, opParams, journal);
+      const result = await executeOperation(op.command, opParams, journal, batch);
       if (BATCH_CREATES.indexOf(op.command) !== -1) touched.push(result.id);
       if (op.command === "insert_child") touched.push(opParams.childId);
       if (op.ref) refs[op.ref] = Object.assign({ id: result.id || result.nodeId || result.variableId || result.childId }, result);
@@ -808,6 +856,11 @@ async function applyOperations(params) {
   } catch (error) {
     if (error.operationIndex !== undefined) index = error.operationIndex;
     const rollbackErrors = await rollback(journal, params.commandId, "apply_operations");
+    try {
+      await verifyStructure(batch.structure, rollbackErrors);
+    } catch (e) {
+      rollbackErrors.push("structure check: " + e.message);
+    }
     throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
       failedAt: index,
       command: operations[index].command,
