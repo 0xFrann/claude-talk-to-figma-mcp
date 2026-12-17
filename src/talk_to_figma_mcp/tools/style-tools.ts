@@ -3,6 +3,37 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/applied";
 import { textStyleBindingsSchema } from "./variable-tools";
 import { coerceJson } from "../utils/schema-helpers";
+import { effectVariablesSchema, collectionNameSchema, describeBindings } from "../utils/effect-bindings";
+
+const styleEffectsSchema = coerceJson(
+  z.array(
+    z.object({
+      type: z.enum(["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR", "BACKGROUND_BLUR"]).describe("Effect type"),
+      radius: z.number().optional().describe("Blur radius"),
+      offset: z
+        .object({
+          x: z.number().describe("X offset"),
+          y: z.number().describe("Y offset"),
+        })
+        .optional()
+        .describe("Shadow offset"),
+      color: z
+        .object({
+          r: z.number().min(0).max(1).describe("Red (0-1)"),
+          g: z.number().min(0).max(1).describe("Green (0-1)"),
+          b: z.number().min(0).max(1).describe("Blue (0-1)"),
+          a: z.number().min(0).max(1).optional().describe("Alpha (0-1)"),
+        })
+        .optional()
+        .describe("Effect color"),
+      visible: z.boolean().optional().describe("Whether effect is visible"),
+      spread: z.number().optional().describe("Spread radius for shadows"),
+      blendMode: z.string().optional().describe("Blend mode (e.g., 'NORMAL', 'MULTIPLY')"),
+      showShadowBehindNode: z.boolean().optional().describe("Drop shadows: show behind transparent areas"),
+      variables: effectVariablesSchema,
+    })
+  )
+).describe("Array of effects to apply and store in the style");
 
 /**
  * Register style creation tools to the MCP server
@@ -174,42 +205,18 @@ export function registerStyleTools(server: McpServer): void {
 
   server.tool(
     "create_effect_style",
-    "Create a reusable effect style (shadows, blurs) in Figma's local styles.",
+    "Create a reusable effect style (shadows, blurs) in Figma's local styles. Values can be bound to variables. Returns the style id and key.",
     {
       name: z.string().describe("Name for the style (e.g., 'Shadow/Medium' or 'Glass/Blur')"),
-      effects: coerceJson(
-        z.array(
-          z.object({
-            type: z.enum(["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR", "BACKGROUND_BLUR"]).describe("Effect type"),
-            radius: z.number().optional().describe("Blur radius"),
-            offset: z
-              .object({
-                x: z.number().describe("X offset"),
-                y: z.number().describe("Y offset"),
-              })
-              .optional()
-              .describe("Shadow offset"),
-            color: z
-              .object({
-                r: z.number().min(0).max(1).describe("Red (0-1)"),
-                g: z.number().min(0).max(1).describe("Green (0-1)"),
-                b: z.number().min(0).max(1).describe("Blue (0-1)"),
-                a: z.number().min(0).max(1).optional().describe("Alpha (0-1)"),
-              })
-              .optional()
-              .describe("Effect color"),
-            visible: z.boolean().optional().describe("Whether effect is visible"),
-            spread: z.number().optional().describe("Spread radius for shadows"),
-            blendMode: z.string().optional().describe("Blend mode (e.g., 'NORMAL', 'MULTIPLY')"),
-          })
-        )
-      ).describe("Array of effects to apply and store in the style"),
+      effects: styleEffectsSchema,
+      collectionName: collectionNameSchema,
     },
-    async ({ name, effects }) => {
+    async ({ name, effects, collectionName }) => {
       try {
         const result = await sendCommandToFigma("create_effect_style", {
           name,
           effects,
+          collectionName,
         });
 
         const typedResult = result as { id: string; name: string; key: string; effectCount: number };
@@ -217,7 +224,7 @@ export function registerStyleTools(server: McpServer): void {
           content: [
             {
               type: "text",
-              text: `✅ Created effect style "${typedResult.name}" with ${typedResult.effectCount} effect(s)\nID: ${typedResult.id}\nKey: ${typedResult.key}`,
+              text: `✅ Created effect style "${typedResult.name}" with ${typedResult.effectCount} effect(s)\nID: ${typedResult.id}\nKey: ${typedResult.key}${describeBindings(result)}`,
             },
           ],
         };
@@ -231,6 +238,25 @@ export function registerStyleTools(server: McpServer): void {
           ],
           isError: true,
         };
+      }
+    }
+  );
+
+  server.tool(
+    "update_effect_style",
+    "Replace the effects of an existing local effect style by its id. The id stays, so nodes using the style follow. The list replaces every effect: repeat `variables` for every value that must stay bound (get_styles returns the current effects and their boundVariables). Nothing is changed if one value fails.",
+    {
+      styleId: z.string().describe("Style id, e.g. 'S:abc…,'"),
+      effects: styleEffectsSchema,
+      collectionName: collectionNameSchema,
+    },
+    async ({ styleId, effects, collectionName }) => {
+      try {
+        const result = await sendCommandToFigma("update_effect_style", { styleId, effects, collectionName });
+        const r = result as { id: string; name: string; effectCount: number };
+        return { content: [{ type: "text", text: `Updated effect style "${r.name}" (${r.id}) with ${r.effectCount} effect(s)${describeBindings(result)}` }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error updating effect style: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
       }
     }
   );

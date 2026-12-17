@@ -86,12 +86,38 @@ export class FakeTextStyle {
   }
 }
 
+export class FakeEffectStyle {
+  type = "EFFECT";
+  name = "";
+  key: string;
+  remote = false;
+  effects: any[] = [];
+  constructor(public id: string, private registry: FakeEffectStyle[]) {
+    this.key = `key-${id}`;
+  }
+  remove() {
+    this.registry.splice(this.registry.indexOf(this), 1);
+  }
+}
+
 export class FakeNode {
   name: string;
   boundVariables: Record<string, any> = {};
   explicitVariableModes: Record<string, string> = {};
   fills: any[] = [{ type: "SOLID", color: { r: 1, g: 1, b: 1 } }];
   strokes: any[] = [];
+  effectStyleId = "";
+  private effectList: any[] = [];
+  get effects() {
+    return this.effectList;
+  }
+  set effects(value: any[]) {
+    this.effectList = value;
+    this.effectStyleId = "";
+  }
+  async setEffectStyleIdAsync(id: string) {
+    this.effectStyleId = id;
+  }
   opacity = 1;
   width = 100;
   height = 40;
@@ -139,6 +165,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
   const collections: FakeCollection[] = [];
   const variables: FakeVariable[] = [];
   const textStyles: FakeTextStyle[] = [];
+  const effectStyles: FakeEffectStyle[] = [];
   const nodes: Record<string, FakeNode> = {};
   const loadedFonts: string[] = [];
   const available = opts.availableFonts;
@@ -168,6 +195,15 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
       variables.push(v);
       return v;
     },
+    setBoundVariableForEffect(effect: any, field: string, variable: FakeVariable) {
+      const value = Object.values(variable.valuesByMode)[0];
+      const next = { ...effect, boundVariables: { ...effect.boundVariables, [field]: { type: "VARIABLE_ALIAS", id: variable.id } } };
+      if (value === undefined) return next;
+      if (field === "offsetX") next.offset = { ...next.offset, x: value };
+      else if (field === "offsetY") next.offset = { ...next.offset, y: value };
+      else next[field] = value;
+      return next;
+    },
     createVariableAlias(variable: FakeVariable): Alias {
       return { type: "VARIABLE_ALIAS", id: variable.id };
     },
@@ -185,7 +221,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
       return nodes[id] || null;
     },
     async getStyleByIdAsync(id: string) {
-      return textStyles.find((s) => s.id === id) || null;
+      return textStyles.find((s) => s.id === id) || effectStyles.find((s) => s.id === id) || null;
     },
     async getLocalTextStylesAsync() {
       return textStyles;
@@ -194,7 +230,12 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
       return [];
     },
     async getLocalEffectStylesAsync() {
-      return [];
+      return effectStyles;
+    },
+    createEffectStyle() {
+      const s = new FakeEffectStyle(`S:${counter++}`, effectStyles);
+      effectStyles.push(s);
+      return s;
     },
     async getLocalGridStylesAsync() {
       return [];
@@ -228,5 +269,5 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
     return nodes[id];
   }
 
-  return { figma, run, collections, variables, textStyles, nodes, loadedFonts, addNode, context };
+  return { figma, run, collections, variables, textStyles, effectStyles, nodes, loadedFonts, addNode, context };
 }

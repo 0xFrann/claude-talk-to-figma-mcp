@@ -227,7 +227,7 @@ export function registerDocumentTools(server: McpServer): void {
   // Get Styles Tool
   server.tool(
     "get_styles",
-    "Get all styles from the current Figma document",
+    "Get all styles from the current Figma document. Effect styles include their effects, with the variable bound to each value in effects[].boundVariables.",
     {},
     async () => {
       try {

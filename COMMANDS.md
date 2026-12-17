@@ -98,7 +98,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_auto_layout` | Flexbox-like layout: direction, padding, spacing, wrap, `counterAxisSpacing`, frame sizing (`primaryAxisSizingMode`/`counterAxisSizingMode`, `layoutSizingHorizontal/Vertical` FIXED\|HUG\|FILL), min/max size, `clipsContent` | Component spacing, hug-content frames |
 | `set_child_layout` | Child sizing inside an auto layout parent: `layoutSizingHorizontal/Vertical`, `layoutGrow`, `layoutAlign`, `layoutPositioning` (ABSOLUTE), min/max size | Stretch an underline to its label width |
 | `set_stroke_style` | `dashPattern`, `strokeWeight`, per-side weights, `strokeAlign`, cap/join; possibly-mixed values (e.g. `strokeWeight` with per-side weights) are returned as `"mixed"` | Dashed wireframe borders, bottom-only borders |
-| `set_effects` | Shadows/blurs | Visual finishing |
+| `set_effects` | Shadows/blurs; the list replaces the node's effects. Each effect takes `variables` (see below) | Focus ring bound to `color/focus` |
 | `set_effect_style_id` | Apply effect styles (uses `setEffectStyleIdAsync`, works with dynamic-page documents) | Consistent shadows |
 
 ## Text tools
@@ -161,7 +161,8 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `create_text_style` | Create a text style; optional `paragraphSpacing` and `variables` (bind fields right away) | `Body/Regular` bound to `font/size/md` |
 | `bind_text_style_variables` | Bind (or unbind with `null`) `fontFamily`, `fontStyle`, `fontWeight`, `fontSize`, `lineHeight`, `letterSpacing`, `paragraphSpacing`, `paragraphIndent` of an existing text style to variables (ID or name). Loads the fonts the variables resolve to | Make text styles follow typography tokens |
 | `create_paint_style` | Create a solid colour style | Legacy colour styles |
-| `create_effect_style` | Create an effect style | Shadows |
+| `create_effect_style` | Create an effect style; effects take `variables` | Shadows |
+| `update_effect_style` | Replace the effects of a local effect style by `styleId`; the id stays, so its nodes follow | Bind `Shadow/M` to colour tokens |
 | `rename_style` | Rename a local style (text, paint, effect, grid) by `styleId`; the id and every use stay | `Body/Bold` → `Body/Semibold` |
 | `get_style_consumers` | Nodes that use a style (`id`, `name`, `type`, `page`, `fields`), without walking pages; `limit` (default 200) | Where is `Caption/Small` used? |
 
@@ -170,6 +171,7 @@ Notes:
 - `fontWeight` takes FLOAT variables (400, 600); `fontFamily` and `fontStyle` take STRING variables (`"Inter"`, `"Semi Bold"`).
 - Modes per collection depend on the Figma plan (Professional 10, Organization 20). `addMode` fails with `Limited to N modes only` above the limit.
 - Variable names cannot contain `.` (Figma rule); use `space/1-5`.
+- Effect `variables` is `{color, radius, spread, offsetX, offsetY}`, each a variable ID or name (`collectionName` picks between same names): `color` takes COLOR, the rest FLOAT; `LAYER_BLUR` and `BACKGROUND_BLUR` only `radius`. Loose and bound values can be mixed; a bound field ignores its loose value. A write replaces the effect list, so repeat `variables` to keep bindings. `get_node_info` (`effects[].boundVariables`) and `get_styles` (effect styles include `effects`) show what is bound. Figma accepts `spread` only on rectangles, ellipses, and frames, components or instances with a visible fill and `clipsContent`. Noise, texture and glass effects are not supported.
 
 ## Understanding coordinate systems
 

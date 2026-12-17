@@ -149,6 +149,7 @@ export type FigmaCommand =
   | "get_style_consumers"
   | "create_paint_style"
   | "create_effect_style"
+  | "update_effect_style"
   | "get_figjam_elements"
   | "create_sticky"
   | "set_sticky_text"
