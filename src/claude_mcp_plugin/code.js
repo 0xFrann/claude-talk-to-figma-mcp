@@ -204,7 +204,8 @@ const BATCH_NODE_WRITES = [
   "set_text_align", "set_effects", "set_gradient", "set_effect_style_id", "set_text_style_id",
   "apply_variable_to_node"
 ];
-const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, ["set_variable", "delete_node"]);
+const BATCH_STYLE_WRITES = ["create_effect_style", "update_effect_style"];
+const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, BATCH_STYLE_WRITES, ["set_variable", "delete_node"]);
 
 const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout"];
 const BATCH_GEOMETRY_FIELDS = /^(width|height|min|max|padding|itemSpacing|counterAxisSpacing|horizontalPadding|verticalPadding|grid)/;
@@ -516,6 +517,10 @@ function isReference(value, key) {
   return typeof value === "string" && value.charAt(0) === "$" && /(^id|Id|Ids)$/.test(key || "");
 }
 
+function refKey(parent, key) {
+  return parent === "variables" ? "variableId" : key;
+}
+
 function resolveRefs(value, refs, key) {
   if (isReference(value, key)) {
     const parts = value.slice(1).split(".");
@@ -526,7 +531,7 @@ function resolveRefs(value, refs, key) {
   if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs, key); });
   if (value && typeof value === "object") {
     const out = {};
-    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs, k); });
+    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs, refKey(key, k)); });
     return out;
   }
   return value;
@@ -535,7 +540,7 @@ function resolveRefs(value, refs, key) {
 function collectRefs(value, found, key) {
   if (isReference(value, key)) found.push(value.slice(1).split(".")[0]);
   else if (value && typeof value === "object") {
-    Object.keys(value).forEach(function (k) { collectRefs(value[k], found, Array.isArray(value) ? key : k); });
+    Object.keys(value).forEach(function (k) { collectRefs(value[k], found, Array.isArray(value) ? key : refKey(key, k)); });
   }
   return found;
 }
@@ -630,6 +635,30 @@ async function executeOperation(command, params, journal) {
     }
   }
   if (command === "set_variable") return await setVariableWithJournal(params, journal);
+  if (command === "create_effect_style") {
+    const undo = function (id) {
+      journal.push(async function () {
+        const style = await figma.getStyleByIdAsync(id);
+        if (style) style.remove();
+      });
+    };
+    try {
+      const created = await handleCommand(command, params);
+      undo(created.id);
+      return created;
+    } catch (error) {
+      if (error.leftoverStyleId) undo(error.leftoverStyleId);
+      throw error;
+    }
+  }
+  if (command === "update_effect_style") {
+    const style = await findEffectStyle(params.styleId);
+    const previous = copyValue(style.effects);
+    journal.push(async function () {
+      style.effects = previous;
+    });
+    return await handleCommand(command, params);
+  }
   const node = await getNodeByIdSafe(params.nodeId);
   if (!node) throw new Error("Node not found with ID: " + params.nodeId);
   const resizes = BATCH_GEOMETRY_WRITES.indexOf(command) !== -1 ||
@@ -664,7 +693,9 @@ function summarizeOperation(op, result) {
     command: op.command,
     id: result.id || result.nodeId || result.variableId,
     applied: result.applied,
-    notApplied: result.notApplied
+    notApplied: result.notApplied,
+    detachedStyleId: result.detachedStyleId,
+    unbound: result.unbound
   };
 }
 
@@ -714,7 +745,9 @@ async function applyOperations(params) {
     return {
       ok: true,
       truncated: true,
-      results: results.map(function (r) { return { ref: r.ref, command: r.command, id: r.id }; })
+      results: results.map(function (r) {
+        return { ref: r.ref, command: r.command, id: r.id, detachedStyleId: r.detachedStyleId, unbound: r.unbound };
+      })
     };
   }
   return { ok: true, results: results };
@@ -1399,12 +1432,8 @@ const WRITE_CHECKS = {
   set_text_align: function (node, p) {
     return requestedProps(node, p, ["textAlignHorizontal", "textAlignVertical"]);
   },
-  set_effects: function (node, p) {
-    const checks = [["effects.length", p.effects.length, node.effects.length]];
-    p.effects.forEach(function (effect, i) {
-      checks.push.apply(checks, sharedKeys("effects." + i, effect, node.effects[i]));
-    });
-    return checks;
+  set_effects: function (node, p, result) {
+    return effectChecks(p.effects, node.effects, result.bindings);
   },
   set_effect_style_id: function (node, p) {
     return [["effectStyleId", true, String(node.effectStyleId).indexOf(p.effectStyleId) !== -1]];
@@ -1627,8 +1656,11 @@ const WRITE_CHECKS = {
   create_paint_style: function (style, p) {
     return requestedProps(style, p, ["name"]);
   },
-  create_effect_style: function (style, p) {
-    return requestedProps(style, p, ["name"]);
+  create_effect_style: function (style, p, result) {
+    return requestedProps(style, p, ["name"]).concat(effectChecks(p.effects || [], style.effects, result.bindings));
+  },
+  update_effect_style: function (style, p, result) {
+    return effectChecks(p.effects, style.effects, result.bindings);
   }
 };
 
@@ -1662,6 +1694,7 @@ const WRITE_TARGETS = {
   create_text_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
   create_paint_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
   create_effect_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  update_effect_style: function (p) { return figma.getStyleByIdAsync(p.styleId); },
   set_guide: function (p) { return pageById(p.pageId); },
   rename_page: function (p) { return pageById(p.pageId); },
   delete_page: function (p) { return pageById(p.pageId); },
@@ -1685,14 +1718,14 @@ function printable(value) {
   return value === undefined ? null : value;
 }
 
-function notAppliedError(command, id, failed) {
+function notAppliedError(command, id, failed, hint) {
   return new Error("NOT_APPLIED: " + JSON.stringify({
     command: command,
     nodeId: id,
     fields: failed.map(function (c) {
       return { field: c[0], requested: printable(c[1]), actual: printable(c[2]) };
     }),
-    hint: "Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this). Other fields of the same call may have been written."
+    hint: hint || "Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this). Other fields of the same call may have been written."
   }));
 }
 
@@ -1785,7 +1818,7 @@ async function runCommand(command, params) {
     case "delete_node":
       return await deleteNode(params);
     case "get_styles":
-      return await getStyles();
+      return await getStyles(params);
     case "get_local_components":
       return await getLocalComponents();
     // case "get_team_components":
@@ -1977,6 +2010,8 @@ async function runCommand(command, params) {
       return await createPaintStyle(params);
     case "create_effect_style":
       return await createEffectStyle(params);
+    case "update_effect_style":
+      return await updateEffectStyle(params);
     default:
       throw new Error(`Unknown command: ${command}`);
   }
@@ -2937,7 +2972,10 @@ async function deleteNode(params) {
   return nodeInfo;
 }
 
-async function getStyles() {
+const STYLE_EFFECTS_LIMIT = 100;
+
+async function getStyles(params) {
+  const wanted = params && params.effectStyleIds;
   const styles = {
     colors: await figma.getLocalPaintStylesAsync(),
     texts: await figma.getLocalTextStylesAsync(),
@@ -2978,20 +3016,37 @@ async function getStyles() {
     });
   }
 
-  return {
+  const effects = [];
+  let detailed = 0;
+  let omitted = 0;
+  for (const style of styles.effects) {
+    const item = { id: style.id, name: style.name, key: style.key };
+    if (!wanted || wanted.indexOf(style.id) !== -1) {
+      if (detailed < STYLE_EFFECTS_LIMIT) {
+        item.effects = await annotate(style.effects);
+        detailed++;
+      } else {
+        omitted++;
+      }
+    }
+    effects.push(item);
+  }
+
+  const result = {
     colors: colors,
     texts: texts,
-    effects: styles.effects.map((style) => ({
-      id: style.id,
-      name: style.name,
-      key: style.key,
-    })),
+    effects: effects,
     grids: styles.grids.map((style) => ({
       id: style.id,
       name: style.name,
       key: style.key,
     })),
   };
+  if (omitted > 0) {
+    result.truncated = true;
+    result.truncatedReason = `effects of ${omitted} effect styles omitted (limit ${STYLE_EFFECTS_LIMIT}); pass their ids in effectStyleIds`;
+  }
+  return result;
 }
 
 async function getLocalComponents() {
@@ -5038,9 +5093,172 @@ async function getRemoteComponents() {
   }
 }
 
+const EFFECT_VARIABLE_TYPES = { color: "COLOR", radius: "FLOAT", spread: "FLOAT", offsetX: "FLOAT", offsetY: "FLOAT" };
+const NODE_EFFECT_DEFAULTS = { radius: 5, alpha: 0.5 };
+const STYLE_EFFECT_DEFAULTS = { radius: 0, alpha: 0.25 };
+const RESTORED_HINT = "Figma ignored or changed the value (spread needs a rectangle, an ellipse, or a frame with a visible fill and clipsContent). Nothing was changed.";
+
+function literalEffect(effect, defaults) {
+  const visible = effect.visible !== undefined ? effect.visible : true;
+  const radius = effect.radius === undefined || effect.radius === null ? defaults.radius : effect.radius;
+  switch (effect.type) {
+    case "DROP_SHADOW":
+    case "INNER_SHADOW": {
+      const color = effect.color || { r: 0, g: 0, b: 0, a: defaults.alpha };
+      const shadow = {
+        type: effect.type,
+        color: { r: color.r, g: color.g, b: color.b, a: color.a !== undefined ? color.a : 1 },
+        offset: effect.offset || { x: 0, y: 0 },
+        radius: radius,
+        spread: effect.spread || 0,
+        visible: visible,
+        blendMode: effect.blendMode || "NORMAL"
+      };
+      if (effect.type === "DROP_SHADOW" && effect.showShadowBehindNode !== undefined) {
+        shadow.showShadowBehindNode = effect.showShadowBehindNode;
+      }
+      return shadow;
+    }
+    case "LAYER_BLUR":
+    case "BACKGROUND_BLUR": {
+      const blur = { type: effect.type, blurType: effect.blurType || "NORMAL", radius: radius, visible: visible };
+      if (blur.blurType === "PROGRESSIVE") {
+        ["startRadius", "startOffset", "endOffset"].forEach(function (key) {
+          if (effect[key] === undefined) throw new Error(`A progressive ${effect.type} needs ${key}`);
+          blur[key] = effect[key];
+        });
+      }
+      return blur;
+    }
+    default:
+      throw new Error(`Unsupported effect type: ${effect.type}`);
+  }
+}
+
+function effectValue(effect, field) {
+  if (field === "offsetX") return effect.offset ? effect.offset.x : undefined;
+  if (field === "offsetY") return effect.offset ? effect.offset.y : undefined;
+  return effect[field];
+}
+
+function replacesVariable(effect, field, id, current) {
+  const value = effectValue(effect, field);
+  if (value === undefined || value === null) return false;
+  const holders = current.filter(function (other) {
+    const alias = (other.boundVariables || {})[field];
+    return alias && alias.id === id;
+  });
+  return holders.length > 0 && !holders.some(function (other) {
+    return sameValue(value, effectValue(other, field), field);
+  });
+}
+
+function requestedVariables(effect, current) {
+  const refs = {};
+  const echoed = effect.boundVariables || {};
+  Object.keys(echoed).forEach(function (field) {
+    const alias = echoed[field];
+    if (alias && alias.id && !replacesVariable(effect, field, alias.id, current)) refs[field] = alias.id;
+  });
+  return Object.assign(refs, effect.variables || {});
+}
+
+async function unboundVariables(previous, bindings) {
+  const kept = bindings.slice();
+  const unbound = [];
+  for (let index = 0; index < previous.length; index++) {
+    const bound = previous[index].boundVariables || {};
+    for (const field of Object.keys(bound)) {
+      const id = bound[field].id;
+      const match = kept.findIndex(function (b) { return b.field === field && b.variableId === id; });
+      if (match !== -1) {
+        kept.splice(match, 1);
+        continue;
+      }
+      const variable = figma.variables ? await figma.variables.getVariableByIdAsync(id) : null;
+      unbound.push({ index: index, field: field, variableId: id, variableName: variable ? variable.name : null });
+    }
+  }
+  return unbound;
+}
+
+async function buildEffects(effects, defaults, collectionName, current) {
+  const built = [];
+  const bindings = [];
+  for (let index = 0; index < effects.length; index++) {
+    const effect = effects[index];
+    if (!effect || !effect.type) throw new Error("Each effect must have a type property");
+    const progressive = current.some(function (other) {
+      return other.type === effect.type && other.blurType === "PROGRESSIVE";
+    });
+    if (progressive && !effect.blurType) {
+      throw new Error(`Effect ${index} (${effect.type}): the current blur is progressive. Pass blurType "PROGRESSIVE" with startRadius, startOffset and endOffset to keep it, or "NORMAL" to replace it`);
+    }
+    let next = literalEffect(effect, defaults);
+    const variables = requestedVariables(effect, current);
+    for (const field of Object.keys(variables)) {
+      const ref = variables[field];
+      if (ref === null || ref === "") continue;
+      const at = `Effect ${index} (${effect.type}): `;
+      const allowed = next.offset ? Object.keys(EFFECT_VARIABLE_TYPES) : ["radius"];
+      if (allowed.indexOf(field) === -1) {
+        throw new Error(`${at}cannot bind "${field}". Bindable fields: ${allowed.join(", ")}`);
+      }
+      assertVariablesApi();
+      const variable = await resolveVariableRef(ref, collectionName);
+      const type = EFFECT_VARIABLE_TYPES[field];
+      if (variable.resolvedType !== type) {
+        throw new Error(`${at}field "${field}" needs a ${type} variable, "${variable.name}" is ${variable.resolvedType}`);
+      }
+      next = figma.variables.setBoundVariableForEffect(next, field, variable);
+      bindings.push({ index: index, field: field, variableId: variable.id, variableName: variable.name });
+    }
+    built.push(next);
+  }
+  return { effects: built, bindings: bindings };
+}
+
+function effectChecks(requested, actual, bindings) {
+  const checks = [["effects.length", requested.length, actual.length]];
+  requested.forEach(function (effect, i) {
+    const literal = Object.assign({}, effect);
+    const offset = effect.offset ? Object.assign({}, effect.offset) : undefined;
+    delete literal.variables;
+    delete literal.boundVariables;
+    bindings.forEach(function (binding) {
+      if (binding.index !== i) return;
+      if (binding.field === "offsetX" && offset) delete offset.x;
+      else if (binding.field === "offsetY" && offset) delete offset.y;
+      else delete literal[binding.field];
+    });
+    if (offset) literal.offset = offset;
+    checks.push.apply(checks, sharedKeys("effects." + i, literal, actual[i]));
+  });
+  bindings.forEach(function (binding) {
+    const bound = (actual[binding.index] || {}).boundVariables || {};
+    checks.push([
+      "effects." + binding.index + ".boundVariables." + binding.field,
+      binding.variableId,
+      bound[binding.field] ? bound[binding.field].id : undefined
+    ]);
+  });
+  return checks;
+}
+
+async function assignEffects(command, target, built, requested, restore) {
+  try {
+    target.effects = built.effects;
+    const failed = splitChecks(effectChecks(requested, target.effects, built.bindings)).failed;
+    if (failed.length > 0) throw notAppliedError(command, target.id, failed, RESTORED_HINT);
+  } catch (error) {
+    await restore();
+    throw error;
+  }
+}
+
 // Set Effects Tool
 async function setEffects(params) {
-  const { nodeId, effects } = params || {};
+  const { nodeId, effects, collectionName } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -5060,49 +5278,58 @@ async function setEffects(params) {
   }
 
   try {
-    // Convert incoming effects to valid Figma effects
-    const validEffects = effects.map(effect => {
-      // Ensure all effects have the required properties
-      if (!effect.type) {
-        throw new Error("Each effect must have a type property");
-      }
-
-      // Create a clean effect object based on type
-      switch (effect.type) {
-        case "DROP_SHADOW":
-        case "INNER_SHADOW":
-          return {
-            type: effect.type,
-            color: effect.color || { r: 0, g: 0, b: 0, a: 0.5 },
-            offset: effect.offset || { x: 0, y: 0 },
-            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
-            spread: effect.spread || 0,
-            visible: effect.visible !== undefined ? effect.visible : true,
-            blendMode: effect.blendMode || "NORMAL"
-          };
-        case "LAYER_BLUR":
-        case "BACKGROUND_BLUR":
-          return {
-            type: effect.type,
-            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
-            visible: effect.visible !== undefined ? effect.visible : true
-          };
-        default:
-          throw new Error(`Unsupported effect type: ${effect.type}`);
+    const previous = copyValue(node.effects);
+    const built = await buildEffects(effects, NODE_EFFECT_DEFAULTS, collectionName, previous);
+    const previousStyleId = node.effectStyleId;
+    await assignEffects("set_effects", node, built, effects, async function () {
+      node.effects = previous;
+      if (typeof previousStyleId === "string" && previousStyleId && node.effectStyleId !== previousStyleId) {
+        await node.setEffectStyleIdAsync(previousStyleId);
       }
     });
 
-    // Apply the effects to the node
-    node.effects = validEffects;
-
-    return {
+    const result = {
       id: node.id,
       name: node.name,
-      effects: node.effects
+      effects: node.effects,
+      bindings: built.bindings,
+      unbound: await unboundVariables(previous, built.bindings)
     };
+    if (typeof previousStyleId === "string" && previousStyleId && node.effectStyleId !== previousStyleId) {
+      result.detachedStyleId = previousStyleId;
+    }
+    return result;
   } catch (error) {
     throw new Error(`Error setting effects: ${error.message}`);
   }
+}
+
+async function findEffectStyle(styleId) {
+  if (!styleId) throw new Error("Missing styleId parameter");
+  const style = await figma.getStyleByIdAsync(styleId);
+  if (!style) throw new Error(`Style not found with ID: ${styleId}`);
+  if (style.type !== "EFFECT") throw new Error(`Style ${styleId} is a ${style.type} style, not an EFFECT style`);
+  if (style.remote) throw new Error(`Style ${styleId} comes from a library; edit it in its own file`);
+  return style;
+}
+
+async function updateEffectStyle(params) {
+  const { styleId, effects, collectionName } = params || {};
+  if (!Array.isArray(effects)) throw new Error("Missing effects parameter");
+  const style = await findEffectStyle(styleId);
+  const previous = copyValue(style.effects);
+  const built = await buildEffects(effects, STYLE_EFFECT_DEFAULTS, collectionName, previous);
+  await assignEffects("update_effect_style", style, built, effects, async function () {
+    style.effects = previous;
+  });
+  return {
+    id: style.id,
+    name: style.name,
+    key: style.key,
+    effectCount: style.effects.length,
+    bindings: built.bindings,
+    unbound: await unboundVariables(previous, built.bindings)
+  };
 }
 
 // Set Effect Style ID Tool
@@ -9106,28 +9333,33 @@ async function createPaintStyle(params) {
  * Create a reusable effect style in Figma
  */
 async function createEffectStyle(params) {
-  const { name, effects } = params || {};
+  const { name, effects, collectionName } = params || {};
+  if (typeof name !== "string" || !name) throw new Error("Missing name parameter");
+  const requested = effects || [];
+  const built = await buildEffects(requested, STYLE_EFFECT_DEFAULTS, collectionName, []);
 
   const style = figma.createEffectStyle();
-  style.name = name;
-
-  style.effects = (effects || []).map((effect) => ({
-    type: effect.type,
-    radius: effect.radius || 0,
-    visible: effect.visible !== false,
-    color: effect.color
-      ? { r: effect.color.r, g: effect.color.g, b: effect.color.b, a: effect.color.a !== undefined ? effect.color.a : 1 }
-      : { r: 0, g: 0, b: 0, a: 0.25 },
-    offset: effect.offset ? { x: effect.offset.x, y: effect.offset.y } : { x: 0, y: 0 },
-    spread: effect.spread || 0,
-    blendMode: effect.blendMode || "NORMAL",
-  }));
+  try {
+    style.name = name;
+    if (style.name !== name) throw notAppliedError("create_effect_style", style.id, [["name", name, style.name]], RESTORED_HINT);
+    await assignEffects("create_effect_style", style, built, requested, async function () {});
+  } catch (error) {
+    try {
+      style.remove();
+    } catch (removal) {
+      const failure = new Error(`${error.message}. The new style ${style.id} could not be removed: ${removal.message}`);
+      failure.leftoverStyleId = style.id;
+      throw failure;
+    }
+    throw error;
+  }
 
   return {
     id: style.id,
     name: style.name,
     key: style.key,
     effectCount: style.effects.length,
+    bindings: built.bindings,
   };
 }
 

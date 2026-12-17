@@ -227,11 +227,13 @@ export function registerDocumentTools(server: McpServer): void {
   // Get Styles Tool
   server.tool(
     "get_styles",
-    "Get all styles from the current Figma document",
-    {},
-    async () => {
+    "Get all styles from the current Figma document. Effect styles include their effects, with the variable bound to each value in effects[].boundVariables. Effects are included for up to 100 effect styles; then `truncated` is true and `effectStyleIds` reads the others.",
+    {
+      effectStyleIds: coerceJson(z.array(z.string())).optional().describe("Include effects only for these effect styles"),
+    },
+    async ({ effectStyleIds }) => {
       try {
-        const result = await sendCommandToFigma("get_styles");
+        const result = await sendCommandToFigma("get_styles", { effectStyleIds });
         return {
           content: [
             {
