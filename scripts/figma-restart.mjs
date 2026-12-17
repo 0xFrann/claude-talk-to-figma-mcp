@@ -313,24 +313,26 @@ function pingPlugin(channel, timeoutMs = 4000) {
 }
 
 function startedAfter(startedAt, notBefore) {
-  const time = Date.parse(String(startedAt ?? "").split("#")[0]);
+  const time = Date.parse(String(startedAt ?? ""));
   return Number.isFinite(time) && time >= notBefore;
 }
 
 async function waitForPlugin(channel, notStartedAt, notBefore = null) {
   const until = Date.now() + PING_TIMEOUT_S * 1000;
+  let old = null;
   while (Date.now() < until) {
     const { result } = await pingPlugin(channel);
     if (result) {
       if (notStartedAt) {
-        if (result.startedAt !== notStartedAt) return result;
+        if (result.startedAt !== notStartedAt) return { answer: result, old: null };
       } else if (notBefore === null || startedAfter(result.startedAt, notBefore)) {
-        return result;
+        return { answer: result, old: null };
       }
+      old = result;
     }
     await sleep(1000);
   }
-  return null;
+  return { answer: null, old };
 }
 
 function checkMcpStarts() {
@@ -495,11 +497,13 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart 
   }
   for (const ch of expect) {
     if (failed.has(ch)) continue;
-    const r = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
+    const { answer: r, old } = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
     if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
     else {
       failed.add(ch);
-      log(`Plugin ${ch}: no answer within ${PING_TIMEOUT_S} s.`);
+      log(old
+        ? `Plugin ${ch}: only the copy from before the reopen answered within ${PING_TIMEOUT_S} s (started ${old.startedAt ?? "unknown"}); the new one never showed up.`
+        : `Plugin ${ch}: no answer within ${PING_TIMEOUT_S} s.`);
     }
   }
   const checked = [...new Set([...reopen, ...expect])];

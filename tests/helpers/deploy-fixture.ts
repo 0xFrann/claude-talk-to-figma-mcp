@@ -240,7 +240,7 @@ class FakePlugin {
     let seen = 0;
     this.timer = setInterval(() => {
       const n = fixture.relaunched().length;
-      if (n > seen) this.startedAt = `${new Date().toISOString()}#${n}`;
+      if (n > seen) this.startedAt = new Date().toISOString();
       seen = n;
     }, 50);
   }

@@ -329,6 +329,20 @@ describe("figma-restart plugin", () => {
     expect(r.out).toContain("no answer within");
   });
 
+  it("says the old copy answered, and rolls back with rollback_ping fail when it still does", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.frozenStartedAt = new Date(Date.now() - 60_000).toISOString();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n" });
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("only the copy from before the reopen answered");
+    expect(f.head()).toBe(from);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/rollback_ping: fail/);
+  });
+
   it("accepts a plugin that started after the reopen when there was no startedAt before", async () => {
     const r = await reopenedPlugin(false);
     expect(r.code).toBe(0);
