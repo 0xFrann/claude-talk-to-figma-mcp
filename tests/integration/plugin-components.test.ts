@@ -123,6 +123,7 @@ describe("plugin: never fall back to figma.currentPage", () => {
 
   it.each(["RECTANGLE", "FRAME"])("create_component_from_node (%s fallback) keeps result on the source page", async (type) => {
     const h = createHarness();
+    h.pageB.loaded = true;
     const node = h.mk("5:1", type, { x: 1, y: 2, width: 10, height: 10, children: [], clone() { return h.mk("5:9", type); }, resize() {} });
     h.pageB.appendChild(node);
     // force the manual (non createComponentFromNode) path
