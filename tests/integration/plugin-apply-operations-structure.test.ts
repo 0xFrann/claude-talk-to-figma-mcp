@@ -115,297 +115,261 @@ function setup() {
 
 const broken = { command: "rename_node", params: { nodeId: "9:9", name: "x" } };
 const ids = (node: any) => node.children.map((c: any) => c.id);
-const geometry = (node: any) => [node.x, node.y, node.width, node.height, node.layoutAlign, node.layoutGrow];
+const box = (ref = "box", parentId = "1:1") => ({ ref, command: "create_rectangle", params: { parentId, x: 1, y: 2, width: 10, height: 10 } });
+const instance = (ref = "btn", parentId = "1:1") => ({ ref, command: "create_component_instance", params: { componentKey: "kA", parentId, x: 5, y: 6 } });
 
-const failure = async (h: any, operations: any[]) => {
+const report = async (h: any, operations: any[], allowDestructive = true) => {
   try {
-    await h.run("apply_operations", { operations, allowDestructive: true });
+    await h.run("apply_operations", { operations, allowDestructive });
   } catch (e: any) {
-    return JSON.parse(e.message.slice(e.message.indexOf("{")));
+    const at = e.message.indexOf("{");
+    return at === -1 ? { message: e.message } : { ...JSON.parse(e.message.slice(at)), message: e.message };
   }
   throw new Error("the batch did not fail");
 };
 
-describe("apply_operations: insert_child", () => {
-  it("puts the child back in its parent, position, place and layout", async () => {
-    const { h, card, old, target } = setup();
-    const before = geometry(old);
-    const op = { command: "insert_child", params: { parentId: "3:1", childId: "1:2", index: 0 } };
-    const report = await failure(h, [op, broken]);
-    expect(report.rolledBack).toBe(true);
-    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
-    expect(ids(target)).toEqual(["3:2"]);
-    expect(geometry(old)).toEqual(before);
-    expect(target.height).toBe(10);
+const created = (h: any) => [...h.registry.keys()].filter((k: string) => /^(r|i|Ii):/.test(k));
+
+describe("apply_operations: the three commands only work on nodes the batch created", () => {
+  it.each([
+    ["insert_child on a node that exists", { command: "insert_child", params: { parentId: "3:1", childId: "1:2" } }],
+    ["insert_child on a reference to a setter", { command: "insert_child", params: { parentId: "3:1", childId: "$r.id" } }],
+    ["set_instance_variant on an instance that exists", { command: "set_instance_variant", params: { nodeId: "5:1", properties: { State: "Hover" } } }],
+    ["set_reactions on a node that exists", { command: "set_reactions", params: { nodeId: "1:2", reactions: [] } }],
+  ])("rejects %s before writing, and says to use the single command", async (_label, op) => {
+    const { h, old } = setup();
+    const rename = { ref: "r", command: "rename_node", params: { nodeId: "1:2", name: "Renamed" } };
+    await expect(h.run("apply_operations", { operations: [rename, op] })).rejects.toThrow(/created earlier in the same batch.*single command/s);
+    expect(old.name).toBe("Old");
   });
 
-  it("applies and verifies the move when nothing fails", async () => {
+  it("rejects OVERLAY navigation, which changes the destination", async () => {
+    const { h } = setup();
+    const overlay = { trigger: { type: "ON_CLICK" }, actions: [{ type: "NODE", destinationId: "3:1", navigation: "OVERLAY" }] };
+    await expect(h.run("apply_operations", { operations: [box(), { command: "set_reactions", params: { nodeId: "$box.id", reactions: [overlay] } }] }))
+      .rejects.toThrow(/OVERLAY.*single command/s);
+    expect(created(h)).toEqual([]);
+  });
+});
+
+describe("apply_operations: insert_child", () => {
+  it("moves a created node into an existing parent and verifies the index", async () => {
     const { h, card, target } = setup();
     const result = await h.run("apply_operations", {
-      operations: [{ command: "insert_child", params: { parentId: "3:1", childId: "1:2", index: 1 } }],
+      operations: [box(), { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } }],
     });
-    expect(result.results[0]).toMatchObject({ command: "insert_child", id: "1:2" });
-    expect(ids(target)).toEqual(["3:2", "1:2"]);
-    expect(ids(card)).toEqual(["1:3", "1:4"]);
-  });
-
-  it.each([
-    ["first to last", "1:2", 2],
-    ["last to first", "1:4", 0],
-    ["first to the middle", "1:2", 1],
-  ])("restores the position after moving inside the same parent: %s", async (_label, childId, index) => {
-    const { h, card } = setup();
-    const report = await failure(h, [{ command: "insert_child", params: { parentId: "1:1", childId, index } }, broken]);
-    expect(report.rolledBack).toBe(true);
+    expect(result.results[1]).toMatchObject({ command: "insert_child", id: result.results[0].id });
+    expect(target.children[0].id).toBe(result.results[0].id);
     expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
-    expect(card.children.map((c: any) => c.x)).toEqual([5, 40, 70]);
   });
 
-  it("removes a child created in the same batch and leaves the target as it was", async () => {
+  it("undoes a move into an existing auto layout parent: children, order and size", async () => {
     const { h, card, target } = setup();
-    const report = await failure(h, [
-      { ref: "box", command: "create_rectangle", params: { parentId: "1:1", x: 1, y: 2, width: 10, height: 10 } },
-      { command: "insert_child", params: { parentId: "3:1", childId: "$box.id" } },
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } }, broken]);
+    expect(result.rolledBack).toBe(true);
+    expect(ids(target)).toEqual(["3:2"]);
+    expect(target.height).toBe(10);
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+    expect(created(h)).toEqual([]);
+  });
+
+  it("moves inside the same parent and undoes it", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "1:1", childId: "$box.id", index: 0 } }, broken]);
+    expect(result.rolledBack).toBe(true);
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+  });
+
+  it("lands where it was asked when Figma counts the index before taking the node out", async () => {
+    const { h, card } = setup();
+    const insert = card.insertChild.bind(card);
+    card.insertChild = (i: number, c: any) => {
+      const at = c.parent === card ? card.children.indexOf(c) : -1;
+      insert(at !== -1 && at < i ? i - 1 : i, c);
+    };
+    await h.run("insert_child", { parentId: "1:1", childId: "1:2", index: 2 });
+    expect(ids(card)).toEqual(["1:3", "1:4", "1:2"]);
+  });
+
+  it("fails when the node cannot end at the requested index", async () => {
+    const { h, card } = setup();
+    const insert = card.insertChild.bind(card);
+    card.insertChild = (_i: number, c: any) => insert(0, c);
+    await expect(h.run("insert_child", { parentId: "1:1", childId: "1:4", index: 2 })).rejects.toThrow(/NOT_APPLIED.*index/s);
+  });
+
+  it("moves a created node to a parent on another page and undoes it", async () => {
+    const { h, far } = setup();
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "4:1", childId: "$box.id" } }, broken]);
+    expect(result.rolledBack).toBe(true);
+    expect(ids(far)).toEqual(["4:2"]);
+    expect(created(h)).toEqual([]);
+  });
+
+  it("moves a created node into a created parent", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [
+      { ref: "frame", command: "create_frame", params: { parentId: "1:1", x: 0, y: 0, width: 50, height: 50 } },
+      box(),
+      { command: "insert_child", params: { parentId: "$frame.id", childId: "$box.id" } },
       broken,
     ]);
-    expect(report.rolledBack).toBe(true);
+    expect(result.rolledBack).toBe(true);
     expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
-    expect(ids(target)).toEqual(["3:2"]);
-    expect([...h.registry.keys()].filter((k) => k.startsWith("r:"))).toEqual([]);
-  });
-
-  it("moves a node from another page and sends it back", async () => {
-    const { h, far, faraway, target } = setup();
-    const before = geometry(faraway);
-    const report = await failure(h, [{ command: "insert_child", params: { parentId: "3:1", childId: "4:2" } }, broken]);
-    expect(report.rolledBack).toBe(true);
-    expect(ids(far)).toEqual(["4:2"]);
-    expect(faraway.parent).toBe(far);
-    expect(ids(target)).toEqual(["3:2"]);
-    expect(geometry(faraway)).toEqual(before);
   });
 
   it("undoes the earlier operations when Figma refuses the insertion", async () => {
     const { h, old } = setup();
-    const report = await failure(h, [
+    const result = await report(h, [
       { command: "rename_node", params: { nodeId: "1:2", name: "Renamed" } },
-      { command: "insert_child", params: { parentId: "5:1", childId: "1:2" } },
+      box(),
+      { command: "insert_child", params: { parentId: "5:1", childId: "$box.id" } },
     ]);
-    expect(report).toMatchObject({ failedAt: 1, command: "insert_child", rolledBack: true });
-    expect(report.error).toContain("Cannot add children to an instance");
+    expect(result).toMatchObject({ failedAt: 2, command: "insert_child", rolledBack: true });
+    expect(result.error).toContain("Cannot add children to an instance");
     expect(old.name).toBe("Old");
+    expect(created(h)).toEqual([]);
   });
 
-  it("does not say rolledBack when the child cannot go back", async () => {
-    const { h, card } = setup();
-    card.insertChild = () => { throw new Error("locked parent"); };
-    const report = await failure(h, [{ command: "insert_child", params: { parentId: "3:1", childId: "1:2" } }, broken]);
-    expect(report.rolledBack).toBe(false);
-    expect(report.rollbackErrors.join(" ")).toContain("locked parent");
+  it("does not say rolledBack when the parent does not go back to its children", async () => {
+    const { h, target } = setup();
+    const insert = target.insertChild.bind(target);
+    target.insertChild = (i: number, c: any) => {
+      insert(i, c);
+      target.appendChild(h.mk("x:1", "RECTANGLE", { width: 1, height: 1 }));
+    };
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } }, broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("3:1 children: expected [3:2], found [3:2, x:1]");
   });
 
-  it("does not say rolledBack when the position cannot be recovered", async () => {
-    const { h, card } = setup();
-    const insert = card.insertChild.bind(card);
-    card.insertChild = (_i: number, c: any) => insert(card.children.length, c);
-    const report = await failure(h, [{ command: "insert_child", params: { parentId: "3:1", childId: "1:2" } }, broken]);
-    expect(report.rolledBack).toBe(false);
-    expect(report.rollbackErrors.join(" ")).toContain("not back in 1:1 at position 0");
+  it("does not say rolledBack when the parent size does not come back", async () => {
+    const { h, target } = setup();
+    const size = { value: 100 };
+    Object.defineProperty(target, "width", { get: () => size.value, set() {}, enumerable: true, configurable: true });
+    const insert = target.insertChild.bind(target);
+    target.insertChild = (i: number, c: any) => { insert(i, c); size.value = 140; };
+    const result = await report(h, [box(), { command: "insert_child", params: { parentId: "3:1", childId: "$box.id", index: 0 } }, broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("3:1 size: expected [100,10], found [140,10]");
   });
 });
 
 describe("apply_operations: set_instance_variant", () => {
-  const hand = (inst: any) => {
-    inst.setProperties({ "Label#1:0": "Custom" });
-    inst.children[0].characters = "Custom label";
-    inst.children[1].visible = false;
-  };
-
-  it("goes back to the earlier variant and keeps the hand-made changes", async () => {
-    const { h, buildInstance, card } = setup();
-    const inst = buildInstance("i:1", "Default");
-    card.appendChild(inst);
-    hand(inst);
-    const report = await failure(h, [
-      { command: "set_instance_variant", params: { nodeId: "i:1", properties: { State: "Hover" } } },
-      broken,
-    ]);
-    expect(report.rolledBack).toBe(true);
-    expect(inst.componentProperties.State.value).toBe("Default");
-    expect(inst.componentId).toBe("c:1");
-    expect(inst.componentProperties["Label#1:0"].value).toBe("Custom");
-    expect(inst.children.map((c: any) => c.id)).toEqual(["Ii:1;1:1:label", "Ii:1;1:1:icon"]);
-    expect(inst.children[0].characters).toBe("Custom label");
-    expect(inst.children[1].visible).toBe(false);
-  });
-
-  it("applies the variant when nothing fails", async () => {
-    const { h, buildInstance, card } = setup();
-    const inst = buildInstance("i:1", "Default");
-    card.appendChild(inst);
+  it("changes the variant of an instance created in the batch", async () => {
+    const { h } = setup();
     const result = await h.run("apply_operations", {
-      operations: [{ command: "set_instance_variant", params: { nodeId: "i:1", properties: { State: "Hover" } } }],
+      operations: [instance(), { command: "set_instance_variant", params: { nodeId: "$btn.id", properties: { State: "Hover" } } }],
     });
-    expect(result.ok).toBe(true);
-    expect(inst.componentProperties.State.value).toBe("Hover");
+    const created = h.registry.get(result.results[0].id) as any;
+    expect(created.componentProperties.State.value).toBe("Hover");
   });
 
-  it("rejects an unknown variant and undoes the earlier operations", async () => {
-    const { h, buildInstance, card } = setup();
-    const inst = buildInstance("i:1", "Default");
-    card.appendChild(inst);
-    const report = await failure(h, [
-      { command: "rename_node", params: { nodeId: "i:1", name: "Renamed" } },
-      { command: "set_instance_variant", params: { nodeId: "i:1", properties: { State: "Nope" } } },
-    ]);
-    expect(report).toMatchObject({ failedAt: 1, rolledBack: true });
-    expect(inst.name).toBe("Button");
-  });
-
-  it("does not say rolledBack when a hand-made change cannot be restored", async () => {
-    const { h, buildInstance, card } = setup();
-    const inst = buildInstance("i:1", "Default");
-    card.appendChild(inst);
-    hand(inst);
-    inst.lockIcon = true;
-    const report = await failure(h, [
-      { command: "set_instance_variant", params: { nodeId: "i:1", properties: { State: "Hover" } } },
-      broken,
-    ]);
-    expect(report.rolledBack).toBe(false);
-    expect(report.rollbackErrors.join(" ")).toContain("icon is locked");
-  });
-
-  it("does not say rolledBack when the main component does not come back", async () => {
-    const { h, buildInstance, card } = setup();
-    const inst = buildInstance("i:1", "Default");
-    card.appendChild(inst);
-    const original = inst.setProperties;
-    let calls = 0;
-    inst.setProperties = (p: any) => { if (++calls === 1) original(p); };
-    const report = await failure(h, [
-      { command: "set_instance_variant", params: { nodeId: "i:1", properties: { State: "Hover" } } },
-      broken,
-    ]);
-    expect(report.rolledBack).toBe(false);
-  });
-
-  it("takes the instance from an earlier operation", async () => {
+  it("removes the instance when a later operation fails", async () => {
     const { h, card } = setup();
-    const report = await failure(h, [
-      { ref: "btn", command: "create_component_instance", params: { componentKey: "kA", parentId: "1:1", x: 1, y: 2 } },
-      { command: "set_instance_variant", params: { nodeId: "$btn.id", properties: { State: "Hover" } } },
-      broken,
-    ]);
-    expect(report.rolledBack).toBe(true);
+    const result = await report(h, [instance(), { command: "set_instance_variant", params: { nodeId: "$btn.id", properties: { State: "Hover" } } }, broken]);
+    expect(result.rolledBack).toBe(true);
     expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+    expect(created(h)).toEqual([]);
+  });
+
+  it("removes the instance when the variant does not exist", async () => {
+    const { h } = setup();
+    const result = await report(h, [instance(), { command: "set_instance_variant", params: { nodeId: "$btn.id", properties: { State: "Nope" } } }]);
+    expect(result).toMatchObject({ failedAt: 1, rolledBack: true });
+    expect(created(h)).toEqual([]);
   });
 });
 
 describe("apply_operations: set_reactions", () => {
-  const click = (destinationId: string, extra: any = {}) => ({
-    trigger: { type: "ON_CLICK" },
-    actions: [{ type: "NODE", destinationId, navigation: "NAVIGATE", ...extra }],
-  });
-  const withReactions = (node: any) => {
-    node.reactions = [];
-    node.setReactionsAsync = async (reactions: any[]) => {
-      if (JSON.stringify(reactions).includes("bad")) throw new Error("bad destination");
-      node.reactions = JSON.parse(JSON.stringify(reactions));
+  const click = (destinationId: string) => ({ trigger: { type: "ON_CLICK" }, actions: [{ type: "NODE", destinationId, navigation: "NAVIGATE" }] });
+  const prepare = () => {
+    const s = setup();
+    const compA = s.h.registry.get("c:1") as any;
+    const create = compA.createInstance;
+    compA.createInstance = () => {
+      const node = create();
+      node.reactions = [];
+      node.setReactionsAsync = async (reactions: any[]) => { node.reactions = JSON.parse(JSON.stringify(reactions)); };
+      return node;
     };
+    return s;
   };
 
-  it("leaves no reactions when there were none", async () => {
-    const { h, old } = setup();
-    withReactions(old);
-    const report = await failure(h, [{ command: "set_reactions", params: { nodeId: "1:2", reactions: [click("3:1")] } }, broken]);
-    expect(report.rolledBack).toBe(true);
-    expect(old.reactions).toEqual([]);
-  });
-
-  it("brings back the earlier reactions complete, and the overlay settings it changed", async () => {
-    const { h, old, target } = setup();
-    withReactions(old);
-    await old.setReactionsAsync([click("3:2", { transition: { type: "DISSOLVE", easing: { type: "EASE_IN" }, duration: 0.5 } })]);
-    const before = JSON.parse(JSON.stringify(old.reactions));
-    target.overlayPositionType = "TOP_LEFT";
-    target.overlayBackgroundInteraction = "NONE";
-    const report = await failure(h, [
-      { command: "set_reactions", params: { nodeId: "1:2", reactions: [click("3:1", { navigation: "OVERLAY" }), click("3:2")] } },
-      broken,
-    ]);
-    expect(report.rolledBack).toBe(true);
-    expect(old.reactions).toEqual(before);
-    expect(target.overlayPositionType).toBe("TOP_LEFT");
-    expect(target.overlayBackgroundInteraction).toBe("NONE");
-  });
-
-  it("applies and verifies when nothing fails, with a destination from the batch", async () => {
-    const { h, old } = setup();
-    withReactions(old);
+  it("sets reactions on a created node, pointing at a node that exists", async () => {
+    const { h } = prepare();
     const result = await h.run("apply_operations", {
-      operations: [
-        { ref: "box", command: "create_rectangle", params: { parentId: "1:1", x: 0, y: 0, width: 5, height: 5 } },
-        { command: "set_reactions", params: { nodeId: "1:2", reactions: [click("$box.id")] } },
-      ],
+      operations: [instance(), { command: "set_reactions", params: { nodeId: "$btn.id", reactions: [click("3:2")] } }],
     });
-    expect(result.ok).toBe(true);
-    expect(old.reactions[0].actions[0].destinationId).toBe(result.results[0].id);
+    const node = h.registry.get(result.results[0].id) as any;
+    expect(node.reactions[0].actions[0].destinationId).toBe("3:2");
   });
 
-  it("does not say rolledBack when the reactions cannot be set back", async () => {
-    const { h, old } = setup();
-    withReactions(old);
-    await old.setReactionsAsync([click("3:2")]);
-    const set = old.setReactionsAsync;
-    let calls = 0;
-    old.setReactionsAsync = async (r: any[]) => { if (++calls === 1) return set(r); throw new Error("read only"); };
-    const report = await failure(h, [{ command: "set_reactions", params: { nodeId: "1:2", reactions: [click("3:1")] } }, broken]);
-    expect(report.rolledBack).toBe(false);
-    expect(report.rollbackErrors.join(" ")).toContain("read only");
+  it("removes the node when a later operation fails", async () => {
+    const { h } = prepare();
+    const result = await report(h, [instance(), { command: "set_reactions", params: { nodeId: "$btn.id", reactions: [click("3:2")] } }, broken]);
+    expect(result.rolledBack).toBe(true);
+    expect(created(h)).toEqual([]);
+  });
+
+  it("does not take a destination that Figma left empty as applied", async () => {
+    const { h } = prepare();
+    const compA = h.registry.get("c:1") as any;
+    const create = compA.createInstance;
+    compA.createInstance = () => {
+      const node = create();
+      node.setReactionsAsync = async (reactions: any[]) => {
+        node.reactions = JSON.parse(JSON.stringify(reactions));
+        node.reactions[0].actions[0].destinationId = null;
+      };
+      return node;
+    };
+    const result = await report(h, [instance(), { command: "set_reactions", params: { nodeId: "$btn.id", reactions: [click("3:2")] } }]);
+    expect(result.error).toContain("NOT_APPLIED");
+    expect(result.error).toContain("destinationId");
+    expect(result.rolledBack).toBe(true);
   });
 });
 
 describe("apply_operations: replacing a hand-made piece with a component", () => {
-  const replace = () => [
-    { ref: "btn", command: "create_component_instance", params: { componentKey: "kA", parentId: "1:1", x: 5, y: 6 } },
+  const replace = (withDelete = true) => [
+    instance(),
     { command: "insert_child", params: { parentId: "3:1", childId: "$btn.id", index: 0 } },
     { command: "set_instance_variant", params: { nodeId: "$btn.id", properties: { State: "Hover" } } },
     { command: "set_reactions", params: { nodeId: "$btn.id", reactions: [{ trigger: { type: "ON_CLICK" }, actions: [{ type: "NODE", destinationId: "3:2", navigation: "NAVIGATE" }] }] } },
-    { command: "delete_node", params: { nodeId: "1:2" } },
+    ...(withDelete ? [{ command: "delete_node", params: { nodeId: "1:2" } }] : []),
   ];
   const prepare = () => {
     const s = setup();
-    const original = s.buildInstance;
-    void original;
-    const proto = (node: any) => {
+    const compA = s.h.registry.get("c:1") as any;
+    const create = compA.createInstance;
+    compA.createInstance = () => {
+      const node = create();
       node.reactions = [];
       node.setReactionsAsync = async (reactions: any[]) => {
         if (JSON.stringify(reactions).includes('"bad"')) throw new Error("bad destination");
         node.reactions = JSON.parse(JSON.stringify(reactions));
       };
+      return node;
     };
-    const compA = s.h.registry.get("c:1") as any;
-    const create = compA.createInstance;
-    compA.createInstance = () => { const inst = create(); proto(inst); return inst; };
     return s;
   };
   const untouched = (s: any) => {
     expect(ids(s.card)).toEqual(["1:2", "1:3", "1:4"]);
     expect(ids(s.target)).toEqual(["3:2"]);
-    expect([...s.h.registry.keys()].filter((k: string) => k.startsWith("i:") || k.startsWith("Ii:"))).toEqual([]);
-    expect(geometry(s.old)).toEqual([5, 6, 20, 10, "INHERIT", 0]);
+    expect(s.target.height).toBe(10);
+    expect(created(s.h)).toEqual([]);
+    expect(s.old.x).toBe(5);
   };
 
   it("does the whole replacement", async () => {
     const s = prepare();
     const result = await s.h.run("apply_operations", { operations: replace(), allowDestructive: true });
-    expect(result.ok).toBe(true);
-    const instance = s.h.registry.get(result.results[0].id) as any;
-    expect(instance.parent).toBe(s.target);
-    expect(s.target.children.indexOf(instance)).toBe(0);
-    expect(instance.componentProperties.State.value).toBe("Hover");
-    expect(instance.reactions).toHaveLength(1);
+    const node = s.h.registry.get(result.results[0].id) as any;
+    expect(node.parent).toBe(s.target);
+    expect(s.target.children.indexOf(node)).toBe(0);
+    expect(node.componentProperties.State.value).toBe("Hover");
+    expect(node.reactions).toHaveLength(1);
     expect(s.h.registry.has("1:2")).toBe(false);
   });
 
@@ -414,23 +378,48 @@ describe("apply_operations: replacing a hand-made piece with a component", () =>
     ["the insertion", (ops: any[]) => { ops[1].params.parentId = "5:1"; }, 1],
     ["the variant", (ops: any[]) => { ops[2].params.properties = { State: "Nope" }; }, 2],
     ["the reactions", (ops: any[]) => { ops[3].params.reactions[0].actions[0].destinationId = "bad"; }, 3],
-    ["the deletion", (ops: any[]) => { ops[4].params.nodeId = "1:99"; }, 4],
+    ["the deletion", () => {}, 4],
   ])("leaves everything as it was when %s fails", async (_label, breakIt, step) => {
     const s = prepare();
     const operations = replace();
     breakIt(operations);
-    if (step === 4) {
-      const old = s.h.registry.get("1:2") as any;
-      old.remove = () => { throw new Error("cannot delete"); };
-      operations[4].params.nodeId = "1:2";
-    }
-    let report: any;
-    try {
-      await s.h.run("apply_operations", { operations, allowDestructive: true });
-    } catch (e: any) {
-      report = e.message.startsWith("OPERATIONS_FAILED") ? JSON.parse(e.message.slice(e.message.indexOf("{"))) : { message: e.message };
-    }
-    expect(report).toMatchObject({ failedAt: step, rolledBack: true });
+    if (step === 4) (s.h.registry.get("1:2") as any).remove = () => { throw new Error("cannot delete"); };
+    const result = await report(s.h, operations);
+    expect(result).toMatchObject({ failedAt: step, rolledBack: true });
     untouched(s);
+  });
+
+  it("rejects, and undoes, a deletion that would take what the batch created", async () => {
+    const s = prepare();
+    const operations = [
+      { ref: "box", command: "create_rectangle", params: { parentId: "1:1", x: 0, y: 0, width: 5, height: 5 } },
+      { command: "delete_node", params: { nodeId: "1:1" } },
+    ];
+    const result = await report(s.h, operations);
+    expect(result).toMatchObject({ failedAt: 1, rolledBack: true });
+    expect(result.error).toContain("separate batch");
+    expect(s.h.registry.has("1:1")).toBe(true);
+    expect(created(s.h)).toEqual([]);
+  });
+
+  it("rejects, and undoes, a deletion of the container a node was moved into", async () => {
+    const s = prepare();
+    const operations = [
+      box(),
+      { command: "insert_child", params: { parentId: "3:1", childId: "$box.id" } },
+      { command: "delete_node", params: { nodeId: "3:1" } },
+    ];
+    const result = await report(s.h, operations);
+    expect(result).toMatchObject({ failedAt: 2, rolledBack: true });
+    expect(s.h.registry.has("3:1")).toBe(true);
+    untouched(s);
+  });
+
+  it("says what was lost when a second deletion fails after the first one", async () => {
+    const s = prepare();
+    (s.h.registry.get("1:3") as any).remove = () => { throw new Error("cannot delete"); };
+    const operations = [...replace(false), { command: "delete_node", params: { nodeId: "1:2" } }, { command: "delete_node", params: { nodeId: "1:3" } }];
+    const result = await report(s.h, operations);
+    expect(result).toMatchObject({ failedAt: 5, rolledBack: false, deletedNotRestorable: ["1:2"] });
   });
 });
