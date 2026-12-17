@@ -41,6 +41,21 @@ describe("effect tools with variables", () => {
     expect(res.content[0].text).toContain("Bound: effects.0.color → color/shadow");
   });
 
+  it.each(Object.keys(calls) as (keyof typeof calls)[])("%s does not strip what the reads return", (name) => {
+    const read = {
+      type: "LAYER_BLUR", blurType: "PROGRESSIVE", radius: 4, startRadius: 0, startOffset: { x: 0, y: 0 }, endOffset: { x: 0, y: 1 },
+      boundVariables: { radius: { type: "VARIABLE_ALIAS", id: "V:1", name: "size/blur" } },
+    };
+    expect(tools[name].schema.parse({ ...calls[name], effects: [read] }).effects[0]).toEqual(read);
+  });
+
+  it.each(["set_effects", "update_effect_style"] as const)("%s reports what it unbound and detached", async (name) => {
+    send.mockResolvedValue({ name: "N", unbound: [{ index: 0, field: "color", variableName: "color/shadow" }], detachedStyleId: "S:9" });
+    const res = await tools[name].handler(calls[name]);
+    expect(res.content[0].text).toContain("effects.0.color was color/shadow");
+    expect(res.content[0].text).toContain("Detached from effect style S:9");
+  });
+
   it("rejects a field that cannot be bound", () => {
     const parsed = tools.update_effect_style.schema.safeParse({ styleId: "S:1", effects: [{ type: "DROP_SHADOW", variables: { blur: "x" } }] });
     expect(parsed.success).toBe(false);

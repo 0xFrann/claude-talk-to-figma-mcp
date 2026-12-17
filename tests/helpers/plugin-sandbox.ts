@@ -91,9 +91,15 @@ export class FakeEffectStyle {
   name = "";
   key: string;
   remote = false;
-  effects: any[] = [];
+  private effectList: any[] = [];
   constructor(public id: string, private registry: FakeEffectStyle[]) {
     this.key = `key-${id}`;
+  }
+  get effects() {
+    return structuredClone(this.effectList);
+  }
+  set effects(value: any[]) {
+    this.effectList = structuredClone(value);
   }
   remove() {
     this.registry.splice(this.registry.indexOf(this), 1);
@@ -108,11 +114,13 @@ export class FakeNode {
   strokes: any[] = [];
   effectStyleId = "";
   private effectList: any[] = [];
+  findStyle: (id: string) => FakeEffectStyle | undefined = () => undefined;
   get effects() {
-    return this.effectList;
+    const style = this.findStyle(this.effectStyleId);
+    return style ? style.effects : structuredClone(this.effectList);
   }
   set effects(value: any[]) {
-    this.effectList = value;
+    this.effectList = structuredClone(value);
     this.effectStyleId = "";
   }
   async setEffectStyleIdAsync(id: string) {
@@ -266,6 +274,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
 
   function addNode(id: string, type = "FRAME") {
     nodes[id] = new FakeNode(id, type);
+    nodes[id].findStyle = (styleId) => effectStyles.find((s) => s.id === styleId);
     return nodes[id];
   }
 

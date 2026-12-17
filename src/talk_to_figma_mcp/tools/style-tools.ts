@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/applied";
 import { textStyleBindingsSchema } from "./variable-tools";
 import { coerceJson } from "../utils/schema-helpers";
-import { effectVariablesSchema, collectionNameSchema, describeBindings } from "../utils/effect-bindings";
+import { effectVariablesSchema, collectionNameSchema, describeEffectWrite, boundVariablesSchema, blurShape } from "../utils/effect-bindings";
 
 const styleEffectsSchema = coerceJson(
   z.array(
@@ -31,6 +31,8 @@ const styleEffectsSchema = coerceJson(
       blendMode: z.string().optional().describe("Blend mode (e.g., 'NORMAL', 'MULTIPLY')"),
       showShadowBehindNode: z.boolean().optional().describe("Drop shadows: show behind transparent areas"),
       variables: effectVariablesSchema,
+      boundVariables: boundVariablesSchema,
+      ...blurShape,
     })
   )
 ).describe("Array of effects to apply and store in the style");
@@ -224,7 +226,7 @@ export function registerStyleTools(server: McpServer): void {
           content: [
             {
               type: "text",
-              text: `✅ Created effect style "${typedResult.name}" with ${typedResult.effectCount} effect(s)\nID: ${typedResult.id}\nKey: ${typedResult.key}${describeBindings(result)}`,
+              text: `✅ Created effect style "${typedResult.name}" with ${typedResult.effectCount} effect(s)\nID: ${typedResult.id}\nKey: ${typedResult.key}${describeEffectWrite(result)}`,
             },
           ],
         };
@@ -244,7 +246,7 @@ export function registerStyleTools(server: McpServer): void {
 
   server.tool(
     "update_effect_style",
-    "Replace the effects of an existing local effect style by its id. The id stays, so nodes using the style follow. The list replaces every effect: repeat `variables` for every value that must stay bound (get_styles returns the current effects and their boundVariables). Nothing is changed if one value fails.",
+    "Replace the effects of an existing local effect style by its id. The id stays, so nodes using the style follow. The list replaces every effect: take the current ones from get_styles, edit, and send them back with their boundVariables; the answer lists what got unbound. Nothing is changed if one value fails.",
     {
       styleId: z.string().describe("Style id, e.g. 'S:abc…,'"),
       effects: styleEffectsSchema,
@@ -254,7 +256,7 @@ export function registerStyleTools(server: McpServer): void {
       try {
         const result = await sendCommandToFigma("update_effect_style", { styleId, effects, collectionName });
         const r = result as { id: string; name: string; effectCount: number };
-        return { content: [{ type: "text", text: `Updated effect style "${r.name}" (${r.id}) with ${r.effectCount} effect(s)${describeBindings(result)}` }] };
+        return { content: [{ type: "text", text: `Updated effect style "${r.name}" (${r.id}) with ${r.effectCount} effect(s)${describeEffectWrite(result)}` }] };
       } catch (error) {
         return { content: [{ type: "text", text: `Error updating effect style: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
       }

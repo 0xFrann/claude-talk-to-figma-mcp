@@ -90,6 +90,119 @@ describe("plugin: effect values bound to variables", () => {
     await expect(sb.run("update_effect_style", { styleId: remote.id, effects: [] })).rejects.toThrow("comes from a library");
   });
 
+  it("says which style set_effects detached the node from, also in a batch", async () => {
+    const { sb, node } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({})] });
+    await node.setEffectStyleIdAsync(style.id);
+    const res = await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({})] });
+    expect(res.detachedStyleId).toBe(style.id);
+    expect((await sb.run("set_effects", { nodeId: "1:1", effects: [] })).detachedStyleId).toBeUndefined();
+    await node.setEffectStyleIdAsync(style.id);
+    const batch = await sb.run("apply_operations", { operations: [{ command: "set_effects", params: { nodeId: "1:1", effects: [] } }] });
+    expect(batch.results[0].detachedStyleId).toBe(style.id);
+  });
+
+  it("nodes follow a style that is edited", async () => {
+    const { sb, color, node } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({})] });
+    await node.setEffectStyleIdAsync(style.id);
+    await sb.run("update_effect_style", { styleId: style.id, effects: [shadow({ color: color.id })] });
+    expect(node.effectStyleId).toBe(style.id);
+    expect(node.effects[0].boundVariables.color.id).toBe(color.id);
+  });
+
+  it.each(["set_effects", "update_effect_style"])("%s keeps the bindings that are read and sent back", async (command) => {
+    const { sb, color, size } = setup();
+    const effects = [shadow({ color: color.id, radius: size.id }), shadow({ offsetX: size.id })];
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects });
+    const target = command === "set_effects" ? { nodeId: "1:1" } : { styleId: style.id };
+    if (command === "set_effects") await sb.run(command, { ...target, effects });
+    const read = async () =>
+      command === "set_effects" ? (await sb.run("get_node_info", { nodeId: "1:1" })).effects : (await sb.run("get_styles")).effects[0].effects;
+    const current = await read();
+    current[0].spread = 3;
+    const res = await sb.run(command, { ...target, effects: current });
+    expect(res.unbound).toEqual([]);
+    expect(res.bindings).toHaveLength(3);
+
+    const edited = await read();
+    edited[0].radius = 2;
+    const replaced = await sb.run(command, { ...target, effects: edited });
+    expect(replaced.unbound).toEqual([{ index: 0, field: "radius", variableId: size.id, variableName: "size/blur" }]);
+    const after = await read();
+    expect(after[0].radius).toBe(2);
+    expect(Object.keys(after[0].boundVariables)).toEqual(["color"]);
+    expect(after[1].boundVariables.offsetX.id).toBe(size.id);
+
+    after[1].variables = { offsetX: null };
+    const released = await sb.run(command, { ...target, effects: after });
+    expect(released.unbound.map((u: any) => u.field)).toEqual(["offsetX"]);
+    const plain = await sb.run(command, { ...target, effects: [shadow({})] });
+    expect(plain.unbound).toEqual([{ index: 0, field: "color", variableId: color.id, variableName: "color/shadow" }]);
+  });
+
+  it("removes a style that fails after it was created", async () => {
+    const { sb } = setup();
+    const create = sb.figma.createEffectStyle;
+    sb.figma.createEffectStyle = () => {
+      const style = create();
+      Object.defineProperty(style, "name", { get: () => "", set: () => { throw new Error("bad name"); } });
+      return style;
+    };
+    await expect(sb.run("create_effect_style", { name: "X", effects: [] })).rejects.toThrow("bad name");
+    await expect(sb.run("create_effect_style", { effects: [] })).rejects.toThrow("Missing name parameter");
+    const batch = { operations: [{ command: "create_effect_style", params: { name: "X", effects: [] } }] };
+    await expect(sb.run("apply_operations", batch)).rejects.toThrow('"rolledBack":true');
+    expect(sb.effectStyles).toHaveLength(0);
+
+    sb.figma.createEffectStyle = () => {
+      const style = create();
+      Object.defineProperty(style, "name", { get: () => "", set: () => {} });
+      style.remove = () => { throw new Error("locked"); };
+      return style;
+    };
+    await expect(sb.run("apply_operations", batch)).rejects.toThrow('"rolledBack":false');
+  });
+
+  it("keeps a progressive blur or refuses to flatten it unasked", async () => {
+    const { sb, node } = setup();
+    const blur = { type: "LAYER_BLUR", blurType: "PROGRESSIVE", radius: 8, startRadius: 0, startOffset: { x: 0, y: 0 }, endOffset: { x: 0, y: 1 } };
+    node.effects = [blur];
+    await expect(sb.run("set_effects", { nodeId: "1:1", effects: [{ type: "LAYER_BLUR", radius: 4 }] })).rejects.toThrow("current blur is progressive");
+    await sb.run("set_effects", { nodeId: "1:1", effects: [{ ...blur, radius: 4 }] });
+    expect(node.effects[0]).toMatchObject({ ...blur, radius: 4 });
+    await sb.run("set_effects", { nodeId: "1:1", effects: [{ type: "LAYER_BLUR", blurType: "NORMAL", radius: 4 }] });
+    expect(node.effects[0].blurType).toBe("NORMAL");
+  });
+
+  it("caps the effects get_styles returns and says so", async () => {
+    const { sb } = setup();
+    for (let i = 0; i < 101; i++) await sb.run("create_effect_style", { name: `S${i}`, effects: [] });
+    const all = await sb.run("get_styles");
+    expect(all.truncated).toBe(true);
+    expect(all.effects).toHaveLength(101);
+    expect(all.effects[100].effects).toBeUndefined();
+    const one = await sb.run("get_styles", { effectStyleIds: [all.effects[100].id] });
+    expect(one.truncated).toBeUndefined();
+    expect(one.effects[100].effects).toEqual([]);
+  });
+
+  it("rolls back to the variables that were bound before", async () => {
+    const { sb, color, size, node } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({ color: color.id })] });
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ radius: size.id })] });
+    const nodeBefore = node.effects;
+    const styleBefore = sb.effectStyles[0].effects;
+    const operations = [
+      { command: "set_effects", params: { nodeId: "1:1", effects: [shadow({})] } },
+      { command: "update_effect_style", params: { styleId: style.id, effects: [shadow({})] } },
+      { command: "set_effects", params: { nodeId: "1:1", effects: [shadow({ color: size.id })] } },
+    ];
+    await expect(sb.run("apply_operations", { operations })).rejects.toThrow('"rolledBack":true');
+    expect(node.effects).toEqual(nodeBefore);
+    expect(sb.effectStyles[0].effects).toEqual(styleBefore);
+  });
+
   it("works in apply_operations with references to a new variable, and rolls back", async () => {
     const { sb, color, node } = setup();
     node.effects = [{ type: "LAYER_BLUR", radius: 3 }];

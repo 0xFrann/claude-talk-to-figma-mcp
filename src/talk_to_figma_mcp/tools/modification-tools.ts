@@ -4,7 +4,7 @@ import { sendCommandToFigma } from "../utils/applied";
 import { applyColorDefaults, applyDefault, FIGMA_DEFAULTS } from "../utils/defaults";
 import { Color } from "../types/color";
 import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
-import { effectVariablesSchema, collectionNameSchema, describeBindings } from "../utils/effect-bindings";
+import { effectVariablesSchema, collectionNameSchema, describeEffectWrite, boundVariablesSchema, blurShape } from "../utils/effect-bindings";
 
 /**
  * Register modification tools to the MCP server
@@ -432,7 +432,7 @@ export function registerModificationTools(server: McpServer): void {
   // Set Effects Tool
   server.tool(
     "set_effects",
-    "Set the visual effects of a node in Figma. The list replaces the node's effects (and detaches its effect style), so repeat `variables` for every value that must stay bound. Shadow and blur values can be bound to variables; nothing is changed if one of them fails. Read bindings back with get_node_info (effects[].boundVariables).",
+    "Set the visual effects of a node in Figma. The list replaces the node's effects (and detaches its effect style), so send back `boundVariables` (or `variables`) for every value that must stay bound; the answer lists what got unbound and the detached style. Shadow and blur values can be bound to variables; nothing is changed if one of them fails. Read bindings back with get_node_info (effects[].boundVariables).",
     {
       nodeId: z.string().describe("The ID of the node to modify"),
       effects: coerceJson(z.array(
@@ -453,7 +453,9 @@ export function registerModificationTools(server: McpServer): void {
           visible: z.boolean().optional().describe("Whether the effect is visible"),
           blendMode: z.string().optional().describe("Blend mode"),
           showShadowBehindNode: z.boolean().optional().describe("Drop shadows: show behind transparent areas"),
-          variables: effectVariablesSchema
+          variables: effectVariablesSchema,
+          boundVariables: boundVariablesSchema,
+          ...blurShape
         })
       )).describe("Array of effects to apply"),
       collectionName: collectionNameSchema
@@ -472,7 +474,7 @@ export function registerModificationTools(server: McpServer): void {
           content: [
             {
               type: "text",
-              text: `Successfully applied ${effects.length} effect(s) to node "${typedResult.name}"${describeBindings(result)}`
+              text: `Successfully applied ${effects.length} effect(s) to node "${typedResult.name}"${describeEffectWrite(result)}`
             }
           ]
         };
