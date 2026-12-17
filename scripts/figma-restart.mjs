@@ -765,16 +765,20 @@ function fileChangeMoment(head, to) {
   }
 }
 
-async function reloadedPlugins(pending, prior) {
-  const until = Date.now() + Math.min(PING_TIMEOUT_S, 10) * 1000;
+async function reloadedPlugins(pending, prior, waitForChange) {
   const changed = [];
   const mid = {};
   for (const ch of Object.keys(pending.snapshot || {})) {
+    const answerBy = Date.now() + Math.min(PING_TIMEOUT_S, 10) * 1000;
+    const changeBy = Date.now() + (waitForChange ? RELOAD_WAIT_S * 1000 : 0);
     let result = null;
-    do {
+    for (;;) {
       ({ result } = await pingPlugin(ch));
-      if (!result) await sleep(500);
-    } while (!result && Date.now() < until);
+      if (result && result.startedAt !== pending.snapshot[ch]) break;
+      if (result && Date.now() >= changeBy) break;
+      if (!result && Date.now() >= answerBy) break;
+      await sleep(500);
+    }
     if (result && result.startedAt === pending.snapshot[ch]) continue;
     changed.push(ch);
     if (result) mid[ch] = result.startedAt;
@@ -898,12 +902,14 @@ async function deploy(state, proc) {
   });
   writeDeployState({ deployed: from, pending });
 
+  let waitedForReload = false;
   try {
     const since = fileChangeMoment(head, to);
     moveTo(to, pieces.install, "forward");
     await checkMcpStarts();
     if (needsQuiet) {
       await settleQuiet(watch, 0);
+      waitedForReload = autoReload;
       const result = await restartPieces({
         relay: restarts.relay,
         reopen: restarts.plugin ? before.answering : [],
@@ -919,7 +925,7 @@ async function deploy(state, proc) {
       if (!result.ok) throw new Error(`the plugin did not answer ping after the restart${result.reason ? `: ${result.reason}` : ""}`);
     }
   } catch (e) {
-    if (restarts.plugin) await reloadedPlugins(pending, priorPlugins);
+    if (restarts.plugin) await reloadedPlugins(pending, priorPlugins, autoReload && !waitedForReload);
     if (e instanceof Refused) {
       if (!pending.restarted.relay && !pending.restarted.plugins.length) {
         log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back; no plugin or relay had restarted.`);
