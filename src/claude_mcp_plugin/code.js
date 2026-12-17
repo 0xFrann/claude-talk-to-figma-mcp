@@ -901,6 +901,308 @@ async function findNodes(params) {
   }
 }
 
+const DESIGN_DEFAULT_DEPTH = 8;
+const DESIGN_NODE_BUDGET = 500;
+const DESIGN_BYTE_BUDGET = 48 * 1024;
+const DESIGN_MAX_ASSET_BYTES = 8 * 1024;
+const DESIGN_MAX_TEXT = 2000;
+const DESIGN_MAX_WARNINGS = 20;
+const DESIGN_MAX_ASSETS = 30;
+const DESIGN_VECTOR_TYPES = ["VECTOR", "BOOLEAN_OPERATION", "STAR", "LINE", "ELLIPSE", "POLYGON"];
+const DESIGN_FIELD_CSS = {
+  itemSpacing: "gap",
+  counterAxisSpacing: "row-gap",
+  paddingTop: "padding-top",
+  paddingBottom: "padding-bottom",
+  paddingLeft: "padding-left",
+  paddingRight: "padding-right",
+  topLeftRadius: "border-top-left-radius",
+  topRightRadius: "border-top-right-radius",
+  bottomLeftRadius: "border-bottom-left-radius",
+  bottomRightRadius: "border-bottom-right-radius",
+  cornerRadius: "border-radius",
+  width: "width",
+  height: "height",
+  minWidth: "min-width",
+  maxWidth: "max-width",
+  minHeight: "min-height",
+  maxHeight: "max-height",
+  strokeWeight: "border-width",
+  strokeTopWeight: "border-top-width",
+  strokeBottomWeight: "border-bottom-width",
+  strokeLeftWeight: "border-left-width",
+  strokeRightWeight: "border-right-width",
+  gridRowGap: "row-gap",
+  gridColumnGap: "column-gap",
+  paragraphSpacing: "paragraph-spacing",
+  fontStyle: "font-style",
+  opacity: "opacity",
+  fontSize: "font-size",
+  fontFamily: "font-family",
+  fontWeight: "font-weight",
+  lineHeight: "line-height",
+  letterSpacing: "letter-spacing"
+};
+
+function hexByte(channel) {
+  const hex = Math.round(channel * 255).toString(16);
+  return hex.length === 1 ? "0" + hex : hex;
+}
+
+function cssLiteral(value, field) {
+  if (value && typeof value === "object" && "r" in value) {
+    const alpha = value.a !== undefined && value.a < 1 ? hexByte(value.a) : "";
+    return "#" + hexByte(value.r) + hexByte(value.g) + hexByte(value.b) + alpha;
+  }
+  if (typeof value === "number") {
+    if (field === "opacity") return String(value / 100);
+    if (field === "fontWeight") return String(value);
+    return Math.round(value * 100) / 100 + "px";
+  }
+  return String(value);
+}
+
+async function resolveLiteral(variable, seen) {
+  const collection = await figma.variables.getVariableCollectionByIdAsync(variable.variableCollectionId);
+  const value = variable.valuesByMode[collection.defaultModeId];
+  if (value && value.type === "VARIABLE_ALIAS") {
+    if (seen.indexOf(value.id) !== -1) return undefined;
+    const target = await figma.variables.getVariableByIdAsync(value.id);
+    return target ? resolveLiteral(target, seen.concat(value.id)) : undefined;
+  }
+  return value;
+}
+
+async function tokenFor(id, field, node, context) {
+  const variable = await figma.variables.getVariableByIdAsync(id);
+  if (!variable) return null;
+  const literal = typeof variable.resolveForConsumer === "function"
+    ? variable.resolveForConsumer(node).value
+    : await resolveLiteral(variable, [id]);
+  const fallback = literal === undefined ? "" : cssLiteral(literal, field);
+  let syntax = variable.codeSyntax ? variable.codeSyntax.WEB : undefined;
+  if (!syntax) {
+    if (context.unmapped.indexOf(variable.name) === -1) {
+      context.unmapped.push(variable.name);
+      context.bytes += variable.name.length + 3;
+    }
+    return fallback || null;
+  }
+  if (syntax.indexOf("--") === 0) syntax = "var(" + syntax + ")";
+  if (!(syntax in context.variables)) {
+    context.variables[syntax] = fallback;
+    context.bytes += syntax.length + fallback.length + 6;
+  }
+  const match = syntax.match(/^var\((--[^,)]+)\)$/);
+  return match && fallback ? "var(" + match[1] + ", " + fallback + ")" : syntax;
+}
+
+function addToken(tokens, key, value) {
+  if (value === null) return;
+  if (!(key in tokens)) {
+    tokens[key] = value;
+    return;
+  }
+  const list = [].concat(tokens[key]);
+  if (list.indexOf(value) === -1) tokens[key] = list.concat(value);
+}
+
+async function paintToken(alias, paint, node, context) {
+  const token = await tokenFor(alias.id, "color", node, context);
+  if (token === null || paint.opacity === undefined || paint.opacity >= 1) return token;
+  return "color-mix(in srgb, " + token + " " + Math.round(paint.opacity * 100) + "%, transparent)";
+}
+
+async function tokensOf(node, context) {
+  const tokens = {};
+  const bound = node.boundVariables || {};
+  for (const field of Object.keys(bound)) {
+    if (field === "fills" || field === "strokes" || field === "effects") continue;
+    if (field === "textRangeFills" && Array.isArray(node.fills)) continue;
+    const key = field === "textRangeFills" ? "color" : DESIGN_FIELD_CSS[field] || field;
+    for (const alias of [].concat(bound[field])) {
+      if (alias && alias.id) addToken(tokens, key, await tokenFor(alias.id, field, node, context));
+    }
+  }
+  const paintProps = [["fills", node.type === "TEXT" ? "color" : "background"], ["strokes", "border-color"]];
+  for (const pair of paintProps) {
+    if (!Array.isArray(node[pair[0]])) continue;
+    for (const paint of node[pair[0]]) {
+      if (paint.visible === false) continue;
+      if (paint.boundVariables && paint.boundVariables.color) {
+        addToken(tokens, pair[1], await paintToken(paint.boundVariables.color, paint, node, context));
+      }
+      for (const stop of paint.gradientStops || []) {
+        if (stop.boundVariables && stop.boundVariables.color) {
+          addToken(tokens, pair[1] + "-gradient-stops", await paintToken(stop.boundVariables.color, paint, node, context));
+        }
+      }
+    }
+  }
+  for (const effect of Array.isArray(node.effects) ? node.effects : []) {
+    if (effect.visible === false) continue;
+    for (const field of Object.keys(effect.boundVariables || {})) {
+      addToken(tokens, "effect-" + field, await tokenFor(effect.boundVariables[field].id, field, node, context));
+    }
+  }
+  return tokens;
+}
+
+async function iconTokensOf(node, context, found) {
+  const tokens = await tokensOf(node, context);
+  [["background", "fill"], ["color", "fill"], ["border-color", "stroke"]].forEach(function (pair) {
+    if (pair[0] in tokens) [].concat(tokens[pair[0]]).forEach(function (value) { addToken(found, pair[1], value); });
+  });
+  for (const child of node.children || []) {
+    if (child.visible !== false) await iconTokensOf(child, context, found);
+  }
+  return found;
+}
+
+async function styleName(id, context) {
+  if (typeof id !== "string" || !id) return undefined;
+  const style = await figma.getStyleByIdAsync(id);
+  if (!style) return undefined;
+  if (context.styles.indexOf(style.name) === -1) context.styles.push(style.name);
+  return style.name;
+}
+
+function isIcon(node) {
+  if (node.isAsset) return true;
+  if (DESIGN_VECTOR_TYPES.indexOf(node.type) !== -1) return node.type !== "ELLIPSE";
+  return Boolean(node.children && node.children.length) && node.children.every(function (child) {
+    return DESIGN_VECTOR_TYPES.indexOf(child.type) !== -1;
+  });
+}
+
+async function componentInfo(node) {
+  if (node.type !== "INSTANCE" || typeof node.getMainComponentAsync !== "function") return undefined;
+  const main = await node.getMainComponentAsync();
+  if (!main) return undefined;
+  const set = main.parent && main.parent.type === "COMPONENT_SET" ? main.parent : null;
+  const props = {};
+  Object.keys(node.componentProperties || {}).forEach(function (key) {
+    props[key.split("#")[0]] = node.componentProperties[key].value;
+  });
+  return { name: set ? set.name : main.name, key: (set || main).key, props: props };
+}
+
+function warn(item, context, message) {
+  item.warning = message;
+  if (context.warnings.length < DESIGN_MAX_WARNINGS) context.warnings.push(item.id + ": " + message);
+}
+
+async function exportIcon(node, item, context) {
+  if (Object.keys(context.assets).length >= DESIGN_MAX_ASSETS) {
+    context.truncated = true;
+    return false;
+  }
+  let svg;
+  try {
+    svg = await node.exportAsync({ format: "SVG_STRING" });
+  } catch (error) {
+    warn(item, context, "SVG export failed: " + error.message);
+    return false;
+  }
+  const size = JSON.stringify(svg).length;
+  if (size > DESIGN_MAX_ASSET_BYTES || context.bytes + size > DESIGN_BYTE_BUDGET) {
+    context.truncated = true;
+    item.assetOmitted = size;
+    return false;
+  }
+  context.assets[node.id] = svg;
+  context.bytes += size;
+  item.asset = node.id;
+  const iconTokens = await iconTokensOf(node, context, {});
+  if (Object.keys(iconTokens).length) item.iconTokens = iconTokens;
+  return true;
+}
+
+function wrapCssVariables(css) {
+  const out = {};
+  Object.keys(css).forEach(function (property) {
+    out[property] = String(css[property]).replace(/--[A-Za-z0-9_-]+/g, function (name, at, value) {
+      const before = value.slice(0, at);
+      const bare = (at === 0 || /[\s,(]$/.test(before)) && !/var\(\s*$/.test(before);
+      return bare ? "var(" + name + ")" : name;
+    });
+  });
+  return out;
+}
+
+async function describeDesign(node, depth, context) {
+  const item = { id: node.id, name: node.name, type: node.type };
+  context.nodes++;
+  if (typeof node.getCSSAsync === "function") {
+    try {
+      item.css = wrapCssVariables(await node.getCSSAsync());
+    } catch (error) {
+      warn(item, context, "CSS unavailable: " + error.message);
+    }
+  }
+  const tokens = await tokensOf(node, context);
+  if (Object.keys(tokens).length) item.tokens = tokens;
+  if (node.type === "TEXT") {
+    item.text = node.characters.slice(0, DESIGN_MAX_TEXT);
+    if (node.characters.length > DESIGN_MAX_TEXT) {
+      item.textLength = node.characters.length;
+      context.truncated = true;
+    }
+    const textStyle = await styleName(node.textStyleId, context);
+    if (textStyle) item.textStyle = textStyle;
+  }
+  const effectStyle = await styleName(node.effectStyleId, context);
+  if (effectStyle) item.effectStyle = effectStyle;
+  const component = await componentInfo(node);
+  if (component) item.component = component;
+  const exported = context.includeSvg && node.id !== context.rootId && isIcon(node) &&
+    typeof node.exportAsync === "function" && await exportIcon(node, item, context);
+  context.bytes += JSON.stringify(item).length;
+  if (exported) return item;
+  const children = (node.children || []).filter(function (child) { return child.visible !== false; });
+  if (!children.length) return item;
+  if (depth <= 0) {
+    context.truncated = true;
+    item.childCount = children.length;
+    return item;
+  }
+  item.children = [];
+  for (const child of children) {
+    if (context.nodes >= DESIGN_NODE_BUDGET || context.bytes >= DESIGN_BYTE_BUDGET) {
+      context.truncated = true;
+      item.childCount = children.length;
+      break;
+    }
+    item.children.push(await describeDesign(child, depth - 1, context));
+  }
+  return item;
+}
+
+async function getDesignContext(params) {
+  const p = params || {};
+  if (!p.nodeId) throw new Error("Missing nodeId parameter");
+  const node = await getNodeByIdSafe(p.nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${p.nodeId}`);
+  if (node.type === "PAGE" || node.type === "DOCUMENT") {
+    throw new Error("get_design_context needs a frame, component or layer, not a page");
+  }
+  const context = {
+    rootId: node.id, includeSvg: p.includeSvg !== false, variables: {}, unmapped: [], styles: [],
+    assets: {}, warnings: [], nodes: 0, bytes: 0, truncated: false
+  };
+  const depth = p.depth === undefined ? DESIGN_DEFAULT_DEPTH : Number(p.depth);
+  const tree = await describeDesign(node, depth, context);
+  return {
+    tree: tree,
+    variables: context.variables,
+    unmapped: context.unmapped,
+    styles: context.styles,
+    assets: context.assets,
+    warnings: context.warnings,
+    truncated: context.truncated
+  };
+}
+
 async function handleCommand(command, params) {
   const result = await runCommand(command, params);
   return await verifyWrite(command, params || {}, result);
@@ -1458,6 +1760,8 @@ async function runCommand(command, params) {
         throw new Error("Missing or invalid nodeIds parameter");
       }
       return await getNodesInfo(params.nodeIds, params.depth);
+    case "get_design_context":
+      return await getDesignContext(params);
     case "find_nodes":
       return await findNodes(params);
     case "get_node_children":
