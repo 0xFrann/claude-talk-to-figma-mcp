@@ -82,7 +82,7 @@ describe("plugin: depth applied before serializing", () => {
 
   it("PAGE nodes always use the lite path (and are loaded)", async () => {
     const h = createHarness();
-    const page = h.mk("7:1", "PAGE", { loadAsync: jest.fn(async () => {}) });
+    const page: any = h.mk("7:1", "PAGE", { loadAsync: jest.fn(async () => { page.loaded = true; }) });
     page.appendChild(h.mk("7:2", "FRAME", { x: 3, y: 4, width: 9, height: 9 }));
     const doc = await h.run("get_node_info", { nodeId: "7:1", depth: 0 });
     expect(page.loadAsync).toHaveBeenCalled();
@@ -217,7 +217,7 @@ describe("plugin: response size guard", () => {
 describe("plugin: get_node_children", () => {
   it("pages results with total/offset/limit/hasMore and child fields", async () => {
     const h = createHarness();
-    const page = h.mk("7:1", "PAGE", { loadAsync: jest.fn(async () => {}) });
+    const page: any = h.mk("7:1", "PAGE", { loadAsync: jest.fn(async () => { page.loaded = true; }) });
     for (let i = 0; i < 5; i++) {
       const c = h.mk(`7:${10 + i}`, "FRAME", { x: 1.23456, y: 2, width: 10.005, height: 4, visible: i !== 1 });
       page.appendChild(c);
