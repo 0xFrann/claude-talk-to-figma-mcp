@@ -134,6 +134,10 @@ To use the MCP again in day-to-day work, you don't need to repeat the entire pro
 
 The relay gives up on a command after 120 s without progress from the plugin. To change that, set `FIGMA_SOCKET_COMMAND_TIMEOUT_MS` in the environment of the process that runs the relay: a whole number of milliseconds from `90000` (the longest `apply_operations` may run) to `2147483647`. Any other value is ignored, with a warning in the relay log.
 
+### Undo and batches
+
+Figma's undo does not follow `apply_operations` batches. With the plugin open, Cmd+Z did not revert a batch, and `figma.triggerUndo()` removed far more than the last one, up to everything the plugin session had created. To go back, rely on the batch's own rollback: it runs when an operation fails. A batch that succeeded has no undo command, so revert it with new writes.
+
 ## 🤖 Multi-Agent & Parallel execution
 
 This MCP server supports **safe parallel execution** out of the box, allowing multiple AI agents (e.g. Claude Code's sub-agents or team swarms) to work simultaneously on your Figma file without locking up the plugin. A built-in command queue processes requests sequentially on the server side, preventing the Figma API from timing out.

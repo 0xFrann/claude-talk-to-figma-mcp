@@ -65,7 +65,7 @@ Every command that writes reads the document again. The answer shows `applied` w
 
 ## Batch
 
-`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails. References like `$box.id` work only in id fields (`nodeId`, `parentId`, `variableId`…), so text such as `$10` is written as is. The same node, or a node and its descendant, cannot be deleted twice. A rollback undoes only what the batch created or changed: variables edited by someone else meanwhile are left alone and listed in `rollbackErrors`, as are children beyond the 500 saved for a resize or layout change. The plugin reports progress and the relay restarts its 120 s timer with it.
+`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails. Do not count on Figma's undo for a batch (see [Undo and batches](readme.md#undo-and-batches)). References like `$box.id` work only in id fields (`nodeId`, `parentId`, `variableId`…), so text such as `$10` is written as is. The same node, or a node and its descendant, cannot be deleted twice. A rollback undoes only what the batch created or changed: variables edited by someone else meanwhile are left alone and listed in `rollbackErrors`, as are children beyond the 500 saved for a resize or layout change. The plugin reports progress and the relay restarts its 120 s timer with it.
 
 ```json
 {"operations": [
