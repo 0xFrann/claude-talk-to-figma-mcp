@@ -91,6 +91,7 @@ export type FigmaCommand =
   | "set_letter_spacing"
   | "set_line_height"
   | "set_paragraph_spacing"
+  | "set_text_align"
   | "set_text_case"
   | "set_text_decoration"
   | "get_styled_text_segments"
