@@ -326,7 +326,7 @@ describe("figma-restart plugin", () => {
   it("does not accept an answer from the copy that was open before the reopen", async () => {
     const r = await reopenedPlugin(true);
     expect(r.code).toBe(1);
-    expect(r.out).toContain("no answer within");
+    expect(r.out).toContain("only the copy from before the reopen answered");
   });
 
   it("says the old copy answered, and rolls back with rollback_ping fail when it still does", async () => {
