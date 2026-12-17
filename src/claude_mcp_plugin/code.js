@@ -720,6 +720,187 @@ async function applyOperations(params) {
   return { ok: true, results: results };
 }
 
+const FIND_DEFAULT_LIMIT = 200;
+const FIND_MAX_LIMIT = 1000;
+const FIND_SCAN_BUDGET = 20000;
+const FIND_BYTE_BUDGET = 48 * 1024;
+const FIND_YIELD_EVERY = 500;
+const FIND_FIELDS = [
+  "x", "y", "width", "height", "visible", "parentId", "characters", "fills", "strokes", "effects",
+  "boundVariables", "cornerRadius", "layoutMode", "itemSpacing", "paddingTop", "paddingBottom",
+  "paddingLeft", "paddingRight", "fontSize", "fontName", "fillStyleId", "strokeStyleId", "textStyleId", "key"
+];
+const RAW_SPACING = ["itemSpacing", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight"];
+const RAW_CORNERS = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"];
+
+function hasRawPaint(paints) {
+  return Array.isArray(paints) && paints.some(function (paint) {
+    return paint.type === "SOLID" && paint.visible !== false && !(paint.boundVariables && paint.boundVariables.color);
+  });
+}
+
+function addMixedTextRaw(node, raw) {
+  const mixed = ["fills", "textStyleId", "fontSize"].some(function (key) { return typeof node[key] === "symbol"; });
+  if (!mixed) return;
+  if (typeof node.getStyledTextSegments !== "function") {
+    raw.push("mixed");
+    return;
+  }
+  const segments = node.getStyledTextSegments(["fills", "fillStyleId", "textStyleId", "fontSize", "boundVariables"]);
+  if (raw.indexOf("fills") === -1 && segments.some(function (s) { return !s.fillStyleId && hasRawPaint(s.fills); })) {
+    raw.push("fills");
+  }
+  if (raw.indexOf("textStyle") === -1 && segments.some(function (s) {
+    return !s.textStyleId && !(s.boundVariables && s.boundVariables.fontSize);
+  })) {
+    raw.push("textStyle");
+  }
+}
+
+function rawValuesOf(node) {
+  const raw = [];
+  const bound = node.boundVariables || {};
+  [["fills", "fillStyleId"], ["strokes", "strokeStyleId"]].forEach(function (pair) {
+    if (node[pair[1]] || !Array.isArray(node[pair[0]])) return;
+    if (hasRawPaint(node[pair[0]])) raw.push(pair[0]);
+  });
+  if (node.layoutMode && node.layoutMode !== "NONE") {
+    RAW_SPACING.forEach(function (key) {
+      if (node[key] > 0 && !bound[key]) raw.push(key);
+    });
+  }
+  if (RAW_CORNERS.some(function (key) { return node[key] > 0 && !bound[key]; })) raw.push("cornerRadius");
+  if (node.type === "TEXT") {
+    if (!node.textStyleId && !bound.fontSize) raw.push("textStyle");
+    addMixedTextRaw(node, raw);
+  }
+  return raw;
+}
+
+function describeNode(node, fields) {
+  const item = { id: node.id, name: node.name, type: node.type };
+  fields.forEach(function (field) {
+    if (field === "parentId") {
+      if (node.parent) item.parentId = node.parent.id;
+      return;
+    }
+    if (!(field in node)) return;
+    const value = node[field];
+    item[field] = typeof value === "symbol" ? "mixed" : value;
+  });
+  return item;
+}
+
+function parseCursor(cursor) {
+  try {
+    const parsed = JSON.parse(cursor);
+    if (Array.isArray(parsed.path) && typeof parsed.id === "string") return parsed;
+  } catch (e) {
+    throw new Error("Invalid cursor");
+  }
+  throw new Error("Invalid cursor");
+}
+
+async function loadIfPage(node) {
+  if (node.type === "PAGE" && typeof node.loadAsync === "function") await node.loadAsync();
+}
+
+async function findNodes(params) {
+  const p = params || {};
+  if (!p.rootId) throw new Error("Missing rootId parameter");
+  const root = p.rootId === "0:0" ? figma.root : await getNodeByIdSafe(p.rootId);
+  if (!root) throw new Error(`Node not found with ID: ${p.rootId}`);
+  const fields = p.fields || [];
+  fields.forEach(function (field) {
+    if (FIND_FIELDS.indexOf(field) === -1) {
+      throw new Error("Unknown field: " + field + ". Available: " + FIND_FIELDS.join(", "));
+    }
+  });
+  const limit = Math.min(Math.max(Math.floor(Number(p.limit)) || FIND_DEFAULT_LIMIT, 1), FIND_MAX_LIMIT);
+  const types = p.types && p.types.length ? p.types : null;
+  const needle = p.nameContains ? String(p.nameContains).toLowerCase() : null;
+
+  const previousSkip = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = p.includeHidden !== true;
+  try {
+    const chain = [root];
+    const path = [];
+    await loadIfPage(root);
+
+    const advance = async function () {
+      const children = chain[chain.length - 1].children;
+      if (children && children.length) {
+        chain.push(children[0]);
+        path.push(0);
+      } else {
+        let moved = false;
+        while (path.length && !moved) {
+          chain.pop();
+          const next = path.pop() + 1;
+          const siblings = chain[chain.length - 1].children;
+          if (next < siblings.length) {
+            chain.push(siblings[next]);
+            path.push(next);
+            moved = true;
+          }
+        }
+        if (!moved) return false;
+      }
+      await loadIfPage(chain[chain.length - 1]);
+      return true;
+    };
+
+    let more = true;
+    if (p.cursor) {
+      const cursor = parseCursor(p.cursor);
+      for (const index of cursor.path) {
+        const children = chain[chain.length - 1].children;
+        if (!children || !children[index]) throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
+        chain.push(children[index]);
+        path.push(index);
+        await loadIfPage(children[index]);
+      }
+      if (chain[chain.length - 1].id !== cursor.id) {
+        throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
+      }
+      more = await advance();
+    } else if (root === figma.root) {
+      more = await advance();
+    }
+
+    const nodes = [];
+    let scanned = 0;
+    let bytes = 0;
+    let nextCursor = null;
+    while (more) {
+      const node = chain[chain.length - 1];
+      scanned++;
+      const matches = (!types || types.indexOf(node.type) !== -1) &&
+        (!needle || String(node.name).toLowerCase().indexOf(needle) !== -1);
+      const raw = matches && p.rawValues ? rawValuesOf(node) : null;
+      if (matches && (!raw || raw.length)) {
+        const item = describeNode(node, fields);
+        if (raw) item.raw = raw;
+        bytes += JSON.stringify(item).length;
+        nodes.push(item);
+      }
+      const resumeAt = { path: path.slice(), id: node.id };
+      const full = nodes.length >= limit || scanned >= FIND_SCAN_BUDGET || bytes >= FIND_BYTE_BUDGET;
+      more = await advance();
+      if (full && more) {
+        nextCursor = JSON.stringify(resumeAt);
+        break;
+      }
+      if (scanned % FIND_YIELD_EVERY === 0) {
+        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      }
+    }
+    return { nodes: nodes, scanned: scanned, nextCursor: nextCursor };
+  } finally {
+    figma.skipInvisibleInstanceChildren = previousSkip;
+  }
+}
+
 async function handleCommand(command, params) {
   const result = await runCommand(command, params);
   return await verifyWrite(command, params || {}, result);
@@ -1277,6 +1458,8 @@ async function runCommand(command, params) {
         throw new Error("Missing or invalid nodeIds parameter");
       }
       return await getNodesInfo(params.nodeIds, params.depth);
+    case "find_nodes":
+      return await findNodes(params);
     case "get_node_children":
       return await getNodeChildren(params);
     case "create_rectangle":
