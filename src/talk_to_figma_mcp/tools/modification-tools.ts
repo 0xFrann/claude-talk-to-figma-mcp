@@ -311,7 +311,11 @@ export function registerModificationTools(server: McpServer): void {
     "Configure auto layout properties for a frame in Figma, including the frame's own sizing (hug/fill/fixed), wrap and min/max size. Only provided properties change. For sizing a child inside an auto layout parent use set_child_layout.",
     {
       nodeId: z.string().describe("The ID of the node to configure auto layout"),
-      layoutMode: z.enum(["HORIZONTAL", "VERTICAL", "NONE"]).optional().describe("Layout direction (optional if the frame already has auto layout)"),
+      layoutMode: z.enum(["HORIZONTAL", "VERTICAL", "NONE", "GRID"]).optional().describe("Layout direction (optional if the frame already has auto layout)"),
+      gridRowCount: z.coerce.number().int().min(1).optional().describe("GRID: number of rows"),
+      gridColumnCount: z.coerce.number().int().min(1).optional().describe("GRID: number of columns"),
+      gridRowGap: z.coerce.number().min(0).optional().describe("GRID: gap between rows"),
+      gridColumnGap: z.coerce.number().min(0).optional().describe("GRID: gap between columns"),
       paddingTop: z.coerce.number().optional().describe("Top padding in pixels"),
       paddingBottom: z.coerce.number().optional().describe("Bottom padding in pixels"),
       paddingLeft: z.coerce.number().optional().describe("Left padding in pixels"),
@@ -566,8 +570,14 @@ export function registerModificationTools(server: McpServer): void {
       locked: coerceBoolean.optional().describe("Set node lock state (true = locked, false = unlocked)"),
       opacity: z.coerce.number().min(0).max(1).optional().describe("Set node opacity (0 = fully transparent, 1 = fully opaque)"),
       clipsContent: coerceBoolean.optional().describe("Clip children to the frame/component bounds and rounded corners (frames, components, instances)"),
+      arcData: coerceJson(z.object({
+        startingAngle: z.coerce.number().optional(),
+        endingAngle: z.coerce.number().optional(),
+        innerRadius: z.coerce.number().min(0).max(1).optional(),
+      })).optional().describe("Ellipse arc or donut; angles in radians, innerRadius 0-1"),
+      isExposedInstance: coerceBoolean.optional().describe("Expose a nested instance (only instances inside a component)"),
     },
-    async ({ nodeId, visible, locked, opacity, clipsContent }) => {
+    async ({ nodeId, visible, locked, opacity, clipsContent, arcData, isExposedInstance }) => {
       try {
         const result = await sendCommandToFigma("set_node_properties", {
           nodeId,
@@ -575,6 +585,8 @@ export function registerModificationTools(server: McpServer): void {
           locked,
           opacity,
           clipsContent,
+          arcData,
+          isExposedInstance,
         });
         const typedResult = result as { name: string; visible: boolean; locked: boolean; opacity: number };
         const changes: string[] = [];
@@ -582,6 +594,8 @@ export function registerModificationTools(server: McpServer): void {
         if (locked !== undefined) changes.push(`locked=${typedResult.locked}`);
         if (opacity !== undefined) changes.push(`opacity=${typedResult.opacity}`);
         if (clipsContent !== undefined) changes.push(`clipsContent=${(result as { clipsContent?: boolean }).clipsContent}`);
+        if (arcData !== undefined) changes.push(`arcData=${JSON.stringify((result as { arcData?: unknown }).arcData)}`);
+        if (isExposedInstance !== undefined) changes.push(`isExposedInstance=${(result as { isExposedInstance?: boolean }).isExposedInstance}`);
         return {
           content: [
             {

@@ -69,6 +69,7 @@ export type FigmaCommand =
   | "clone_node"
   | "set_text_align"
   | "set_text_content"
+  | "set_text_properties"
   | "scan_text_nodes"
   | "set_multiple_text_contents"
   | "set_auto_layout"
