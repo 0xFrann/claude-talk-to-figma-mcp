@@ -35,6 +35,45 @@ describe("plugin: effect values bound to variables", () => {
     expect(res.bindings).toHaveLength(5);
   });
 
+  it("keeps a loose spread when another field is bound, on a node and on a style", async () => {
+    const { sb, size, node } = setup();
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ color: "color/shadow" }), shadow({ radius: size.id })] });
+    expect(node.effects[0].spread).toBe(1);
+    expect(node.effects[1].spread).toBe(1);
+    await sb.run("create_effect_style", { name: "Ring", effects: [shadow({ radius: size.id })] });
+    expect(sb.effectStyles[0].effects[0].spread).toBe(1);
+  });
+
+  it("keeps a loose spread when update_effect_style binds another field", async () => {
+    const { sb, color, size } = setup();
+    const style = await sb.run("create_effect_style", { name: "Shadow/M", effects: [shadow({})] });
+    await sb.run("update_effect_style", { styleId: style.id, effects: [shadow({ color: color.id, radius: size.id })] });
+    expect(sb.effectStyles[0].effects[0]).toMatchObject({ spread: 1, radius: 12 });
+  });
+
+  it("keeps a loose spread of 0", async () => {
+    const { sb, size, node } = setup();
+    await sb.run("set_effects", { nodeId: "1:1", effects: [{ ...shadow({ radius: size.id }), spread: 0 }] });
+    expect(node.effects[0].spread).toBe(0);
+  });
+
+  it("keeps the spread and the other axis when only one offset axis is bound", async () => {
+    const { sb, size, node } = setup();
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ offsetX: size.id })] });
+    expect(node.effects[0]).toMatchObject({ spread: 1, radius: 8, offset: { x: 12, y: 4 } });
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ offsetY: size.id })] });
+    expect(node.effects[0]).toMatchObject({ spread: 1, offset: { x: 0, y: 12 } });
+  });
+
+  it("rewrites what it read keeping the loose spread and the bindings", async () => {
+    const { sb, size, node } = setup();
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ color: "color/shadow", radius: size.id })] });
+    const again = JSON.parse(JSON.stringify(node.effects));
+    await sb.run("set_effects", { nodeId: "1:1", effects: again });
+    expect(node.effects[0].spread).toBe(1);
+    expect(Object.keys(node.effects[0].boundVariables)).toEqual(["color", "radius"]);
+  });
+
   it("binds only the radius of a blur", async () => {
     const { sb, size, node } = setup();
     await sb.run("set_effects", { nodeId: "1:1", effects: [{ type: "LAYER_BLUR", variables: { radius: size.id } }] });

@@ -5192,6 +5192,22 @@ async function unboundVariables(previous, bindings) {
   return unbound;
 }
 
+function keepLooseValues(bound, literal, boundFields) {
+  const result = Object.assign({}, bound);
+  for (const key of Object.keys(literal)) {
+    if (key === "boundVariables" || boundFields.indexOf(key) !== -1) continue;
+    if (key === "offset") {
+      const offset = Object.assign({}, bound.offset);
+      if (boundFields.indexOf("offsetX") === -1) offset.x = literal.offset.x;
+      if (boundFields.indexOf("offsetY") === -1) offset.y = literal.offset.y;
+      result.offset = offset;
+    } else {
+      result[key] = literal[key];
+    }
+  }
+  return result;
+}
+
 async function buildEffects(effects, defaults, collectionName, current) {
   const built = [];
   const bindings = [];
@@ -5205,6 +5221,8 @@ async function buildEffects(effects, defaults, collectionName, current) {
       throw new Error(`Effect ${index} (${effect.type}): the current blur is progressive. Pass blurType "PROGRESSIVE" with startRadius, startOffset and endOffset to keep it, or "NORMAL" to replace it`);
     }
     let next = literalEffect(effect, defaults);
+    const literal = next;
+    const boundFields = [];
     const variables = requestedVariables(effect, current);
     for (const field of Object.keys(variables)) {
       const ref = variables[field];
@@ -5221,8 +5239,10 @@ async function buildEffects(effects, defaults, collectionName, current) {
         throw new Error(`${at}field "${field}" needs a ${type} variable, "${variable.name}" is ${variable.resolvedType}`);
       }
       next = figma.variables.setBoundVariableForEffect(next, field, variable);
+      boundFields.push(field);
       bindings.push({ index: index, field: field, variableId: variable.id, variableName: variable.name });
     }
+    if (boundFields.length > 0) next = keepLooseValues(next, literal, boundFields);
     built.push(next);
   }
   return { effects: built, bindings: bindings };
