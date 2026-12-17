@@ -1118,12 +1118,24 @@ async function exportIcon(node, item, context) {
   return true;
 }
 
+function wrapCssVariables(css) {
+  const out = {};
+  Object.keys(css).forEach(function (property) {
+    out[property] = String(css[property]).replace(/--[A-Za-z0-9_-]+/g, function (name, at, value) {
+      const before = value.slice(0, at);
+      const bare = (at === 0 || /[\s,(]$/.test(before)) && !/var\(\s*$/.test(before);
+      return bare ? "var(" + name + ")" : name;
+    });
+  });
+  return out;
+}
+
 async function describeDesign(node, depth, context) {
   const item = { id: node.id, name: node.name, type: node.type };
   context.nodes++;
   if (typeof node.getCSSAsync === "function") {
     try {
-      item.css = await node.getCSSAsync();
+      item.css = wrapCssVariables(await node.getCSSAsync());
     } catch (error) {
       warn(item, context, "CSS unavailable: " + error.message);
     }

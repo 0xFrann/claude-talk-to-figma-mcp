@@ -106,3 +106,28 @@ describe("plugin: get_design_context review fixes", () => {
     expect(result.tree.children).toHaveLength(2);
   });
 });
+
+describe("plugin: get_design_context css variables", () => {
+  it("wraps bare custom properties in var() like tokens do", async () => {
+    const h = createHarness();
+    h.mk("1:0", "FRAME", {
+      getCSSAsync: async () => ({
+        gap: "--x-gap",
+        padding: "--x-a --x-b",
+        width: "calc(--x-w * 2)",
+        background: "var(--x-bg, #fff)",
+        color: "var( --x-c)",
+        "font-family": "Foo--Bar",
+      }),
+    });
+    const result = await h.run("get_design_context", { nodeId: "1:0" });
+    expect(result.tree.css).toEqual({
+      gap: "var(--x-gap)",
+      padding: "var(--x-a) var(--x-b)",
+      width: "calc(var(--x-w) * 2)",
+      background: "var(--x-bg, #fff)",
+      color: "var( --x-c)",
+      "font-family": "Foo--Bar",
+    });
+  });
+});
