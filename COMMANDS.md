@@ -63,6 +63,19 @@ Every command that writes reads the document again. The answer shows `applied` w
 - Numbers match within 0.01, color channels and opacity within 1/255.
 - What each check covers is in `WRITE_CHECKS` and `CREATE_CHECKS` in `code.js`. Some are structural (a boolean operation exists, an image fill is there), not a comparison of every input.
 
+## Batch
+
+`apply_operations` runs up to 200 write commands in one call and undoes the earlier ones if one fails. Do not count on Figma's undo for a batch (see [Undo and batches](readme.md#undo-and-batches)). References like `$box.id` work only in id fields (`nodeId`, `parentId`, `variableId`…), so text such as `$10` is written as is. The same node, or a node and its descendant, cannot be deleted twice. A rollback undoes only what the batch created or changed: variables edited by someone else meanwhile are left alone and listed in `rollbackErrors`, as are children beyond the 500 saved for a resize or layout change. The plugin reports progress and the relay restarts its 120 s timer with it.
+
+```json
+{"operations": [
+  {"ref": "card", "command": "create_frame", "params": {"parentId": "0:1", "x": 0, "y": 0, "width": 320, "height": 200}},
+  {"command": "set_fill_color", "params": {"nodeId": "$card.id", "color": {"r": 1, "g": 1, "b": 1}}}
+]}
+```
+
+`params` are the plugin params (colors go in `color`). Creations need `parentId`. `delete_node` needs `allowDestructive: true` and runs last. The plugin stops and undoes the batch after 90 s. A failure reports `failedAt`, `error`, `rolledBack` and `rollbackErrors`. Limits: values changed inside an instance stay as overrides equal to the old value, and closing the plugin in the middle leaves the batch half applied.
+
 ## Modification tools
 
 New in these tools: `resize_node` works on sections; `set_node_properties` takes `arcData` (`startingAngle`, `endingAngle` in radians, `innerRadius` 0-1; ellipses) and `isExposedInstance` (instances inside a component); `set_auto_layout` takes `layoutMode: "GRID"` with `gridRowCount`, `gridColumnCount`, `gridRowGap`, `gridColumnGap`; `get_node_info` returns `component.key` for components and component sets.

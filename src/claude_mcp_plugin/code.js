@@ -187,6 +187,539 @@ async function getNodeByIdSafe(nodeId) {
   return await figma.getNodeByIdAsync(nodeId);
 }
 
+const BATCH_MAX_OPERATIONS = 200;
+const BATCH_MAX_INPUT_BYTES = 1024 * 1024;
+const BATCH_MAX_RESPONSE_BYTES = 48 * 1024;
+const BATCH_DEFAULT_TIMEOUT_MS = 90000;
+
+const BATCH_CREATES = [
+  "create_rectangle", "create_frame", "create_text", "create_ellipse", "create_polygon", "create_star",
+  "create_line", "create_section", "create_component_instance", "clone_node"
+];
+const BATCH_NODE_WRITES = [
+  "set_fill_color", "set_stroke_color", "move_node", "resize_node", "rotate_node", "rename_node",
+  "set_node_properties", "set_corner_radius", "set_auto_layout", "set_child_layout", "set_stroke_style",
+  "set_text_content", "set_text_properties", "set_font_name", "set_font_size", "set_font_weight",
+  "set_letter_spacing", "set_line_height", "set_paragraph_spacing", "set_text_case", "set_text_decoration",
+  "set_text_align", "set_effects", "set_gradient", "set_effect_style_id", "set_text_style_id",
+  "apply_variable_to_node"
+];
+const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, ["set_variable", "delete_node"]);
+
+const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout"];
+const BATCH_GEOMETRY_FIELDS = /^(width|height|min|max|padding|itemSpacing|counterAxisSpacing|horizontalPadding|verticalPadding|grid)/;
+const BATCH_MAX_SNAPSHOT_NODES = 500;
+const ANCESTOR_PROPS = [
+  "size", "primaryAxisSizingMode", "counterAxisSizingMode", "layoutSizingHorizontal", "layoutSizingVertical"
+];
+
+const SNAPSHOT_PROPS = [
+  "layoutMode", "layoutWrap",
+  "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing", "counterAxisSpacing",
+  "primaryAxisAlignItems", "counterAxisAlignItems", "strokesIncludedInLayout",
+  "gridRowCount", "gridColumnCount", "gridRowGap", "gridColumnGap", "clipsContent",
+  "layoutPositioning", "layoutAlign", "layoutGrow", "textTruncation", "maxLines",
+  "textAlignHorizontal", "textAlignVertical", "paragraphSpacing", "size",
+  "textAutoResize", "primaryAxisSizingMode", "counterAxisSizingMode",
+  "layoutSizingHorizontal", "layoutSizingVertical", "minWidth", "maxWidth", "minHeight", "maxHeight",
+  "x", "y", "rotation", "name", "visible", "locked", "opacity",
+  "topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius", "cornerRadius",
+  "strokes", "strokeWeight", "strokeTopWeight", "strokeBottomWeight", "strokeLeftWeight", "strokeRightWeight",
+  "strokeAlign", "strokeCap", "strokeJoin", "dashPattern", "fills", "effects",
+  "arcData", "isExposedInstance"
+];
+const SNAPSHOT_STYLES = [
+  ["fillStyleId", "setFillStyleIdAsync"], ["strokeStyleId", "setStrokeStyleIdAsync"],
+  ["effectStyleId", "setEffectStyleIdAsync"]
+];
+const TEXT_SEGMENT_FIELDS = [
+  "fontName", "fontSize", "fills", "textDecoration", "textCase", "letterSpacing", "lineHeight",
+  "textStyleId", "fillStyleId", "boundVariables"
+];
+
+function copyValue(value) {
+  return value === null || typeof value !== "object" ? value : JSON.parse(JSON.stringify(value));
+}
+
+function readProp(node, key) {
+  if (key === "size") {
+    return "width" in node ? { width: node.width, height: node.height } : undefined;
+  }
+  if (!(key in node)) return undefined;
+  const value = node[key];
+  return typeof value === "symbol" ? undefined : copyValue(value);
+}
+
+function differs(node, key, saved) {
+  const current = readProp(node, key);
+  return JSON.stringify(current) !== JSON.stringify(saved);
+}
+
+function writeProp(node, key, value) {
+  if (key !== "size") {
+    node[key] = value;
+  } else if (node.type === "SECTION") {
+    node.resizeWithoutConstraints(value.width, value.height);
+  } else if ("resize" in node) {
+    node.resize(value.width, Math.max(value.height, node.type === "LINE" ? 0 : 0.01));
+  }
+}
+
+async function loadTextFonts(node) {
+  if (node.characters.length === 0) {
+    await figma.loadFontAsync(node.fontName);
+    return;
+  }
+  for (const font of node.getRangeAllFontNames(0, node.characters.length)) {
+    await figma.loadFontAsync(font);
+  }
+}
+
+async function snapshotNode(node, budget) {
+  const saved = { id: node.id, props: {}, styles: {}, bound: {}, text: null, children: [], ancestors: [], unsaved: 0 };
+  SNAPSHOT_PROPS.forEach(function (key) {
+    const value = readProp(node, key);
+    if (value !== undefined) saved.props[key] = value;
+  });
+  SNAPSHOT_STYLES.forEach(function (pair) {
+    if (pair[0] in node && typeof node[pair[0]] === "string") saved.styles[pair[0]] = node[pair[0]];
+  });
+  Object.keys(node.boundVariables || {}).forEach(function (field) {
+    const alias = node.boundVariables[field];
+    if (alias && !Array.isArray(alias)) saved.bound[field] = alias.id;
+  });
+  if (node.type === "TEXT" && typeof node.getStyledTextSegments === "function") {
+    await loadTextFonts(node);
+    saved.text = {
+      characters: node.characters,
+      segments: copyValue(node.getStyledTextSegments(TEXT_SEGMENT_FIELDS)),
+      textStyleId: typeof node.textStyleId === "string" ? node.textStyleId : undefined
+    };
+  }
+  if (budget && node.children) {
+    for (const child of node.children) {
+      if (budget.left <= 0) {
+        saved.unsaved++;
+        continue;
+      }
+      budget.left--;
+      saved.children.push(await snapshotNode(child, budget));
+    }
+  }
+  return saved;
+}
+
+async function snapshotGeometry(node) {
+  const saved = await snapshotNode(node, { left: BATCH_MAX_SNAPSHOT_NODES });
+  for (let parent = node.parent; parent && parent.type !== "PAGE" && parent.type !== "DOCUMENT"; parent = parent.parent) {
+    const props = {};
+    ANCESTOR_PROPS.forEach(function (key) {
+      const value = readProp(parent, key);
+      if (value !== undefined) props[key] = value;
+    });
+    saved.ancestors.push({ id: parent.id, props: props });
+  }
+  return saved;
+}
+
+async function restoreAncestor(saved, errors) {
+  const node = await figma.getNodeByIdAsync(saved.id);
+  if (!node) return;
+  ANCESTOR_PROPS.forEach(function (key) {
+    if (!(key in saved.props) || !differs(node, key, saved.props[key])) return;
+    try {
+      writeProp(node, key, saved.props[key]);
+    } catch (e) {
+      errors.push(saved.id + " " + key + ": " + e.message);
+    }
+  });
+}
+
+function textChanged(node, text) {
+  return node.characters !== text.characters ||
+    JSON.stringify(node.getStyledTextSegments(TEXT_SEGMENT_FIELDS)) !== JSON.stringify(text.segments);
+}
+
+async function restoreText(node, text) {
+  await loadTextFonts(node);
+  for (const segment of text.segments) await figma.loadFontAsync(segment.fontName);
+  if (node.characters !== text.characters) node.characters = text.characters;
+  for (const s of text.segments) {
+    node.setRangeFontName(s.start, s.end, s.fontName);
+    node.setRangeFontSize(s.start, s.end, s.fontSize);
+    node.setRangeFills(s.start, s.end, s.fills);
+    node.setRangeTextDecoration(s.start, s.end, s.textDecoration);
+    node.setRangeTextCase(s.start, s.end, s.textCase);
+    node.setRangeLetterSpacing(s.start, s.end, s.letterSpacing);
+    node.setRangeLineHeight(s.start, s.end, s.lineHeight);
+    if (s.textStyleId) await node.setRangeTextStyleIdAsync(s.start, s.end, s.textStyleId);
+    if (s.fillStyleId) await node.setRangeFillStyleIdAsync(s.start, s.end, s.fillStyleId);
+    for (const field of Object.keys(s.boundVariables || {})) {
+      const alias = s.boundVariables[field];
+      if (!alias || !alias.id) continue;
+      node.setRangeBoundVariable(s.start, s.end, field, await figma.variables.getVariableByIdAsync(alias.id));
+    }
+  }
+}
+
+async function restoreBindings(node, saved, attempt) {
+  const current = node.boundVariables || {};
+  const fields = Object.keys(saved.bound).concat(Object.keys(current).filter(function (f) { return !(f in saved.bound); }));
+  for (const field of fields) {
+    const now = current[field];
+    if (Array.isArray(now) || (now && now.id) === saved.bound[field]) continue;
+    await attempt(field, async function () {
+      const previous = saved.bound[field] ? await figma.variables.getVariableByIdAsync(saved.bound[field]) : null;
+      if (saved.bound[field] && !previous) throw new Error("variable no longer exists: " + saved.bound[field]);
+      node.setBoundVariable(field, previous);
+    });
+  }
+}
+
+async function restoreNode(saved, errors) {
+  const node = await figma.getNodeByIdAsync(saved.id);
+  if (!node) {
+    errors.push(saved.id + ": node no longer exists");
+    return;
+  }
+  const attempt = async function (label, fn) {
+    try {
+      await fn();
+    } catch (e) {
+      errors.push(saved.id + " " + label + ": " + e.message);
+    }
+  };
+  if (saved.text) {
+    await attempt("text", async function () {
+      if (textChanged(node, saved.text)) await restoreText(node, saved.text);
+    });
+  }
+  for (const key of SNAPSHOT_PROPS) {
+    if (!(key in saved.props) || !differs(node, key, saved.props[key])) continue;
+    if (saved.text && key === "fills") continue;
+    await attempt(key, function () { writeProp(node, key, saved.props[key]); });
+  }
+  for (const pair of SNAPSHOT_STYLES) {
+    const id = saved.styles[pair[0]];
+    if (id !== undefined && node[pair[0]] !== id && typeof node[pair[1]] === "function") {
+      await attempt(pair[0], function () { return node[pair[1]](id); });
+    }
+  }
+  if (saved.text && saved.text.textStyleId && node.textStyleId !== saved.text.textStyleId) {
+    await attempt("textStyleId", function () { return node.setTextStyleIdAsync(saved.text.textStyleId); });
+  }
+  await restoreBindings(node, saved, attempt);
+  for (const child of saved.children) await restoreNode(child, errors);
+  if (saved.unsaved) errors.push(saved.id + ": " + saved.unsaved + " children were too many to save and may stay changed");
+  for (const ancestor of saved.ancestors) await restoreAncestor(ancestor, errors);
+}
+
+function variableState(v) {
+  const state = {
+    name: v.name,
+    description: v.description,
+    hiddenFromPublishing: v.hiddenFromPublishing,
+    scopes: copyValue(v.scopes)
+  };
+  ["WEB", "ANDROID", "iOS"].forEach(function (platform) {
+    state["codeSyntax." + platform] = (v.codeSyntax || {})[platform];
+  });
+  Object.keys(v.valuesByMode).forEach(function (modeId) {
+    state["mode." + modeId] = copyValue(v.valuesByMode[modeId]);
+  });
+  return state;
+}
+
+function writeVariableField(v, field, value) {
+  if (field.indexOf("mode.") === 0) {
+    v.setValueForMode(field.slice(5), value);
+  } else if (field.indexOf("codeSyntax.") === 0) {
+    if (value === undefined) v.removeVariableCodeSyntax(field.slice(11));
+    else v.setVariableCodeSyntax(field.slice(11), value);
+  } else {
+    v[field] = value;
+  }
+}
+
+async function findCollection(params) {
+  if (params.collectionId) return figma.variables.getVariableCollectionByIdAsync(params.collectionId);
+  const collections = await figma.variables.getLocalVariableCollectionsAsync();
+  return collections.find(function (c) { return c.name === params.collectionName; }) || null;
+}
+
+async function findTargetVariable(params) {
+  if (params.variableId) return figma.variables.getVariableByIdAsync(params.variableId);
+  const collection = await findCollection(params);
+  if (!collection) return null;
+  for (const id of collection.variableIds) {
+    const v = await figma.variables.getVariableByIdAsync(id);
+    if (v && v.name === params.name) return v;
+  }
+  return null;
+}
+
+async function setVariableWithJournal(params, journal) {
+  assertVariablesApi();
+  const hadCollection = Boolean(params.variableId || (await findCollection(params)));
+  const existing = await findTargetVariable(params);
+  const before = existing ? variableState(existing) : null;
+  try {
+    return await handleCommand("set_variable", params);
+  } finally {
+    const target = existing || (await findTargetVariable(params));
+    const collection = hadCollection ? null : await findCollection(params);
+    if (target) journal.push(variableUndo(target.id, before, variableState(target)));
+    if (collection) journal.splice(journal.length - (target ? 1 : 0), 0, collectionUndo(collection.id));
+  }
+}
+
+function variableUndo(id, before, after) {
+  return async function (errors) {
+    const v = await figma.variables.getVariableByIdAsync(id);
+    if (!v) {
+      if (before) errors.push(id + ": variable no longer exists");
+      return;
+    }
+    if (!before) {
+      v.remove();
+      return;
+    }
+    const current = variableState(v);
+    Object.keys(after).forEach(function (field) {
+      if (JSON.stringify(after[field]) === JSON.stringify(before[field])) return;
+      if (JSON.stringify(current[field]) !== JSON.stringify(after[field])) {
+        errors.push(id + " " + field + ": edited by someone else during the batch, left as it is");
+        return;
+      }
+      try {
+        writeVariableField(v, field, before[field]);
+      } catch (e) {
+        errors.push(id + " " + field + ": " + e.message);
+      }
+    });
+  };
+}
+
+function collectionUndo(id) {
+  return async function (errors) {
+    const collection = await figma.variables.getVariableCollectionByIdAsync(id);
+    if (!collection) return;
+    if (collection.variableIds.length) {
+      errors.push(id + ": new collection kept, it holds variables the batch did not create");
+      return;
+    }
+    collection.remove();
+  };
+}
+
+function isReference(value, key) {
+  return typeof value === "string" && value.charAt(0) === "$" && /(^id|Id|Ids)$/.test(key || "");
+}
+
+function resolveRefs(value, refs, key) {
+  if (isReference(value, key)) {
+    const parts = value.slice(1).split(".");
+    const found = refs[parts[0]] ? refs[parts[0]][parts[1] || "id"] : undefined;
+    if (found === undefined) throw new Error("Unresolved reference: " + value);
+    return found;
+  }
+  if (Array.isArray(value)) return value.map(function (v) { return resolveRefs(v, refs, key); });
+  if (value && typeof value === "object") {
+    const out = {};
+    Object.keys(value).forEach(function (k) { out[k] = resolveRefs(value[k], refs, k); });
+    return out;
+  }
+  return value;
+}
+
+function collectRefs(value, found, key) {
+  if (isReference(value, key)) found.push(value.slice(1).split(".")[0]);
+  else if (value && typeof value === "object") {
+    Object.keys(value).forEach(function (k) { collectRefs(value[k], found, Array.isArray(value) ? key : k); });
+  }
+  return found;
+}
+
+function isWithin(node, id) {
+  for (let current = node; current; current = current.parent) {
+    if (current.id === id) return true;
+  }
+  return false;
+}
+
+async function validateOperations(operations, allowDestructive) {
+  if (!Array.isArray(operations) || operations.length === 0) {
+    throw new Error("Missing operations parameter");
+  }
+  if (operations.length > BATCH_MAX_OPERATIONS) {
+    throw new Error("Too many operations: " + operations.length + " (max " + BATCH_MAX_OPERATIONS + ")");
+  }
+  if (JSON.stringify(operations).length > BATCH_MAX_INPUT_BYTES) {
+    throw new Error("Operations are larger than " + BATCH_MAX_INPUT_BYTES + " bytes; split the batch");
+  }
+  const declared = [];
+  const doomed = [];
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i] || {};
+    const at = "operation " + i + " (" + op.command + "): ";
+    const params = op.params || {};
+    if (BATCH_COMMANDS.indexOf(op.command) === -1) {
+      throw new Error(at + "not allowed in a batch. Allowed: " + BATCH_COMMANDS.join(", "));
+    }
+    if (BATCH_CREATES.indexOf(op.command) !== -1 && !params.parentId) {
+      throw new Error(at + "parentId is required");
+    }
+    collectRefs(params, []).forEach(function (ref) {
+      if (declared.indexOf(ref) === -1) throw new Error(at + "reference $" + ref + " is not declared by an earlier operation");
+    });
+    if (op.command === "delete_node") {
+      if (!allowDestructive) throw new Error(at + "delete_node needs allowDestructive: true");
+      if (typeof params.nodeId !== "string" || params.nodeId.charAt(0) === "$" || params.nodeId.charAt(0) === "I") {
+        throw new Error(at + "nodeId must be an existing node that is not inside an instance");
+      }
+      const node = await getNodeByIdSafe(params.nodeId);
+      if (!node || node.type === "PAGE" || node.type === "DOCUMENT") {
+        throw new Error(at + "node cannot be deleted: " + params.nodeId);
+      }
+      if (doomed.some(function (other) { return isWithin(node, other.id) || isWithin(other, node.id); })) {
+        throw new Error(at + "node is already deleted by an earlier operation, or contains one that is: " + params.nodeId);
+      }
+      doomed.push(node);
+    }
+    if (op.ref) {
+      if (declared.indexOf(op.ref) !== -1) throw new Error(at + "duplicate ref " + op.ref);
+      declared.push(op.ref);
+    }
+  }
+}
+
+function childIds(node) {
+  return node && node.children ? node.children.map(function (c) { return c.id; }) : [];
+}
+
+async function removeNodes(ids, errors) {
+  for (const id of ids) {
+    try {
+      const node = await figma.getNodeByIdAsync(id);
+      if (node && !node.removed) node.remove();
+    } catch (e) {
+      errors.push(id + ": " + e.message);
+    }
+  }
+}
+
+async function executeOperation(command, params, journal) {
+  if (BATCH_CREATES.indexOf(command) !== -1) {
+    const parent = await getNodeByIdSafe(params.parentId);
+    if (!parent || !("appendChild" in parent)) throw new Error("Parent cannot hold children: " + params.parentId);
+    const containers = [parent, figma.currentPage];
+    const before = containers.map(childIds);
+    try {
+      const result = await handleCommand(command, params);
+      journal.push(function (errors) { return removeNodes([result.id], errors); });
+      return result;
+    } catch (error) {
+      const orphans = [];
+      containers.forEach(function (c, i) {
+        childIds(c).forEach(function (id) {
+          if (before[i].indexOf(id) === -1) orphans.push(id);
+        });
+      });
+      journal.push(function (errors) { return removeNodes(orphans, errors); });
+      throw error;
+    }
+  }
+  if (command === "set_variable") return await setVariableWithJournal(params, journal);
+  const node = await getNodeByIdSafe(params.nodeId);
+  if (!node) throw new Error("Node not found with ID: " + params.nodeId);
+  const resizes = BATCH_GEOMETRY_WRITES.indexOf(command) !== -1 ||
+    command === "apply_variable_to_node" && BATCH_GEOMETRY_FIELDS.test(params.field || "");
+  const saved = resizes ? await snapshotGeometry(node) : await snapshotNode(node);
+  journal.push(function (errors) { return restoreNode(saved, errors); });
+  return await handleCommand(command, params);
+}
+
+function reportProgress(commandId, commandType, status, done, total) {
+  if (!commandId) return;
+  const percent = total ? Math.round((done / total) * 100) : 100;
+  sendProgressUpdate(commandId, commandType, status, percent, total, done, status + " " + done + "/" + total);
+}
+
+async function rollback(journal, commandId, commandType) {
+  const errors = [];
+  for (let i = journal.length - 1; i >= 0; i--) {
+    reportProgress(commandId, commandType, "rolling_back", journal.length - 1 - i, journal.length);
+    try {
+      await journal[i](errors);
+    } catch (e) {
+      errors.push(e.message);
+    }
+  }
+  return errors;
+}
+
+function summarizeOperation(op, result) {
+  return {
+    ref: op.ref,
+    command: op.command,
+    id: result.id || result.nodeId || result.variableId,
+    applied: result.applied,
+    notApplied: result.notApplied
+  };
+}
+
+async function applyOperations(params) {
+  const operations = params.operations;
+  const timeoutMs = Math.min(Number(params.timeoutMs) || BATCH_DEFAULT_TIMEOUT_MS, BATCH_DEFAULT_TIMEOUT_MS);
+  await validateOperations(operations, params.allowDestructive === true);
+  const journal = [];
+  const refs = {};
+  const results = [];
+  const deletions = [];
+  const deleted = [];
+  const started = Date.now();
+  let index = 0;
+  try {
+    for (index = 0; index < operations.length; index++) {
+      if (Date.now() - started > timeoutMs) throw new Error("Batch exceeded " + timeoutMs + " ms; split it");
+      reportProgress(params.commandId, "apply_operations", "in_progress", index, operations.length);
+      const op = operations[index];
+      const opParams = resolveRefs(op.params || {}, refs);
+      if (op.command === "delete_node") {
+        deletions.push({ op: op, params: opParams, index: index });
+        continue;
+      }
+      const result = await executeOperation(op.command, opParams, journal);
+      if (op.ref) refs[op.ref] = Object.assign({ id: result.id || result.nodeId || result.variableId }, result);
+      results.push(summarizeOperation(op, result));
+    }
+    for (const deletion of deletions) {
+      index = deletion.index;
+      const result = await handleCommand("delete_node", deletion.params);
+      deleted.push(deletion.params.nodeId);
+      results.push(summarizeOperation(deletion.op, Object.assign({ id: deletion.params.nodeId }, result)));
+    }
+  } catch (error) {
+    const rollbackErrors = await rollback(journal, params.commandId, "apply_operations");
+    throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
+      failedAt: index,
+      command: operations[index].command,
+      error: error.message,
+      rolledBack: rollbackErrors.length === 0 && deleted.length === 0,
+      rollbackErrors: rollbackErrors,
+      deletedNotRestorable: deleted
+    }));
+  }
+  if (JSON.stringify(results).length > BATCH_MAX_RESPONSE_BYTES) {
+    return {
+      ok: true,
+      truncated: true,
+      results: results.map(function (r) { return { ref: r.ref, command: r.command, id: r.id }; })
+    };
+  }
+  return { ok: true, results: results };
+}
+
 async function handleCommand(command, params) {
   const result = await runCommand(command, params);
   return await verifyWrite(command, params || {}, result);
@@ -724,6 +1257,8 @@ async function verifyWrite(command, params, result) {
 
 async function runCommand(command, params) {
   switch (command) {
+    case "apply_operations":
+      return await applyOperations(params || {});
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
       // after Figma restarts (see plugin-autolaunch.ts).

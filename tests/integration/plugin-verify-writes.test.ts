@@ -104,7 +104,7 @@ describe("plugin: writes are read back", () => {
     vm.runInContext(CODE, sandbox);
     const verified: string[] = vm.runInContext("Object.keys(WRITE_CHECKS).concat(Object.keys(CREATE_CHECKS))", sandbox);
     const unverified: Record<string, string> = {
-      ping: "read", scan_text_nodes: "read", export_node_as_image: "read", load_font_async: "loads a font, writes nothing",
+      ping: "read", scan_text_nodes: "read", export_node_as_image: "read", load_font_async: "loads a font, writes nothing", apply_operations: "each operation is verified on its own",
       set_current_page: "blocked by the relay", notify: "UI toast, not a plugin command",
     };
     const commands = Array.from(CODE.matchAll(/^    case "([a-z_]+)":/gm), (m) => m[1]).filter((c) => !c.startsWith("get_"));
