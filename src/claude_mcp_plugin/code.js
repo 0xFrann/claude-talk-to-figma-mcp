@@ -205,7 +205,8 @@ const BATCH_NODE_WRITES = [
   "apply_variable_to_node"
 ];
 const BATCH_STYLE_WRITES = ["create_effect_style", "update_effect_style"];
-const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, BATCH_STYLE_WRITES, ["set_variable", "delete_node"]);
+const BATCH_STRUCTURE_WRITES = ["insert_child", "set_instance_variant", "set_reactions"];
+const BATCH_COMMANDS = BATCH_CREATES.concat(BATCH_NODE_WRITES, BATCH_STYLE_WRITES, BATCH_STRUCTURE_WRITES, ["set_variable", "delete_node"]);
 
 const BATCH_GEOMETRY_WRITES = ["resize_node", "set_auto_layout", "set_child_layout"];
 const BATCH_GEOMETRY_FIELDS = /^(width|height|min|max|padding|itemSpacing|counterAxisSpacing|horizontalPadding|verticalPadding|grid)/;
@@ -613,7 +614,206 @@ async function removeNodes(ids, errors) {
   }
 }
 
+async function snapshotChain(start) {
+  const chain = [];
+  for (let node = start; node && node.type !== "PAGE" && node.type !== "DOCUMENT"; node = node.parent) {
+    const props = {};
+    ANCESTOR_PROPS.forEach(function (key) {
+      const value = readProp(node, key);
+      if (value !== undefined) props[key] = value;
+    });
+    chain.push({ id: node.id, props: props });
+  }
+  return chain;
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map(function (k) { return JSON.stringify(k) + ":" + canonical(value[k]); }).join(",") + "}";
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+async function checkRestored(saved, errors) {
+  const node = await figma.getNodeByIdAsync(saved.id);
+  if (!node) return;
+  for (const key of SNAPSHOT_PROPS) {
+    if (!(key in saved.props)) continue;
+    if (saved.text && key === "fills") continue;
+    if (differs(node, key, saved.props[key])) errors.push(saved.id + " " + key + ": not restored");
+  }
+  if (saved.text && textChanged(node, saved.text)) errors.push(saved.id + " text: not restored");
+  for (const child of saved.children) await checkRestored(child, errors);
+}
+
+const PLACEMENT_PROPS = ["x", "y", "size", "layoutPositioning", "layoutAlign", "layoutGrow", "layoutSizingHorizontal", "layoutSizingVertical"];
+
+async function insertChildWithJournal(params, journal) {
+  const child = await getNodeByIdSafe(params.childId);
+  const parent = await getNodeByIdSafe(params.parentId);
+  if (!child || !parent || !child.parent) return await handleCommand("insert_child", params);
+  const origin = child.parent;
+  const place = { parentId: origin.id, index: origin.children.indexOf(child) };
+  const saved = await snapshotNode(child);
+  saved.ancestors = (await snapshotChain(origin)).concat(await snapshotChain(parent));
+  journal.push(function (errors) { return undoInsertChild(child.id, place, saved, errors); });
+  return await handleCommand("insert_child", params);
+}
+
+async function undoInsertChild(id, place, saved, errors) {
+  const node = await figma.getNodeByIdAsync(id);
+  const origin = await figma.getNodeByIdAsync(place.parentId);
+  if (!node) {
+    errors.push(id + ": node no longer exists");
+    return;
+  }
+  if (!origin) {
+    errors.push(id + ": its original parent " + place.parentId + " no longer exists");
+    return;
+  }
+  if (node.parent !== origin || origin.children.indexOf(node) !== place.index) {
+    try {
+      for (const candidate of [place.index, place.index + 1, place.index - 1]) {
+        if (candidate < 0 || candidate > origin.children.length) continue;
+        origin.insertChild(candidate, node);
+        if (origin.children.indexOf(node) === place.index) break;
+      }
+    } catch (e) {
+      errors.push(id + " parent: " + e.message);
+      return;
+    }
+  }
+  if (node.parent !== origin || origin.children.indexOf(node) !== place.index) {
+    errors.push(id + ": not back in " + place.parentId + " at position " + place.index);
+  }
+  await restoreNode(saved, errors);
+  for (const key of PLACEMENT_PROPS) {
+    if (key in saved.props && differs(node, key, saved.props[key])) errors.push(id + " " + key + ": not restored");
+  }
+}
+
+async function setVariantWithJournal(params, journal) {
+  const node = await getNodeByIdSafe(params.nodeId);
+  if (!node || node.type !== "INSTANCE") return await handleCommand("set_instance_variant", params);
+  const main = await node.getMainComponentAsync();
+  const before = {
+    main: main ? main.id : null,
+    properties: copyValue(node.componentProperties || {}),
+    saved: await snapshotNode(node, { left: BATCH_MAX_SNAPSHOT_NODES })
+  };
+  journal.push(function (errors) { return undoVariant(node.id, before, errors); });
+  return await handleCommand("set_instance_variant", params);
+}
+
+function propertyValues(properties, wantVariant) {
+  const values = {};
+  Object.keys(properties).forEach(function (key) {
+    if ((properties[key].type === "VARIANT") === wantVariant) values[key] = properties[key].value;
+  });
+  return values;
+}
+
+function changedValues(wanted, current) {
+  const changed = {};
+  Object.keys(wanted).forEach(function (key) {
+    if (!current[key] || current[key].value !== wanted[key]) changed[key] = wanted[key];
+  });
+  return changed;
+}
+
+async function undoVariant(id, before, errors) {
+  const node = await figma.getNodeByIdAsync(id);
+  if (!node) {
+    errors.push(id + ": node no longer exists");
+    return;
+  }
+  for (const wantVariant of [true, false]) {
+    const changed = changedValues(propertyValues(before.properties, wantVariant), node.componentProperties || {});
+    if (Object.keys(changed).length === 0) continue;
+    try {
+      node.setProperties(changed);
+    } catch (e) {
+      errors.push(id + " properties: " + e.message);
+    }
+  }
+  await restoreNode(before.saved, errors);
+  const main = await node.getMainComponentAsync();
+  if ((main ? main.id : null) !== before.main) errors.push(id + ": the main component is not the one it had");
+  const current = node.componentProperties || {};
+  Object.keys(before.properties).forEach(function (key) {
+    if (!current[key] || current[key].value !== before.properties[key].value) errors.push(id + " " + key + ": not restored");
+  });
+  await checkRestored(before.saved, errors);
+}
+
+async function overlayTargets(reactions) {
+  const targets = [];
+  if (!Array.isArray(reactions)) return targets;
+  for (const reaction of reactions) {
+    for (const action of (reaction && Array.isArray(reaction.actions) ? reaction.actions : [])) {
+      if (!action || action.type !== "NODE" || action.navigation !== "OVERLAY" || !action.destinationId) continue;
+      let target = await figma.getNodeByIdAsync(action.destinationId);
+      if (target && target.type === "INSTANCE") target = await target.getMainComponentAsync();
+      if (!target || targets.some(function (t) { return t.id === target.id; })) continue;
+      targets.push({
+        id: target.id,
+        position: target.overlayPositionType,
+        background: target.overlayBackgroundInteraction
+      });
+    }
+  }
+  return targets;
+}
+
+async function setReactionsWithJournal(params, journal) {
+  const node = await getNodeByIdSafe(params.nodeId);
+  if (!node) return await handleCommand("set_reactions", params);
+  const previous = copyValue(node.reactions || []);
+  const overlays = await overlayTargets(params.reactions);
+  journal.push(function (errors) { return undoReactions(node.id, previous, overlays, errors); });
+  return await handleCommand("set_reactions", params);
+}
+
+async function undoReactions(id, previous, overlays, errors) {
+  const node = await figma.getNodeByIdAsync(id);
+  if (!node) {
+    errors.push(id + ": node no longer exists");
+    return;
+  }
+  if (canonical(node.reactions || []) !== canonical(previous)) {
+    try {
+      await node.setReactionsAsync(previous);
+    } catch (e) {
+      try {
+        await node.setReactionsAsync(previous.map(function (r) {
+          return { trigger: r.trigger, actions: r.actions || (r.action ? [r.action] : []) };
+        }));
+      } catch (e2) {
+        errors.push(id + " reactions: " + e2.message);
+      }
+    }
+    if (canonical(node.reactions || []) !== canonical(previous)) errors.push(id + " reactions: not restored");
+  }
+  for (const saved of overlays) {
+    const target = await figma.getNodeByIdAsync(saved.id);
+    if (!target) continue;
+    for (const pair of [["overlayPositionType", saved.position], ["overlayBackgroundInteraction", saved.background]]) {
+      if (target[pair[0]] === pair[1]) continue;
+      try {
+        target[pair[0]] = pair[1];
+      } catch (e) {
+        errors.push(saved.id + " " + pair[0] + ": " + e.message);
+      }
+      if (target[pair[0]] !== pair[1]) errors.push(saved.id + " " + pair[0] + ": not restored");
+    }
+  }
+}
+
 async function executeOperation(command, params, journal) {
+  if (command === "insert_child") return await insertChildWithJournal(params, journal);
+  if (command === "set_instance_variant") return await setVariantWithJournal(params, journal);
+  if (command === "set_reactions") return await setReactionsWithJournal(params, journal);
   if (BATCH_CREATES.indexOf(command) !== -1) {
     const parent = await getNodeByIdSafe(params.parentId);
     if (!parent || !("appendChild" in parent)) throw new Error("Parent cannot hold children: " + params.parentId);
@@ -691,7 +891,7 @@ function summarizeOperation(op, result) {
   return {
     ref: op.ref,
     command: op.command,
-    id: result.id || result.nodeId || result.variableId,
+    id: result.id || result.nodeId || result.variableId || result.childId,
     applied: result.applied,
     notApplied: result.notApplied,
     detachedStyleId: result.detachedStyleId,
@@ -721,7 +921,7 @@ async function applyOperations(params) {
         continue;
       }
       const result = await executeOperation(op.command, opParams, journal);
-      if (op.ref) refs[op.ref] = Object.assign({ id: result.id || result.nodeId || result.variableId }, result);
+      if (op.ref) refs[op.ref] = Object.assign({ id: result.id || result.nodeId || result.variableId || result.childId }, result);
       results.push(summarizeOperation(op, result));
     }
     for (const deletion of deletions) {

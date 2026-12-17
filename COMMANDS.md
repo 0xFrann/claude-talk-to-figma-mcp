@@ -78,7 +78,7 @@ Every command that writes reads the document again. The answer shows `applied` w
 ]}
 ```
 
-`params` are the plugin params (colors go in `color`). Creations need `parentId`. `delete_node` needs `allowDestructive: true` and runs last. The plugin stops and undoes the batch after 90 s. A failure reports `failedAt`, `error`, `rolledBack` and `rollbackErrors`. Limits: values changed inside an instance stay as overrides equal to the old value, and closing the plugin in the middle leaves the batch half applied.
+`params` are the plugin params (colors go in `color`). Creations need `parentId`. `delete_node` needs `allowDestructive: true` and runs last. The plugin stops and undoes the batch after 90 s. A failure reports `failedAt`, `error`, `rolledBack` and `rollbackErrors`. `insert_child`, `set_instance_variant` and `set_reactions` also run in a batch, each with its own undo: `insert_child` puts the node back in its parent at its position, with `x`, `y`, size and layout properties (moves inside the same parent and between pages included); `set_instance_variant` goes back to the earlier variant and writes again the texts, visibility and properties the instance had (up to 500 nodes saved); `set_reactions` restores the earlier reactions, empty if there were none, and the overlay settings it changed on the destination. After undoing, the plugin reads each one back; whatever it cannot restore is in `rollbackErrors` and `rolledBack` is `false`. All three accept `$ref.id` from earlier operations (`nodeId`, `parentId`, `childId`, `destinationId`). Limits: values changed inside an instance stay as overrides equal to the old value, and closing the plugin in the middle leaves the batch half applied.
 
 ## Modification tools
 
