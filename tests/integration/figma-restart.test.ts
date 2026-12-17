@@ -349,3 +349,98 @@ describe("figma-restart plugin", () => {
     expect(r.out).toContain("answers ping");
   });
 });
+
+describe("figma-restart plugin reload by itself", () => {
+  const start = async (autoReload: boolean | number[], locked = false) => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = autoReload;
+    f.env.FIGMA_RESTART_SCREEN_LOCKED = locked ? "1" : "0";
+    return { plugin, pid };
+  };
+  const codeChange = (message = "fix(plugin): change (#2)") => f.commit(message, { "src/claude_mcp_plugin/code.js": "2;\n" });
+  const uiChange = () => f.commit("fix(plugin): ui (#3)", { "src/claude_mcp_plugin/code.js": "3;\n", "src/claude_mcp_plugin/ui.html": "<html></html>\n" });
+
+  it("does not use the menu when the plugin reloaded after the files changed", async () => {
+    await start(true);
+    const to = codeChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("reloaded by itself");
+    expect(f.relaunched()).toEqual([]);
+    expect(f.deployState().deployed).toBe(to);
+  });
+
+  it("goes on with a locked screen when only code.js changed and the plugin reloads", async () => {
+    await start(true, true);
+    codeChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual([]);
+  });
+
+  it("uses the menu when the plugin did not reload by itself", async () => {
+    await start(false);
+    codeChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual(["testchan"]);
+  });
+
+  it("rolls back and says why when the screen is locked and the plugin does not reload", async () => {
+    await start(false, true);
+    const from = f.head();
+    codeChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("the screen is locked");
+    expect(f.head()).toBe(from);
+    expect(f.relaunched()).toEqual([]);
+    expect(f.tagText(f.tags("rollback")[0])).toMatch(/screen is locked[\s\S]*rollback_ping: fail/);
+  });
+
+  it("applies the same wait in the rollback, and does not use the menu when the plugin reloads then", async () => {
+    await start([2], true);
+    const from = f.head();
+    codeChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.relaunched()).toEqual([]);
+    expect(f.tagText(f.tags("rollback")[0])).toContain("rollback_ping: ok");
+  });
+
+  it("keeps using the menu when ui.html changes, even if the plugin reloads", async () => {
+    await start(true);
+    uiChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(0);
+    expect(f.relaunched()).toEqual(["testchan"]);
+    expect(r.out).not.toContain("reloaded by itself");
+  });
+
+  it("refuses before moving anything when the menu is needed and the screen is locked", async () => {
+    await start(true, true);
+    const from = f.head();
+    uiChange();
+    const r = await f.run("deploy", "--idle", "1").done;
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("screen is locked");
+    expect(f.head()).toBe(from);
+    expect(f.relaunched()).toEqual([]);
+    expect(f.tags("rollback")).toEqual([]);
+  });
+
+  it("keeps the menu for plugin and all, and refuses them with a locked screen", async () => {
+    const { plugin } = await start(true);
+    expect(plugin).toBeDefined();
+    const ok = await f.run("plugin", "--idle", "1", "--no-build").done;
+    expect(ok.code).toBe(0);
+    expect(f.relaunched()).toEqual(["testchan"]);
+    f.env.FIGMA_RESTART_SCREEN_LOCKED = "1";
+    const refused = await f.run("plugin", "--idle", "1", "--no-build").done;
+    expect(refused.code).toBe(2);
+    expect(f.relaunched()).toEqual(["testchan"]);
+  });
+});

@@ -75,7 +75,7 @@ Those three are rules for agents, and the record is there so that breaking them 
 | Changed | Deploy does |
 |---|---|
 | `src/socket.ts` | build, restart the relay, check the plugin answers `ping` |
-| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file, check `ping` with a new `startedAt` |
+| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, first wait up to 15 s for the plugin to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
 | `src/talk_to_figma_mcp/**` | build. Sessions pick it up on `/mcp` → Reconnect or a new session |
 | anything else | fast-forward and build |
 | `package.json`, `bun.lock` | also `bun install --frozen-lockfile` |
@@ -89,6 +89,8 @@ After every build it starts the MCP server and asks it for its tools, so a build
 If the cause was not the commit (Figma was being closed, the disk was full), `--retry rollback-YYYYMMDD-N` deploys it again. A retry that fails too leaves another `rollback-*` tag, and each one has to be closed: one PR can carry several `Fixes-Rollback` lines, and `--retry` can be repeated. When `deploy` refuses, it prints the lines and the options that are missing.
 
 **An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, and restarts again what the interrupted one had restarted, even if `main` reverted that change since. If it was in the middle of a rollback, it finishes the rollback.
+
+**Locked screen.** When a deploy needs the Figma menu (a plugin file other than `code.js` changed) and a plugin is connected, a locked screen makes `deploy` refuse with exit 2 before moving anything. With only `code.js` changed it goes on, and if the plugin does not reload by itself it rolls back and says so.
 
 **Exit codes.** 2: refused, nothing was restarted. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
 

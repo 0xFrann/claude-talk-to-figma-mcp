@@ -25,6 +25,7 @@ Options:
   --retry <tag>    deploy again a commit that was rolled back, when the cause was not the commit
                    (repeat it for each rollback that deploy lists)
   --ping-timeout <s>  seconds a plugin has to answer after a restart (default 45)
+  --reload-wait <s>   seconds to wait for a plugin to reload by itself after code.js changed (default 15)
   --no-build       skip bun run build (relay, plugin, all)
   --no-record      do not tag the deploy or restart
   --here           allow moving the relay to --repo when it runs from another checkout
@@ -41,7 +42,7 @@ const LOCK = path.join(STATE_DIR, "restart.lock");
 const LOG = path.join(os.tmpdir(), "claude-talk-to-figma-socket.log");
 
 const argv = process.argv.slice(2);
-const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout"];
+const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout", "--reload-wait"];
 const flag = (name) => argv.includes(`--${name}`);
 const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
@@ -68,6 +69,7 @@ const ONLY_CHANNEL = opt("channel", null);
 const REF = opt("ref", "origin/main");
 const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
+const RELOAD_WAIT_S = Number(opt("reload-wait", 15));
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const RECORD = !flag("no-record");
@@ -386,6 +388,27 @@ function checkMcpStarts() {
   });
 }
 
+function screenLocked() {
+  if (process.env.FIGMA_RESTART_SCREEN_LOCKED) return process.env.FIGMA_RESTART_SCREEN_LOCKED === "1";
+  if (process.platform !== "darwin") return false;
+  try {
+    const out = execFileSync("ioreg", ["-n", "Root", "-d1", "-a"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+    return /<key>CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(out);
+  } catch {
+    return false;
+  }
+}
+
+async function waitForReload(channel, since) {
+  const until = Date.now() + RELOAD_WAIT_S * 1000;
+  for (;;) {
+    const { result } = await pingPlugin(channel);
+    if (result && startedAfter(result.startedAt, since)) return result;
+    if (Date.now() >= until) return null;
+    await sleep(500);
+  }
+}
+
 function relaunchPlugin(channel) {
   const cli = path.join(REPO, "dist", "talk_to_figma_mcp", "relaunch-plugin.js");
   if (!fs.existsSync(cli)) throw new Error(`${cli} missing; run bun run build`);
@@ -476,7 +499,7 @@ async function quietBaseline(watch) {
   return { connected, answering, startedAt };
 }
 
-async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart = () => {} }) {
+async function restartPieces({ relay, reopen, expect, startedAt = {}, since = null, onRestart = () => {} }) {
   if (relay) {
     const proc = relayProcess();
     if (!proc && (await listening())) throw new Error(`something listens on port ${PORT} but its process could not be found`);
@@ -484,32 +507,50 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart 
     await restartRelay(proc);
   }
   const failed = new Set();
+  const reasons = [];
+  const reloaded = new Set();
   const reopenedAt = {};
+  const fail = (ch, message) => {
+    failed.add(ch);
+    reasons.push(message);
+    log(`Plugin ${ch}: ${message}`);
+  };
+  for (const ch of reopen) onRestart({ plugin: ch });
+  if (since !== null && reopen.length) {
+    const waited = await Promise.all(reopen.map((ch) => waitForReload(ch, since)));
+    reopen.forEach((ch, i) => {
+      if (!waited[i]) return;
+      reloaded.add(ch);
+      log(`Plugin ${ch}: reloaded by itself after the files changed (started ${waited[i].startedAt}); the menu and the screen were not used.`);
+    });
+  }
   for (const ch of reopen) {
-    onRestart({ plugin: ch });
+    if (reloaded.has(ch)) continue;
+    if (since !== null && screenLocked()) {
+      fail(ch, `did not reload by itself within ${RELOAD_WAIT_S} s after code.js changed, and the screen is locked, so the Figma menu cannot be used.`);
+      continue;
+    }
     reopenedAt[ch] = Date.now();
     try {
       log(`Plugin ${ch}: ${relaunchPlugin(ch)}`);
     } catch (e) {
-      failed.add(ch);
-      log(`Plugin ${ch}: reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
+      fail(ch, `reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
     }
   }
   for (const ch of expect) {
-    if (failed.has(ch)) continue;
+    if (failed.has(ch) || reloaded.has(ch)) continue;
     const { answer: r, old } = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
     if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
     else {
-      failed.add(ch);
-      log(old
-        ? `Plugin ${ch}: only the copy from before the reopen answered within ${PING_TIMEOUT_S} s (started ${old.startedAt ?? "unknown"}); the new one never showed up.`
-        : `Plugin ${ch}: no answer within ${PING_TIMEOUT_S} s.`);
+      fail(ch, old
+        ? `only the copy from before the reopen answered within ${PING_TIMEOUT_S} s (started ${old.startedAt ?? "unknown"}); the new one never showed up.`
+        : `no answer within ${PING_TIMEOUT_S} s.`);
     }
   }
   const checked = [...new Set([...reopen, ...expect])];
   if (!checked.length) log("No plugin was answering before: nothing to check. Agents' first command autolaunches the plugin.");
   const ok = failed.size === 0;
-  return { ok, ping: checked.length ? (ok ? "ok" : "fail") : "skipped" };
+  return { ok, ping: checked.length ? (ok ? "ok" : "fail") : "skipped", reason: reasons[0] };
 }
 
 function nextTag(prefix) {
@@ -570,6 +611,9 @@ async function restartTarget(state, proc) {
   const doPlugin = target === "plugin" || target === "all";
   const built = !flag("no-build");
   if (doRelay) checkRelayOrigin(proc);
+  if (doPlugin && !DRY && screenLocked()) {
+    throw new Refused("the screen is locked and reopening the plugin needs the Figma menu. Nothing was changed; unlock the screen and try again.");
+  }
   if (DRY) {
     log(`Dry run. Would: wait for ${IDLE_S} s of quiet; ${built ? "bun run build; check the MCP server starts; " : ""}` +
       `${doRelay ? `restart the relay from ${REPO}/dist/socket.js; ` : ""}` +
@@ -613,7 +657,9 @@ async function restartTarget(state, proc) {
 
 function changedPieces(from, to) {
   const files = git("diff", "--name-only", from, to).split("\n").filter(Boolean);
+  const pluginFiles = files.filter((f) => f.startsWith("src/claude_mcp_plugin/"));
   return {
+    reloadsByItself: pluginFiles.length > 0 && pluginFiles.every((f) => f === "src/claude_mcp_plugin/code.js"),
     relay: files.includes("src/socket.ts"),
     plugin: files.some((f) => f.startsWith("src/claude_mcp_plugin/")),
     mcp: files.some((f) => f.startsWith("src/talk_to_figma_mcp/")),
@@ -666,6 +712,7 @@ async function rollback(pending) {
   pending.step = "rollback";
   writeDeployState({ deployed: pending.from, pending });
   log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
+  const since = Date.now();
   try {
     moveTo(pending.from, pending.install, "back");
   } catch (e) {
@@ -675,7 +722,12 @@ async function rollback(pending) {
   if (pending.restarted.relay || pending.restarted.plugins.length) {
     await settle(60);
     try {
-      const back = await restartPieces({ relay: pending.restarted.relay, reopen: pending.restarted.plugins, expect: pending.expect });
+      const back = await restartPieces({
+        relay: pending.restarted.relay,
+        reopen: pending.restarted.plugins,
+        expect: pending.expect,
+        since: pending.autoReload ? since : null,
+      });
       rollbackPing = back.ping;
     } catch (e) {
       rollbackPing = `error: ${(e.message || String(e)).split("\n")[0]}`;
@@ -738,18 +790,27 @@ async function deploy(state, proc) {
   const prs = prsBetween(from, to);
   const restarts = { relay: pieces.relay && state !== "down", plugin: pieces.plugin && state !== "down" };
   const needsQuiet = restarts.relay || restarts.plugin;
+  const autoReload = restarts.plugin && pieces.reloadsByItself && !left;
   const what = [pieces.relay && "relay", pieces.plugin && "plugin", pieces.mcp && "mcp"].filter(Boolean);
   log(`Deploy ${from.slice(0, 12)} → ${to.slice(0, 12)} (PRs ${prs.map((n) => `#${n}`).join(", ") || "none"}). Changes: ${what.join(", ") || "no running piece"}.`);
   if (restarts.relay) checkRelayOrigin(proc);
   if (DRY) {
     log(`Dry run. Would: fast-forward to ${to.slice(0, 12)}; ${pieces.install ? "bun install; " : ""}bun run build; check the MCP server starts; ` +
-      `${needsQuiet ? `wait for ${IDLE_S} s of quiet; ` : ""}${restarts.relay ? "restart the relay; " : ""}${restarts.plugin ? "reopen the connected plugins; " : ""}tag live-*.`);
+      `${needsQuiet ? `wait for ${IDLE_S} s of quiet; ` : ""}${restarts.relay ? "restart the relay; " : ""}${restarts.plugin ? (autoReload ? `wait up to ${RELOAD_WAIT_S} s for the connected plugins to reload by themselves, then reopen the ones that did not; ` : "reopen the connected plugins; ") : ""}tag live-*.`);
     return 0;
   }
 
+  if (restarts.plugin && !autoReload) {
+    const now = await relayState();
+    const open = now.s ? now.s.pluginChannels.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL) : [];
+    if (open.length && screenLocked()) {
+      throw new Refused("the screen is locked and this deploy changes plugin files that need the Figma menu to reload. Nothing was moved; unlock the screen and try again.");
+    }
+  }
   const watch = new QuietWatch();
   if (needsQuiet) await ensureQuiet(watch);
   const pending = {
+    autoReload,
     step: "deploy",
     from,
     to,
@@ -772,6 +833,7 @@ async function deploy(state, proc) {
   writeDeployState({ deployed: from, pending });
 
   try {
+    const since = Date.now();
     moveTo(to, pieces.install, "forward");
     await checkMcpStarts();
     if (needsQuiet) {
@@ -782,6 +844,7 @@ async function deploy(state, proc) {
         reopen: restarts.plugin ? before.answering : [],
         expect: before.answering,
         startedAt: before.startedAt,
+        since: autoReload ? since : null,
         onRestart: ({ relay, plugin }) => {
           if (relay) pending.restarted.relay = true;
           if (plugin) pending.restarted.plugins.push(plugin);
@@ -789,7 +852,7 @@ async function deploy(state, proc) {
         },
       });
       pending.ping = result.ping;
-      if (!result.ok) throw new Error("the plugin did not answer ping after the restart");
+      if (!result.ok) throw new Error(`the plugin did not answer ping after the restart${result.reason ? `: ${result.reason}` : ""}`);
     }
   } catch (e) {
     if (e instanceof Refused) {

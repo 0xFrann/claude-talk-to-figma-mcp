@@ -86,6 +86,7 @@ export class DeployFixture {
       HOME: home,
       TMPDIR: this.dir,
       FIXTURE_DIR: this.dir,
+      FIGMA_RESTART_SCREEN_LOCKED: "0",
       FIGMA_SOCKET_PORT: String(this.port),
       ORCA_AGENT_SESSION_ID: "11111111-1111-4111-8111-111111111111",
       GIT_CONFIG_GLOBAL: "/dev/null",
@@ -178,7 +179,7 @@ export class DeployFixture {
   run(...args: string[]): Run {
     const child = spawn(
       process.execPath,
-      [path.join(ROOT, "scripts/figma-restart.mjs"), ...args, "--repo", this.live, "--port", String(this.port), "--ping-timeout", "4"],
+      [path.join(ROOT, "scripts/figma-restart.mjs"), ...args, "--repo", this.live, "--port", String(this.port), "--ping-timeout", "4", ...(args.includes("--reload-wait") ? [] : ["--reload-wait", "2"])],
       { env: this.env, detached: true, stdio: ["ignore", "pipe", "pipe"] }
     );
     this.runs.push(child);
@@ -229,6 +230,9 @@ class FakePlugin {
   answers = true;
   comesBack = true;
   frozenStartedAt?: string;
+  autoReload: boolean | number[] = false;
+  private codeMtime = 0;
+  private codeChanges = 0;
   held: (() => void)[] = [];
   private startedAt = new Date().toISOString();
   private ws?: WebSocket;
@@ -238,7 +242,16 @@ class FakePlugin {
   constructor(private fixture: DeployFixture) {
     this.connect();
     let seen = 0;
+    const code = path.join(fixture.live, "src/claude_mcp_plugin/code.js");
+    this.codeMtime = fs.statSync(code).mtimeMs;
     this.timer = setInterval(() => {
+      const mtime = fs.statSync(code).mtimeMs;
+      if (mtime !== this.codeMtime) {
+        this.codeMtime = mtime;
+        this.codeChanges++;
+        const reloads = this.autoReload === true || (Array.isArray(this.autoReload) && this.autoReload.includes(this.codeChanges));
+        if (reloads) this.startedAt = new Date().toISOString();
+      }
       const n = fixture.relaunched().length;
       if (n > seen) this.startedAt = new Date().toISOString();
       seen = n;
