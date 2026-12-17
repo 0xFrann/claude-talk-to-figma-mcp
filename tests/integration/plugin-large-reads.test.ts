@@ -286,7 +286,12 @@ describe("plugin: scan_text_nodes maxResults", () => {
 
 describe("plugin: scan_text_nodes highlight is opt-in", () => {
   it("does not touch fills or wait by default", async () => {
-    const h = createHarness();
+    const timers: number[] = [];
+    const recordingSetTimeout = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+      timers.push(ms ?? 0);
+      return setTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+    const h = createHarness({ setTimeout: recordingSetTimeout });
     const root = h.mk("3:1", "FRAME", {});
     const writes: any[] = [];
     for (let i = 0; i < 5; i++) {
@@ -295,11 +300,10 @@ describe("plugin: scan_text_nodes highlight is opt-in", () => {
       Object.defineProperty(t, "fills", { get: () => fills, set: (v) => { writes.push(v); fills = v; } });
       root.appendChild(t);
     }
-    const t0 = Date.now();
     await h.run("scan_text_nodes", { nodeId: "3:1", useChunking: true, chunkSize: 2 });
     await h.run("scan_text_nodes", { nodeId: "3:1", useChunking: false });
     expect(writes).toHaveLength(0);
-    expect(Date.now() - t0).toBeLessThan(100);
+    expect(timers).toEqual([]);
   });
 
   it("highlight:true changes fills and restores them", async () => {
