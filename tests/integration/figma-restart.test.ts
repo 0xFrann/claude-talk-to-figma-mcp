@@ -728,3 +728,286 @@ describe("figma-restart review of the reload by itself", () => {
     expect(r.out).toContain("Reconnect");
   });
 });
+
+describe("figma-restart decision table", () => {
+  const code = (n = 2, extra: Record<string, string> = {}) =>
+    f.commit(`fix(plugin): change (#${n})`, { "src/claude_mcp_plugin/code.js": `${n};\n`, ...extra });
+  const screen = (value: string) => { f.env.FIGMA_RESTART_SCREEN_LOCKED = value; };
+  const wait = (...extra: string[]) => ["deploy", "--idle", "1", "--rollback-wait", "3", ...extra];
+  const setUp = async (autoReload = true) => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = autoReload;
+    return { from, plugin };
+  };
+  const commandInFlight = async (plugin: any, agent: any) => {
+    const id = agent.send("get_selection");
+    await until("the command to reach the plugin", () => plugin.held.length === 1);
+    return id;
+  };
+
+  it("row 1: refuses before moving when the menu is needed and the screen is locked or unknown", async () => {
+    const { from } = await setUp();
+    screen("1");
+    code(2, { "src/claude_mcp_plugin/ui.html": "<html></html>\n" });
+    const locked = await f.run(...wait()).done;
+    expect(locked.code).toBe(2);
+    expect(f.head()).toBe(from);
+    screen("unknown");
+    const unknown = await f.run(...wait()).done;
+    expect(unknown.code).toBe(2);
+    expect(f.head()).toBe(from);
+    expect(f.relaunched()).toEqual([]);
+  });
+
+  it("row 2: refuses when commands do not finish and the deploy would restart something", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    await commandInFlight(plugin, agent);
+    code();
+    const r = await f.run("deploy", "--idle", "1", "--wait", "2").done;
+    expect(r.code).toBe(2);
+    expect(f.head()).toBe(from);
+    expect(plugin.codeChanges).toBe(0);
+  });
+
+  it("row 3: goes on with a locked screen when only code.js changed and the plugin reloads", async () => {
+    const { plugin } = await setUp();
+    screen("1");
+    code();
+    const r = await f.run(...wait()).done;
+    expect(r.code).toBe(0);
+    expect(plugin.codeChanges).toBe(1);
+    expect(f.relaunched()).toEqual([]);
+  });
+
+  it("row 4: goes back at once when only the MCP server changed, with a command in flight", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    const id = await commandInFlight(plugin, agent);
+    f.commit("fix(mcp): server that does not start (#2)", { "src/talk_to_figma_mcp/server.js": "process.exit(1);\n" });
+    const r = await f.run("deploy", "--idle", "1", "--rollback-wait", "30").done;
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("still in flight");
+    expect(f.head()).toBe(from);
+    expect(plugin.codeChanges).toBe(0);
+    expect(plugin.held.length).toBe(1);
+    plugin.held[0]();
+    await until("the answer", () => agent.results[id]);
+    expect(f.tags("rollback")).toHaveLength(1);
+  });
+
+  it("row 4: goes back at once when only the dependencies changed", async () => {
+    const { from } = await setUp();
+    const agent = await f.agent();
+    expect(agent).toBeDefined();
+    f.commit("chore(deps): bump (#2)", { "package.json": JSON.stringify({ type: "module", scripts: { build: "bun build.mjs" }, license: "MIT" }) });
+    f.commit("fix(mcp): server that does not start (#3)", { "src/talk_to_figma_mcp/server.js": "process.exit(1);\n" });
+    const r = await f.run("deploy", "--idle", "1", "--rollback-wait", "30").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(r.out).not.toContain("still in flight");
+  });
+
+  it("row 5: goes back at once when the new plugin stays connected but does not answer", async () => {
+    const { from, plugin } = await setUp();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n" });
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--rollback-wait", "30");
+    await until("the first reload", () => plugin.codeChanges === 1);
+    plugin.answers = false;
+    f.release();
+    const r = await run.done;
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("still in flight");
+    expect(f.head()).toBe(from);
+    expect(f.tags("rollback")).toHaveLength(1);
+    expect(f.deployState().pending).toBeNull();
+  });
+
+  it("row 5: goes back at once when a plugin that never answered has a command in flight", async () => {
+    f.markDeployed();
+    const from = f.head();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    plugin.answers = false;
+    const agent = await f.agent();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--rollback-wait", "30");
+    await until("the build", () => f.builds() === 1);
+    agent.send("get_selection");
+    await sleep(500);
+    f.release();
+    const r = await run.done;
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("still in flight");
+    expect(f.head()).toBe(from);
+  });
+
+  it("row 5: goes back at once when the new plugin disconnects", async () => {
+    const { from, plugin } = await setUp();
+    plugin.dieAt = [1];
+    code();
+    const r = await f.run("deploy", "--idle", "1", "--rollback-wait", "30").done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(f.tagText(f.tags("rollback")[0])).toContain("rollback_ping: ok");
+  });
+
+  it("row 6: goes back at once when the plugin answers and nobody has a command", async () => {
+    const { from, plugin } = await setUp();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    const r = await f.run("deploy", "--idle", "1", "--rollback-wait", "30").done;
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("still in flight");
+    expect(f.head()).toBe(from);
+    expect(plugin.codeChanges).toBe(2);
+  });
+
+  it("row 7: waits for the command to finish and then goes back", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--rollback-wait", "30");
+    await until("the build", () => f.builds() === 1);
+    const id = await commandInFlight(plugin, agent);
+    f.release();
+    await until("the rollback to start", () => run.output().includes("Rolling back"), 40_000);
+    await sleep(2000);
+    expect(f.head()).not.toBe(from);
+    plugin.held[0]();
+    await until("the answer", () => agent.results[id]);
+    const r = await run.done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+  });
+
+  it("row 8: postpones when the command does not finish, and says the next deploy finishes it first", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    const to = f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    f.hold();
+    const run = f.run(...wait());
+    await until("the build", () => f.builds() === 1);
+    await commandInFlight(plugin, agent);
+    f.release();
+    const r = await run.done;
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("finishes this rollback first");
+    expect(f.head()).toBe(to);
+    expect(f.tags("rollback")).toEqual([]);
+    expect(f.deployState().pending.step).toBe("rollback");
+    expect(f.deployState().deployed).toBe(from);
+  });
+
+  it("row 8: postpones the undo when the relay did not go quiet after the build, and finishes it without a rollback tag", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    code();
+    f.hold();
+    const run = f.run("deploy", "--idle", "1", "--wait", "2", "--rollback-wait", "2");
+    await until("the build", () => f.builds() === 1);
+    await commandInFlight(plugin, agent);
+    f.release();
+    const first = await run.done;
+    expect(first.code).toBe(1);
+    expect(first.out).toContain("finishes this rollback first");
+    expect(f.head()).not.toBe(from);
+    screen("1");
+    plugin.held[0]();
+    await sleep(500);
+    const again = await f.run("deploy", "--idle", "1", "--rollback-wait", "5").done;
+    expect(again.code).toBe(2);
+    expect(again.out).toContain("finishing the postponed rollback");
+    expect(f.head()).toBe(from);
+    expect(f.tags("rollback")).toEqual([]);
+    expect(f.deployState()).toMatchObject({ deployed: from, pending: null });
+  });
+
+  it("row 9: goes back with a locked screen and leaves the plugin it could not reopen unchecked", async () => {
+    const { from, plugin } = await setUp();
+    plugin.dieAt = [1, 2];
+    screen("1");
+    code();
+    const r = await f.run(...wait()).done;
+    expect(r.code).toBe(1);
+    expect(f.head()).toBe(from);
+    expect(r.out).toContain("screen is locked");
+    expect(f.deployState().unverified).toEqual(["testchan"]);
+  });
+
+  it("row 10: the next deploy finishes a postponed rollback before deploying anything", async () => {
+    const { from, plugin } = await setUp();
+    const agent = await f.agent();
+    f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n", "src/broken": "x" });
+    f.hold();
+    const run = f.run(...wait());
+    await until("the build", () => f.builds() === 1);
+    await commandInFlight(plugin, agent);
+    f.release();
+    await run.done;
+    plugin.held[0]();
+    await sleep(500);
+    const again = await f.run("deploy", "--idle", "1", "--rollback-wait", "10").done;
+    expect(again.code).toBe(1);
+    expect(again.out).toContain("finishing the postponed rollback");
+    expect(f.head()).toBe(from);
+    expect(f.tagText(f.tags("rollback")[0])).toContain("rollback_deferred: 1");
+    expect(f.deployState().pending).toBeNull();
+  });
+
+  describe("unverified plugins", () => {
+    const writeUnverified = (channels: string[]) => {
+      const state = f.deployState();
+      fs.writeFileSync(path.join(f.live, ".git/figma-deploy.json"), JSON.stringify({ ...state, unverified: channels }));
+    };
+
+    it("plugin reopens the unverified ones too and removes only those that answered", async () => {
+      f.markDeployed();
+      await f.startRelay();
+      await f.plugin();
+      writeUnverified(["testchan", "gone"]);
+      const r = await f.run("plugin", "--idle", "1", "--no-build").done;
+      expect(r.code).toBe(1);
+      expect(f.relaunched()).toEqual(expect.arrayContaining(["testchan", "gone"]));
+      expect(f.deployState().unverified).toEqual(["gone"]);
+    });
+
+    it("all removes only those that answered", async () => {
+      f.markDeployed();
+      await f.startRelay();
+      await f.plugin();
+      writeUnverified(["testchan", "gone"]);
+      const r = await f.run("all", "--idle", "1", "--no-build").done;
+      expect(r.code).toBe(1);
+      expect(f.deployState().unverified).toEqual(["gone"]);
+    });
+
+    it("a file closed on purpose leaves the list only when the runner asks, and the tag says so", async () => {
+      f.markDeployed();
+      await f.startRelay();
+      writeUnverified(["gone"]);
+      code();
+      const r = await f.run(...wait("--drop-unverified", "gone")).done;
+      expect(r.code).toBe(0);
+      expect(r.out).toContain("--drop-unverified");
+      expect(f.deployState().unverified ?? []).toEqual([]);
+      expect(f.tagText(f.tags("live")[0])).toContain("dropped_unverified: gone");
+    });
+
+    it("without the flag a plugin that stays down keeps the deploy failing", async () => {
+      f.markDeployed();
+      await f.startRelay();
+      writeUnverified(["gone"]);
+      code();
+      const r = await f.run(...wait()).done;
+      expect(r.code).toBe(1);
+      expect(f.deployState().unverified).toEqual(["gone"]);
+    });
+  });
+});

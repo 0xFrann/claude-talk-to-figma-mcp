@@ -26,6 +26,9 @@ Options:
                    (repeat it for each rollback that deploy lists)
   --ping-timeout <s>  seconds a plugin has to answer after a restart (default 45)
   --reload-wait <s>   seconds to wait for a plugin to reload by itself after code.js changed (default 15)
+  --rollback-wait <s> seconds a rollback waits for an agent's command before it postpones itself (default 60)
+  --drop-unverified <channel>  stop checking a plugin left unchecked by a failed rollback, because its file was closed on purpose
+                   (repeat it for each channel; it goes in the output and in the tag)
   --no-build       skip bun run build (relay, plugin, all)
   --no-record      do not tag the deploy or restart
   --here           allow moving the relay to --repo when it runs from another checkout
@@ -33,7 +36,7 @@ Options:
   --dry-run        say what would happen, change nothing
   --port <n>       relay port (default FIGMA_SOCKET_PORT or 3055)
 
-Exit codes: 0 done, 2 refused or deferred (nothing changed), 1 failed. See docs/restarting.md and docs/ops.md.`;
+Exit codes: 0 done, 2 refused (usually nothing was restarted; the output says if plugins were reloaded and put back), 1 failed (a rollback, or one postponed: the output says which). See docs/restarting.md and docs/ops.md.`;
 
 const WebSocketClient = globalThis.WebSocket ?? (await import("ws")).default;
 const SCRIPT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,7 +45,7 @@ const LOCK = path.join(STATE_DIR, "restart.lock");
 const LOG = path.join(os.tmpdir(), "claude-talk-to-figma-socket.log");
 
 const argv = process.argv.slice(2);
-const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout", "--reload-wait"];
+const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout", "--reload-wait", "--rollback-wait", "--drop-unverified"];
 const flag = (name) => argv.includes(`--${name}`);
 const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
@@ -68,6 +71,7 @@ const WAIT_S = Math.max(Number(opt("wait", IDLE_S)), IDLE_S);
 const ONLY_CHANNEL = opt("channel", null);
 const REF = opt("ref", "origin/main");
 const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
+const DROP_UNVERIFIED = argv.filter((_, i) => argv[i - 1] === "--drop-unverified");
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
 const RELOAD_WAIT_S = Number(opt("reload-wait", 15));
 const ROLLBACK_WAIT_S = Number(opt("rollback-wait", 60));
@@ -127,6 +131,11 @@ function describe(s) {
 
 const inFlight = (s) => s.pending > 0 || s.queued > 0 || s.processing;
 
+const agentInFlight = (status, s) =>
+  status && status.queue && Array.isArray(status.queue.channels)
+    ? status.queue.channels.some((c) => agentWorkOn(status, c.channel))
+    : inFlight(s);
+
 function listening() {
   return new Promise((resolve) => {
     const socket = net.connect({ host: "127.0.0.1", port: PORT });
@@ -156,7 +165,7 @@ class QuietWatch {
   last = null;
 
   async poll({ ownCommands = 0 } = {}) {
-    const { state, s } = await relayState();
+    const { state, status, s } = await relayState();
     const now = Date.now();
     this.last = s;
     this.down = state === "down";
@@ -168,7 +177,7 @@ class QuietWatch {
     }
     this.agents = s.agents;
     const expected = this.lastSeen === null ? null : this.lastSeen + ownCommands;
-    if (inFlight(s)) {
+    if (agentInFlight(status, s)) {
       this.quietSince = null;
       this.reason = "commands are in flight";
     } else {
@@ -281,7 +290,38 @@ async function restartRelay(proc) {
   throw new Error(`relay did not answer ${STATUS_URL} within 10 s; see ${LOG}`);
 }
 
-function pingPlugin(channel, timeoutMs = 4000) {
+const COMMAND_TIMEOUT_MS = (() => {
+  const value = Number(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS);
+  return Number.isInteger(value) && value >= 90_000 ? value : 120_000;
+})();
+const ownBusy = new Map();
+const mutePlugins = new Set();
+
+function channelLoad(status, channel) {
+  const entry = ((status && status.queue && status.queue.channels) || []).find((c) => c.channel === channel);
+  return entry ? { queued: entry.queueDepth, processing: entry.isProcessing } : { queued: 0, processing: false };
+}
+
+function agentWorkOn(status, channel) {
+  const { queued, processing } = channelLoad(status, channel);
+  const own = ownBusy.get(channel);
+  const ours = processing && own !== undefined && Date.now() < own ? 1 : 0;
+  return queued + (processing ? 1 : 0) - ours > 0;
+}
+
+async function pingPlugin(channel, timeoutMs = 4000) {
+  const before = await getStatus();
+  const idle = !before || (() => {
+    const load = channelLoad(before, channel);
+    return !load.processing && load.queued === 0;
+  })();
+  const out = await sendPing(channel, timeoutMs);
+  if (out.result) ownBusy.delete(channel);
+  else if (idle && out.sent) ownBusy.set(channel, Date.now() + COMMAND_TIMEOUT_MS + 3000);
+  return out;
+}
+
+function sendPing(channel, timeoutMs) {
   return new Promise((resolve) => {
     let ws;
     let sent = 0;
@@ -560,6 +600,7 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, since = nu
     const { answer: r, old } = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
     if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
     else {
+      mutePlugins.add(ch);
       fail(ch, old
         ? `only the copy from before the reopen answered within ${PING_TIMEOUT_S} s (started ${old.startedAt ?? "unknown"}); the new one never showed up.`
         : `no answer within ${PING_TIMEOUT_S} s.`);
@@ -568,7 +609,8 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, since = nu
   const checked = [...new Set([...reopen, ...expect])];
   if (!checked.length) log("No plugin was answering before: nothing to check. Agents' first command autolaunches the plugin.");
   const ok = failed.size === 0;
-  return { ok, ping: checked.length ? (ok ? "ok" : "fail") : "skipped", reason: reasons[0] };
+  const answered = checked.filter((ch) => !failed.has(ch));
+  return { ok, answered, ping: checked.length ? (ok ? "ok" : "fail") : "skipped", reason: reasons[0] };
 }
 
 function nextTag(prefix) {
@@ -648,15 +690,24 @@ async function restartTarget(state, proc) {
     await checkMcpStarts();
   }
   const before = await quietBaseline(watch);
+  const stored = readDeployState();
+  const droppedNow = (stored.unverified || []).filter((ch) => DROP_UNVERIFIED.includes(ch));
+  const unverifiedNow = (stored.unverified || []).filter((ch) => !droppedNow.includes(ch));
+  if (droppedNow.length) {
+    log(`--drop-unverified: ${droppedNow.join(", ")} removed from the unverified list at the request of ${WHO}; they will not be reopened or checked.`);
+    writeDeployState({ ...stored, unverified: unverifiedNow });
+  }
   const wanted = ONLY_CHANNEL ? [ONLY_CHANNEL] : before.connected.length ? before.connected : rememberedChannels();
-  const reopen = doPlugin ? wanted : [];
+  const reopen = doPlugin ? [...new Set([...wanted, ...unverifiedNow.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL)])] : [];
   const result = await restartPieces({
     relay: doRelay,
     reopen,
     expect: doPlugin ? [...new Set([...reopen, ...before.answering])] : before.answering,
     startedAt: before.startedAt,
   });
-  if (doPlugin && result.ok && readDeployState().unverified) writeDeployState({ ...readDeployState(), unverified: [] });
+  if (doPlugin && stored.unverified) {
+    writeDeployState({ ...readDeployState(), unverified: unverifiedNow.filter((ch) => !result.answered.includes(ch)) });
+  }
   const head = checkoutOnMain();
   if (!head) {
     log(`Not recorded: ${REPO} is not a clean main on ${REF}.`);
@@ -669,6 +720,7 @@ async function restartTarget(state, proc) {
     agents_at_restart: watch.agents,
     forced: Boolean(watch.forced),
     ping: result.ping,
+    ...(droppedNow.length ? { dropped_unverified: droppedNow.join(", ") } : {}),
   });
   if (target === "all" && built && result.ok) {
     writeDeployState({ deployed: head, pending: null });
@@ -717,27 +769,35 @@ function moveTo(sha, install, how) {
   build();
 }
 
-async function settle(seconds) {
-  const until = Date.now() + seconds * 1000;
-  for (;;) {
-    const { state, s } = await relayState();
-    if (state !== "up" || !inFlight(s)) return true;
-    if (Date.now() >= until) return false;
-    await sleep(500);
-  }
-}
-
 class RollbackWaiting extends Error {}
 
+function movingBackTouchesLivePieces(pending) {
+  return changedPieces(pending.from, pending.to).plugin || pending.restarted.relay;
+}
+
 async function calmBeforeMove(pending) {
-  const { s } = await relayState();
-  if (!s || !s.pluginChannels.length) return;
-  if (await settle(ROLLBACK_WAIT_S)) return;
+  if (!movingBackTouchesLivePieces(pending)) return;
+  const photo = Object.keys(pending.snapshot || {});
+  const protectedChannels = async () => {
+    const { status, s } = await relayState();
+    if (!status) return [];
+    return photo.filter((ch) => s.pluginChannels.includes(ch) && !mutePlugins.has(ch) && agentWorkOn(status, ch));
+  };
+  let busy = await protectedChannels();
+  if (!busy.length) return;
+  log(`A command from an agent is in flight on ${busy.join(", ")}. Moving the files back reloads the plugin and would cut it; waiting up to ${ROLLBACK_WAIT_S} s for it to finish.`);
+  const until = Date.now() + ROLLBACK_WAIT_S * 1000;
+  while (busy.length && Date.now() < until) {
+    await sleep(500);
+    busy = await protectedChannels();
+  }
+  if (!busy.length) return;
   pending.deferred = (pending.deferred || 0) + 1;
+  pending.step = "rollback";
   writeDeployState({ deployed: pending.from, pending });
   throw new RollbackWaiting(
-    `Commands were still in flight after ${ROLLBACK_WAIT_S} s. Putting ${pending.from.slice(0, 12)} back moves the plugin files and reloads the plugin, which would cut them, so nothing was moved: ` +
-    `${REPO} stays on ${pending.to.slice(0, 12)} until they finish. Run deploy again to finish it.`
+    `A command from an agent was still in flight on ${busy.join(", ")} after ${ROLLBACK_WAIT_S} s. Putting ${pending.from.slice(0, 12)} back moves the plugin files and reloads the plugin, which would cut it, so nothing was moved: ` +
+    `${REPO} stays on ${pending.to.slice(0, 12)}. Run deploy again: it finishes this rollback first, before deploying anything.`
   );
 }
 
@@ -751,7 +811,7 @@ async function putBack(pending) {
   }
   if (!pending.restarted.relay && !pending.restarted.plugins.length) {
     log("Nothing had been restarted, so nothing is restarted now.");
-    return "skipped";
+    return { ping: "skipped", answered: [] };
   }
   try {
     const back = await restartPieces({
@@ -761,9 +821,9 @@ async function putBack(pending) {
       startedAt: pending.mid || {},
       since: pending.autoReload ? since : null,
     });
-    return back.ping;
+    return { ping: back.ping, answered: back.answered };
   } catch (e) {
-    return `error: ${(e.message || String(e)).split("\n")[0]}`;
+    return { ping: `error: ${(e.message || String(e)).split("\n")[0]}`, answered: [] };
   }
 }
 
@@ -802,18 +862,24 @@ async function reloadedPlugins(pending, prior, waitForChange) {
 async function rollback(pending) {
   pending.step = "rollback";
   writeDeployState({ deployed: pending.from, pending });
-  log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
-  const rollbackPing = await putBack(pending);
+  if (pending.undoOnly) log(`Putting ${pending.from.slice(0, 12)} back.`);
+  else log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
+  const outcome = await putBack(pending);
+  const unverified = pending.restarted.plugins.filter((ch) => !outcome.answered.includes(ch));
+  if (pending.undoOnly) {
+    writeDeployState({ deployed: pending.from, pending: null, unverified });
+    throw new Refused(`${pending.reason.replace("Nothing was restarted; try again", "The deploy was undone; try again")} Plugin(s) ${pending.restarted.plugins.join(", ")} had reloaded with the new code while the deploy waited; they were put back (ping after that: ${outcome.ping}).`);
+  }
   record("rollback", pending.to, `rollback of ${pending.to.slice(0, 12)}`, {
     ...pending.fields,
     ping: pending.ping,
     rollback: true,
     restarted: [pending.restarted.relay && "relay", ...pending.restarted.plugins.map((ch) => `plugin ${ch}`)].filter(Boolean),
     reason: JSON.stringify(pending.reason.split("\n")[0]),
-    rollback_ping: rollbackPing,
+    rollback_ping: outcome.ping,
     ...(pending.deferred ? { rollback_deferred: pending.deferred } : {}),
+    ...(pending.dropped ? { dropped_unverified: pending.dropped } : {}),
   });
-  const unverified = rollbackPing === "ok" || rollbackPing === "skipped" ? [] : pending.restarted.plugins;
   writeDeployState({ deployed: pending.from, pending: null, unverified });
   return 1;
 }
@@ -823,12 +889,22 @@ async function deploy(state, proc) {
   if (branch !== "main") throw new Refused(`${REPO} is on "${branch}"; deploy only moves a checkout on main.`);
   if (git("status", "--porcelain")) throw new Refused(`${REPO} has uncommitted changes; commit them through a PR or remove them first.`);
   git("fetch", "-q", "origin", "--tags");
-  const { deployed: from, pending: left, unverified = [] } = readDeployState();
+  const stored = readDeployState();
+  const { deployed: from, pending: left } = stored;
+  const dropped = (stored.unverified || []).filter((ch) => DROP_UNVERIFIED.includes(ch));
+  const unverified = (stored.unverified || []).filter((ch) => !dropped.includes(ch));
+  if (dropped.length) {
+    log(`--drop-unverified: ${dropped.join(", ")} removed from the unverified list at the request of ${WHO}; they will not be reopened or checked.`);
+    if (!DRY) writeDeployState({ ...stored, unverified });
+  }
   if (!from) {
     throw new Refused(`${REPO} has no completed deploy to start from. The first time is by hand: bun install, then figma-restart.mjs all (docs/ops.md).`);
   }
   if (left?.step === "rollback") {
-    log(`The rollback of ${left.to.slice(0, 12)} was interrupted; finishing it.`);
+    log(left.deferred
+      ? `A rollback of ${left.to.slice(0, 12)} was postponed; finishing the postponed rollback before deploying anything.`
+      : `The rollback of ${left.to.slice(0, 12)} was interrupted; finishing it.`);
+    if (dropped.length) left.dropped = dropped.join(", ");
     if (DRY) return 0;
     return rollback(left);
   }
@@ -904,6 +980,7 @@ async function deploy(state, proc) {
     ping: "skipped",
     reason: null,
     fields: {},
+    dropped: dropped.length ? dropped.join(", ") : null,
   };
   const describeDeploy = () => ({
     what: what.length ? what.join("+") : "none",
@@ -917,6 +994,7 @@ async function deploy(state, proc) {
   writeDeployState({ deployed: from, pending });
 
   let waitedForReload = false;
+  let answered = [];
   try {
     const since = fileChangeMoment(head, to);
     moveTo(to, pieces.install, "forward");
@@ -936,6 +1014,7 @@ async function deploy(state, proc) {
         },
       });
       pending.ping = result.ping;
+      answered = result.answered;
       if (!result.ok) throw new Error(`the plugin did not answer ping after the restart${result.reason ? `: ${result.reason}` : ""}`);
     }
   } catch (e) {
@@ -948,18 +1027,18 @@ async function deploy(state, proc) {
         throw e;
       }
       log(`The relay did not go quiet after the build, but plugin(s) ${pending.restarted.plugins.join(", ") || "-"} had already reloaded with the new code. Putting ${from.slice(0, 12)} back and restoring them.`);
-      const outcome = await putBack(pending);
-      const unverifiedNow = outcome === "ok" || outcome === "skipped" ? [] : pending.restarted.plugins;
-      writeDeployState({ deployed: from, pending: null, unverified: unverifiedNow });
-      throw new Refused(`${e.message.replace("Nothing was restarted; try again", "The deploy was undone; try again")} Plugin(s) ${pending.restarted.plugins.join(", ")} had reloaded with the new code while the deploy waited; they were put back (ping after that: ${outcome}).`);
+      pending.undoOnly = true;
+      pending.reason = e.message;
+      pending.fields = describeDeploy();
+      return rollback(pending);
     }
     pending.reason = (e.stderr || e.message || String(e)).toString().trim();
     pending.fields = describeDeploy();
     return rollback(pending);
   }
 
-  record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false });
-  writeDeployState({ deployed: to, pending: null, unverified: [] });
+  record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false, ...(dropped.length ? { dropped_unverified: dropped.join(", ") } : {}) });
+  writeDeployState({ deployed: to, pending: null, unverified: unverified.filter((ch) => !answered.includes(ch)) });
   if (pieces.mcp || pieces.install) {
     const mcp = staleMcpServers();
     log(`MCP changes reach each session after /mcp → Reconnect or a new session${mcp ? ` (${mcp.stale} of ${mcp.total} MCP servers run the old build)` : ""}.`);
