@@ -642,22 +642,28 @@ function structureState(node) {
   return state;
 }
 
-function structureAround(parent) {
+async function structureAround(parent) {
   const found = [];
   const add = function (node) {
-    if (node && found.indexOf(node) === -1) found.push(node);
+    if (node && node.type !== "DOCUMENT" && found.indexOf(node) === -1) found.push(node);
   };
+  await loadIfPage(parent);
   add(parent);
   for (let node = parent.parent; node; node = node.parent) add(node);
   (parent.children || []).forEach(add);
-  if (parent.parent && parent.parent.children) parent.parent.children.forEach(add);
+  const above = parent.parent;
+  if (above && above.type !== "DOCUMENT") {
+    await loadIfPage(above);
+    (above.children || []).forEach(add);
+  }
+  for (const node of found) await loadIfPage(node);
   return found;
 }
 
-function captureStructure(parent, structure) {
+async function captureStructure(parent, structure) {
   if (!parent || structure.parents[parent.id]) return;
   structure.parents[parent.id] = true;
-  for (const node of structureAround(parent)) {
+  for (const node of await structureAround(parent)) {
     if (structure.nodes[node.id]) continue;
     if (Object.keys(structure.nodes).length >= BATCH_MAX_SNAPSHOT_NODES) {
       structure.unchecked++;
@@ -675,6 +681,7 @@ async function verifyStructure(structure, errors) {
       errors.push(id + ": no longer exists");
       continue;
     }
+    await loadIfPage(node);
     const after = structureState(node);
     if (JSON.stringify(after.children) !== JSON.stringify(before.children)) {
       errors.push(id + " children: expected [" + (before.children || []).join(", ") + "], found [" + (after.children || []).join(", ") + "]");
@@ -695,14 +702,14 @@ async function executeOperation(command, params, journal, batch) {
   }
   if (command === "insert_child") {
     const destination = await getNodeByIdSafe(params.parentId);
-    if (destination && !batch.created.has(destination.id)) captureStructure(destination, batch.structure);
+    if (destination && !batch.created.has(destination.id)) await captureStructure(destination, batch.structure);
     return await handleCommand(command, params);
   }
   if (command === "set_instance_variant" || command === "set_reactions") return await handleCommand(command, params);
   if (BATCH_CREATES.indexOf(command) !== -1) {
     const parent = await getNodeByIdSafe(params.parentId);
     if (!parent || !("appendChild" in parent)) throw new Error("Parent cannot hold children: " + params.parentId);
-    if (!batch.created.has(parent.id)) captureStructure(parent, batch.structure);
+    if (!batch.created.has(parent.id)) await captureStructure(parent, batch.structure);
     const containers = [parent, figma.currentPage];
     const before = containers.map(childIds);
     try {
@@ -824,10 +831,22 @@ async function applyOperations(params) {
   const batch = { created: new Set(), structure: { parents: {}, nodes: {}, unchecked: 0 } };
   const started = Date.now();
   let index = 0;
+  const existing = {};
+  const existingId = function (value) {
+    if (typeof value !== "string") return null;
+    if (value.charAt(0) !== "$") return value;
+    const parts = value.slice(1).split(".");
+    const field = parts[1] || "id";
+    return (field === "id" || field === "nodeId") && existing[parts[0]] ? existing[parts[0]] : null;
+  };
   for (const op of operations) {
-    const parentId = op.params && op.params.parentId;
-    if ((BATCH_CREATES.indexOf(op.command) !== -1 || op.command === "insert_child") && typeof parentId === "string" && parentId.charAt(0) !== "$") {
-      captureStructure(await getNodeByIdSafe(parentId), batch.structure);
+    const opParams = op.params || {};
+    if (BATCH_CREATES.indexOf(op.command) !== -1 || op.command === "insert_child") {
+      const parentId = existingId(opParams.parentId);
+      if (parentId) await captureStructure(await getNodeByIdSafe(parentId), batch.structure);
+    } else if (op.ref) {
+      const nodeId = existingId(opParams.nodeId);
+      if (nodeId) existing[op.ref] = nodeId;
     }
   }
   try {

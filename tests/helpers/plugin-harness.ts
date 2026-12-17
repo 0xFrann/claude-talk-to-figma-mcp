@@ -11,28 +11,40 @@ export class MockNode {
   type: string;
   name: string;
   parent: MockNode | null = null;
-  children: MockNode[] = [];
+  kids: MockNode[] = [];
+  loaded = true;
   [k: string]: any;
   constructor(public registry: Map<string, MockNode>, id: string, type: string, props: Record<string, any> = {}) {
     this.id = id;
     this.type = type;
     this.name = props.name ?? `${type} ${id}`;
+    if (type === "PAGE") {
+      this.loaded = false;
+      this.loadAsync = async () => { this.loaded = true; };
+    }
     Object.assign(this, props);
     registry.set(id, this);
   }
+  get children(): MockNode[] {
+    if (!this.loaded) throw new Error("Cannot access children on a page that has not been explicitly loaded");
+    return this.kids;
+  }
+  set children(value: MockNode[]) {
+    this.kids = value;
+  }
   private detach() {
-    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+    if (this.parent) this.parent.kids = this.parent.kids.filter((c) => c !== this);
     this.parent = null;
   }
   appendChild(child: MockNode) {
     child.detach();
     child.parent = this;
-    this.children.push(child);
+    this.kids.push(child);
   }
   insertChild(index: number, child: MockNode) {
     child.detach();
     child.parent = this;
-    this.children.splice(index, 0, child);
+    this.kids.splice(index, 0, child);
   }
   remove() {
     this.detach();
@@ -45,6 +57,7 @@ export function createHarness(options: { setTimeout?: typeof setTimeout } = {}) 
   const mk = (id: string, type: string, props: Record<string, any> = {}) => new MockNode(registry, id, type, props);
   const pageA = mk("0:1", "PAGE", { name: "Current" });
   const pageB = mk("0:2", "PAGE", { name: "Other" });
+  pageA.loaded = true;
   let counter = 100;
   const figma: any = {
     currentPage: pageA,

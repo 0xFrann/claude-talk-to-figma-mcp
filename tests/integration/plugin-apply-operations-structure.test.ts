@@ -531,3 +531,94 @@ describe("apply_operations: one rollback, then the parents are compared", () => 
     expect(result.rollbackErrors.join(" ")).toContain("6:2 x: expected 300, found 340");
   });
 });
+
+describe("apply_operations: parents that are pages or that arrive by reference", () => {
+  it("creates directly in a page that is not loaded and undoes it", async () => {
+    const { h } = setup();
+    const result = await report(h, [box("a", "0:2"), broken]);
+    expect(result).toMatchObject({ failedAt: 1, rolledBack: true, rollbackErrors: [] });
+    expect(h.pageB.kids).toEqual([h.registry.get("4:1")]);
+  });
+
+  it("creates directly in the current page and keeps the batch working", async () => {
+    const { h } = setup();
+    const out = await h.run("apply_operations", { operations: [box("a", "0:1"), box("b", "0:2")] });
+    expect(out.ok).toBe(true);
+    expect(out.results).toHaveLength(2);
+    expect(h.pageA.kids.some((n: any) => n.id === out.results[0].id)).toBe(true);
+  });
+
+  it("creates in a frame of a page that is not loaded and undoes it", async () => {
+    const { h, far } = setup();
+    const result = await report(h, [box("a", "4:1"), broken]);
+    expect(result).toMatchObject({ rolledBack: true, rollbackErrors: [] });
+    expect(ids(far)).toEqual(["4:2"]);
+  });
+
+  it("does not read or save the other pages or the document", async () => {
+    const { h } = setup();
+    const doc: any = h.mk("0:0", "DOCUMENT", { name: "Document" });
+    const third: any = h.mk("0:3", "PAGE", { name: "Third" });
+    [h.pageA, h.pageB, third].forEach((page: any) => doc.appendChild(page));
+    const reads: string[] = [];
+    Object.defineProperty(doc, "children", { get: () => { reads.push("0:0"); return doc.kids; } });
+    Object.defineProperty(third, "children", { get: () => { reads.push("0:3"); return third.kids; } });
+    const result = await report(h, [box("a", "0:1"), broken]);
+    expect(result).toMatchObject({ rolledBack: true, rollbackErrors: [] });
+    expect(reads).toEqual([]);
+  });
+
+  it("says what did not come back in the page that holds the parent", async () => {
+    const { h, card } = setup();
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); h.pageA.appendChild(h.mk("6:9", "RECTANGLE", { x: 0, y: 0, width: 1, height: 1 })); };
+    const result = await report(h, [box(), broken]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("0:1 children");
+  });
+
+  it("says rolledBack when the parent comes by reference from an earlier change", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [
+      { ref: "r", command: "resize_node", params: { nodeId: "1:1", width: 300, height: 100 } },
+      box("a", "$r.id"),
+      broken,
+    ]);
+    expect(result).toMatchObject({ failedAt: 2, rolledBack: true, rollbackErrors: [] });
+    expect(card.width).toBe(200);
+    expect(ids(card)).toEqual(["1:2", "1:3", "1:4"]);
+  });
+
+  it("follows a reference of a reference to the existing parent", async () => {
+    const { h, card } = setup();
+    const result = await report(h, [
+      { ref: "r", command: "resize_node", params: { nodeId: "1:1", width: 300, height: 100 } },
+      { ref: "s", command: "rename_node", params: { nodeId: "$r.id", name: "Renamed" } },
+      box("a", "$s.id"),
+      broken,
+    ]);
+    expect(result).toMatchObject({ failedAt: 3, rolledBack: true, rollbackErrors: [] });
+    expect(card.width).toBe(200);
+    expect(card.name).toBe("Card");
+  });
+
+  it("does not save a node the batch created, even when a later parent points at it", async () => {
+    const { h } = setup();
+    const result = await report(h, [box("a"), box("b", "$a.id"), broken]);
+    expect(result).toMatchObject({ rolledBack: true, rollbackErrors: [] });
+    expect(result.message).not.toContain("no longer exists");
+  });
+
+  it("still reports a parent that does not go back when it comes by reference", async () => {
+    const { h, card, other } = setup();
+    const append = card.appendChild.bind(card);
+    card.appendChild = (c: any) => { append(c); other.x = 99; };
+    const result = await report(h, [
+      { ref: "r", command: "rename_node", params: { nodeId: "1:1", name: "Renamed" } },
+      box("a", "$r.id"),
+      broken,
+    ]);
+    expect(result.rolledBack).toBe(false);
+    expect(result.rollbackErrors.join(" ")).toContain("1:3 x: expected 40, found 99");
+  });
+});
