@@ -310,3 +310,28 @@ describe("figma-restart relay", () => {
     expect(agent.closeCode).toBeNull();
   });
 });
+
+describe("figma-restart plugin", () => {
+  const reopenedPlugin = async (stale: boolean) => {
+    f.markDeployed();
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.frozenStartedAt = "";
+    const run = f.run("plugin", "--idle", "1", "--no-build");
+    await until("the reopen", () => f.relaunched().length === 1).catch((e) => { throw new Error(`${e.message}\n${run.output()}`); });
+    plugin.frozenStartedAt = stale ? new Date(Date.now() - 60_000).toISOString() : undefined;
+    return run.done;
+  };
+
+  it("does not accept an answer from the copy that was open before the reopen", async () => {
+    const r = await reopenedPlugin(true);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("no answer within");
+  });
+
+  it("accepts a plugin that started after the reopen when there was no startedAt before", async () => {
+    const r = await reopenedPlugin(false);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("answers ping");
+  });
+});

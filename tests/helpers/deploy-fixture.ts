@@ -228,6 +228,7 @@ class FakePlugin {
   joined = false;
   answers = true;
   comesBack = true;
+  frozenStartedAt?: string;
   held: (() => void)[] = [];
   private startedAt = new Date().toISOString();
   private ws?: WebSocket;
@@ -255,7 +256,7 @@ class FakePlugin {
       if (!m?.command || !this.answers) return;
       const reply = (result: unknown) =>
         ws.send(JSON.stringify({ type: "message", channel: CHANNEL, message: { id: m.id, result } }));
-      if (m.command === "ping") reply({ status: "ok", fileName: "fake", startedAt: this.startedAt });
+      if (m.command === "ping") reply({ status: "ok", fileName: "fake", startedAt: this.frozenStartedAt ?? this.startedAt });
       else this.held.push(() => reply({ ok: true }));
     });
     ws.on("error", () => {});

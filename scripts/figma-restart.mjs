@@ -312,11 +312,22 @@ function pingPlugin(channel, timeoutMs = 4000) {
   });
 }
 
-async function waitForPlugin(channel, notStartedAt) {
+function startedAfter(startedAt, notBefore) {
+  const time = Date.parse(String(startedAt ?? "").split("#")[0]);
+  return Number.isFinite(time) && time >= notBefore;
+}
+
+async function waitForPlugin(channel, notStartedAt, notBefore = null) {
   const until = Date.now() + PING_TIMEOUT_S * 1000;
   while (Date.now() < until) {
     const { result } = await pingPlugin(channel);
-    if (result && (!notStartedAt || result.startedAt !== notStartedAt)) return result;
+    if (result) {
+      if (notStartedAt) {
+        if (result.startedAt !== notStartedAt) return result;
+      } else if (notBefore === null || startedAfter(result.startedAt, notBefore)) {
+        return result;
+      }
+    }
     await sleep(1000);
   }
   return null;
@@ -471,8 +482,10 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart 
     await restartRelay(proc);
   }
   const failed = new Set();
+  const reopenedAt = {};
   for (const ch of reopen) {
     onRestart({ plugin: ch });
+    reopenedAt[ch] = Date.now();
     try {
       log(`Plugin ${ch}: ${relaunchPlugin(ch)}`);
     } catch (e) {
@@ -482,7 +495,7 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart 
   }
   for (const ch of expect) {
     if (failed.has(ch)) continue;
-    const r = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null);
+    const r = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
     if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
     else {
       failed.add(ch);
