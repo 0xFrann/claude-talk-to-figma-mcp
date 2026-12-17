@@ -3962,7 +3962,7 @@ async function setEffects(params) {
             type: effect.type,
             color: effect.color || { r: 0, g: 0, b: 0, a: 0.5 },
             offset: effect.offset || { x: 0, y: 0 },
-            radius: effect.radius || 5,
+            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
             spread: effect.spread || 0,
             visible: effect.visible !== undefined ? effect.visible : true,
             blendMode: effect.blendMode || "NORMAL"
@@ -3971,7 +3971,7 @@ async function setEffects(params) {
         case "BACKGROUND_BLUR":
           return {
             type: effect.type,
-            radius: effect.radius || 5,
+            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
             visible: effect.visible !== undefined ? effect.visible : true
           };
         default:
