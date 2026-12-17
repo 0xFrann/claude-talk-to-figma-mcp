@@ -35,6 +35,16 @@ describe("plugin: effect values bound to variables", () => {
     expect(res.bindings).toHaveLength(5);
   });
 
+  it("keeps a loose spread when another field is bound, on a node and on a style", async () => {
+    const { sb, size, node } = setup();
+    await sb.run("set_effects", { nodeId: "1:1", effects: [shadow({ color: "color/shadow" }), shadow({ radius: size.id })] });
+    expect(node.effects[0].spread).toBe(1);
+    expect(node.effects[1].spread).toBe(1);
+    const style = await sb.run("create_effect_style", { name: "Ring", effects: [shadow({ radius: size.id })] });
+    expect(style.id).toBeTruthy();
+    expect(sb.effectStyles[0].effects[0].spread).toBe(1);
+  });
+
   it("binds only the radius of a blur", async () => {
     const { sb, size, node } = setup();
     await sb.run("set_effects", { nodeId: "1:1", effects: [{ type: "LAYER_BLUR", variables: { radius: size.id } }] });
