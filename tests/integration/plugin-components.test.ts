@@ -68,11 +68,13 @@ describe("plugin: component properties", () => {
 
   it("set_instance_variant sets boolean/text props resolving base names", async () => {
     const h = createHarness();
-    const setProperties = jest.fn();
-    h.mk("3:1", "INSTANCE", {
-      componentProperties: { "Label#1:0": { type: "TEXT" }, "Icon#2:0": { type: "BOOLEAN" }, size: { type: "VARIANT" } },
-      setProperties,
+    const componentProperties: Record<string, any> = {
+      "Label#1:0": { type: "TEXT" }, "Icon#2:0": { type: "BOOLEAN" }, size: { type: "VARIANT" },
+    };
+    const setProperties = jest.fn((values: Record<string, unknown>) => {
+      Object.entries(values).forEach(([key, value]) => { componentProperties[key].value = value; });
     });
+    h.mk("3:1", "INSTANCE", { componentProperties, setProperties });
     await h.run("set_instance_variant", { nodeId: "3:1", properties: { Label: "Go", Icon: false, size: "lg" } });
     expect(setProperties).toHaveBeenCalledWith({ "Label#1:0": "Go", "Icon#2:0": false, size: "lg" });
   });

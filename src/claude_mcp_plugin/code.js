@@ -187,8 +187,526 @@ async function getNodeByIdSafe(nodeId) {
   return await figma.getNodeByIdAsync(nodeId);
 }
 
-// Handle commands from UI
 async function handleCommand(command, params) {
+  const result = await runCommand(command, params);
+  return await verifyWrite(command, params || {}, result);
+}
+
+const COLOR_KEYS = ["r", "g", "b", "a", "opacity"];
+const COLOR_TOLERANCE = 1 / 255;
+const NUMBER_TOLERANCE = 0.01;
+
+function sameValue(requested, actual, key) {
+  if (typeof requested === "number") {
+    const isColor = COLOR_KEYS.indexOf(String(key || "").split(".").pop()) !== -1;
+    return typeof actual === "number" && Math.abs(requested - actual) <= (isColor ? COLOR_TOLERANCE : NUMBER_TOLERANCE);
+  }
+  if (requested === null || typeof requested !== "object") return requested === actual;
+  if (actual === null || typeof actual !== "object") return false;
+  if (Array.isArray(requested) && requested.length !== actual.length) return false;
+  return Object.keys(requested).every(function (k) {
+    return sameValue(requested[k], actual[k], Array.isArray(requested) ? key : k);
+  });
+}
+
+function sameAngle(a, b) {
+  const difference = Math.abs(a - b) % 360;
+  return Math.min(difference, 360 - difference) <= NUMBER_TOLERANCE;
+}
+
+function requestedProps(node, params, keys) {
+  return keys
+    .filter(function (k) { return params[k] !== undefined; })
+    .map(function (k) { return [k, params[k], node[k]]; });
+}
+
+function sharedKeys(field, requested, actual) {
+  const found = actual || {};
+  return Object.keys(requested)
+    .filter(function (k) { return requested[k] !== undefined && k in found; })
+    .map(function (k) { return [field + "." + k, requested[k], found[k]]; });
+}
+
+function paintChecks(field, paint, color) {
+  const actual = paint && paint.color ? paint.color : {};
+  const checks = ["r", "g", "b"].map(function (c) {
+    return [field + ".color." + c, safeChannel(color[c]), actual[c]];
+  });
+  const alpha = safeChannel(color.a);
+  const opacity = paint && paint.opacity !== undefined ? paint.opacity : 1;
+  checks.push([field + ".opacity", isNaN(alpha) ? 1 : alpha, opacity]);
+  return checks;
+}
+
+function firstFill(node, type) {
+  const fills = Array.isArray(node.fills) ? node.fills : [];
+  return fills.filter(function (f) { return f.type === type; })[0] || {};
+}
+
+function boundIds(entry) {
+  if (!entry) return [];
+  return (Array.isArray(entry) ? entry : [entry]).map(function (a) { return a.id; });
+}
+
+function childIdList(node) {
+  return node && node.children ? node.children.map(function (c) { return c.id; }) : [];
+}
+
+function mismatchedSolidPaints(root, params) {
+  const color = { r: parseFloat(params.r), g: parseFloat(params.g), b: parseFloat(params.b) };
+  const opacity = params.a !== undefined ? parseFloat(params.a) : 1;
+  const nodes = "findAll" in root ? [root].concat(root.findAll(function () { return true; })) : [root];
+  let count = 0;
+  nodes.forEach(function (n) {
+    ["fills", "strokes"].forEach(function (prop) {
+      if (!(prop in n) || !Array.isArray(n[prop])) return;
+      n[prop].forEach(function (paint) {
+        if (paint.type !== "SOLID" || (prop === "fills" && paint.visible === false)) return;
+        const current = paint.opacity !== undefined ? paint.opacity : 1;
+        if (!sameValue(color, paint.color, "color") || !sameValue(opacity, current, "opacity")) count++;
+      });
+    });
+  });
+  return count;
+}
+
+const AUTO_LAYOUT_PROPS = [
+  "layoutMode", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing",
+  "counterAxisSpacing", "primaryAxisAlignItems", "counterAxisAlignItems", "layoutSizingHorizontal",
+  "layoutSizingVertical", "layoutWrap", "strokesIncludedInLayout", "clipsContent",
+  "minWidth", "maxWidth", "minHeight", "maxHeight"
+];
+const CHILD_LAYOUT_PROPS = [
+  "layoutSizingHorizontal", "layoutSizingVertical", "layoutGrow", "layoutAlign",
+  "layoutPositioning", "minWidth", "maxWidth", "minHeight", "maxHeight"
+];
+const CORNERS = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
+const SIDE_WEIGHTS = ["strokeTopWeight", "strokeBottomWeight", "strokeLeftWeight", "strokeRightWeight"];
+const FONT_WEIGHT_STYLES = {
+  100: "Thin", 200: "Extra Light", 300: "Light", 400: "Regular", 500: "Medium",
+  600: "Semi Bold", 700: "Bold", 800: "Extra Bold", 900: "Black"
+};
+
+const WRITE_CHECKS = {
+  set_fill_color: function (node, p) {
+    return paintChecks("fills.0", node.fills[0], p.color);
+  },
+  set_stroke_color: function (node, p) {
+    const checks = paintChecks("strokes.0", node.strokes[0], p.color);
+    if (p.strokeWeight !== undefined) checks.push(["strokeWeight", parseFloat(p.strokeWeight), node.strokeWeight]);
+    return checks;
+  },
+  move_node: function (node, p) {
+    return requestedProps(node, p, ["x", "y"]);
+  },
+  resize_node: function (node, p) {
+    return requestedProps(node, p, ["width", "height"]);
+  },
+  rotate_node: function (node, p, result) {
+    const target = result.requestedRotation;
+    return [["rotation", target, sameAngle(target, node.rotation) ? target : node.rotation]];
+  },
+  rename_node: function (node, p) {
+    return [["name", p.name, node.name]];
+  },
+  set_node_properties: function (node, p) {
+    return requestedProps(node, p, ["visible", "locked", "opacity", "clipsContent"]);
+  },
+  set_corner_radius: function (node, p) {
+    const corners = Array.isArray(p.corners) && p.corners.length === 4 && "topLeftRadius" in node ? p.corners : null;
+    if (!corners) return [["cornerRadius", p.radius, node.cornerRadius]];
+    return CORNERS.filter(function (k, i) { return corners[i]; })
+      .map(function (k) { return [k, p.radius, node[k]]; });
+  },
+  set_auto_layout: function (node, p) {
+    if (p.layoutMode === "NONE") return requestedProps(node, p, ["layoutMode", "clipsContent"]);
+    const keys = AUTO_LAYOUT_PROPS.slice();
+    if (p.layoutSizingHorizontal === undefined && p.layoutSizingVertical === undefined) {
+      keys.push("primaryAxisSizingMode", "counterAxisSizingMode");
+    }
+    return requestedProps(node, p, keys);
+  },
+  set_child_layout: function (node, p) {
+    return requestedProps(node, p, CHILD_LAYOUT_PROPS);
+  },
+  set_stroke_style: function (node, p) {
+    const perSide = SIDE_WEIGHTS.some(function (k) { return p[k] !== undefined; });
+    const keys = ["dashPattern", "strokeAlign", "strokeCap", "strokeJoin"].concat(SIDE_WEIGHTS);
+    if (!perSide) keys.push("strokeWeight");
+    return requestedProps(node, p, keys);
+  },
+  set_text_content: function (node, p) {
+    return [["characters", p.text, node.characters]];
+  },
+  set_font_name: function (node, p) {
+    return [["fontName", { family: p.family, style: p.style || "Regular" }, node.fontName]];
+  },
+  set_font_weight: function (node, p) {
+    return [["fontName.style", FONT_WEIGHT_STYLES[p.weight] || "Regular", node.fontName.style]];
+  },
+  set_font_size: function (node, p) {
+    return [["fontSize", p.fontSize, node.fontSize]];
+  },
+  set_letter_spacing: function (node, p) {
+    return [["letterSpacing", { value: p.letterSpacing, unit: p.unit || "PIXELS" }, node.letterSpacing]];
+  },
+  set_line_height: function (node, p) {
+    const unit = p.unit || "PIXELS";
+    const wanted = unit === "AUTO" ? { unit: unit } : { value: p.lineHeight, unit: unit };
+    return [["lineHeight", wanted, node.lineHeight]];
+  },
+  set_paragraph_spacing: function (node, p) {
+    return requestedProps(node, p, ["paragraphSpacing"]);
+  },
+  set_text_case: function (node, p) {
+    return requestedProps(node, p, ["textCase"]);
+  },
+  set_text_decoration: function (node, p) {
+    return requestedProps(node, p, ["textDecoration"]);
+  },
+  set_text_align: function (node, p) {
+    return requestedProps(node, p, ["textAlignHorizontal", "textAlignVertical"]);
+  },
+  set_effects: function (node, p) {
+    const checks = [["effects.length", p.effects.length, node.effects.length]];
+    p.effects.forEach(function (effect, i) {
+      checks.push.apply(checks, sharedKeys("effects." + i, effect, node.effects[i]));
+    });
+    return checks;
+  },
+  set_effect_style_id: function (node, p) {
+    return [["effectStyleId", true, String(node.effectStyleId).indexOf(p.effectStyleId) !== -1]];
+  },
+  set_text_style_id: function (node, p) {
+    return [["textStyleId", true, String(node.textStyleId).indexOf(p.textStyleId) !== -1]];
+  },
+  set_gradient: function (node, p) {
+    const fill = firstFill(node, p.type);
+    const stops = fill.gradientStops || [];
+    const checks = [
+      ["fills.0.type", p.type, fill.type],
+      ["fills.0.gradientStops.length", p.stops.length, stops.length]
+    ];
+    p.stops.forEach(function (stop, i) {
+      const actual = stops[i] || {};
+      checks.push(["stops." + i + ".position", stop.position, actual.position]);
+      checks.push(["stops." + i + ".color", stop.color, actual.color]);
+    });
+    return checks;
+  },
+  set_image_fill: function (node, p) {
+    return [["fills.scaleMode", p.scaleMode || "FILL", firstFill(node, "IMAGE").scaleMode]];
+  },
+  set_image: function (node, p) {
+    return [["fills.scaleMode", p.scaleMode || "FILL", firstFill(node, "IMAGE").scaleMode]];
+  },
+  set_sticky_text: function (node, p) {
+    return [["text", p.text, node.text.characters]];
+  },
+  set_image_filters: function (node, p) {
+    const actual = firstFill(node, "IMAGE").filters || {};
+    return Object.keys(p.filters)
+      .filter(function (k) { return p.filters[k] !== undefined; })
+      .map(function (k) { return ["filters." + k, p.filters[k], actual[k]]; });
+  },
+  set_grid: function (node, p) {
+    const checks = [["layoutGrids.length", p.grids.length, node.layoutGrids.length]];
+    p.grids.forEach(function (grid, i) {
+      checks.push.apply(checks, sharedKeys("layoutGrids." + i, grid, node.layoutGrids[i]));
+    });
+    return checks;
+  },
+  set_guide: function (node, p) {
+    const checks = [["guides.length", p.guides.length, node.guides.length]];
+    p.guides.forEach(function (guide, i) {
+      checks.push.apply(checks, sharedKeys("guides." + i, { axis: guide.axis, offset: guide.offset }, node.guides[i]));
+    });
+    return checks;
+  },
+  rename_page: function (node, p) {
+    return [["name", p.name, node.name]];
+  },
+  set_instance_variant: function (node, p) {
+    const existing = node.componentProperties || {};
+    return Object.keys(p.properties).map(function (key) {
+      const resolved = resolvePropertyName(existing, key);
+      const actual = existing[resolved] ? existing[resolved].value : undefined;
+      return [key, String(p.properties[key]), String(actual)];
+    });
+  },
+  switch_variable_mode: function (node, p) {
+    return [["explicitVariableModes", p.modeId, (node.explicitVariableModes || {})[p.collectionId]]];
+  },
+  apply_variable_to_node: function (node, p, result) {
+    const paint = p.field.match(/^(fills|strokes)\/(\d+)\/color$/);
+    if (paint) {
+      const entry = node[paint[1]][Number(paint[2])];
+      const bound = entry && entry.boundVariables ? entry.boundVariables.color : null;
+      return [[p.field, result.variableId, boundIds(bound)[0]]];
+    }
+    const bound = node.boundVariables || {};
+    return result.boundFields.map(function (field) {
+      let ids = boundIds(bound[field]);
+      if (ids.length === 0 && field === "cornerRadius") ids = boundIds(bound.topLeftRadius);
+      if (ids.length === 0 && field === "strokeWeight") ids = boundIds(bound.strokeTopWeight);
+      return [field, true, ids.indexOf(result.variableId) !== -1];
+    });
+  },
+  set_variable: function (variable, p, result) {
+    const checks = [["name", variable.name, result.variableName]];
+    if (result.value !== undefined) checks.push(["value", result.value, variable.valuesByMode[result.modeId]]);
+    if (p.name !== undefined && p.variableId) checks.push(["requestedName", p.name, variable.name]);
+    checks.push.apply(checks, requestedProps(variable, p, ["description", "hiddenFromPublishing", "scopes"]));
+    Object.keys(p.codeSyntax || {}).forEach(function (platform) {
+      const wanted = p.codeSyntax[platform] === null ? undefined : p.codeSyntax[platform];
+      checks.push(["codeSyntax." + platform, wanted, (variable.codeSyntax || {})[platform]]);
+    });
+    return checks;
+  },
+  rename_style: function (style, p) {
+    return [["name", p.name, style.name]];
+  },
+  set_selection_colors: function (node, p) {
+    return [["paintsWithAnotherColor", 0, mismatchedSolidPaints(node, p)]];
+  },
+  set_multiple_text_contents: async function (node, p, result) {
+    const checks = [];
+    for (const item of result.results || []) {
+      if (!item.success) continue;
+      const text = await figma.getNodeByIdAsync(item.nodeId);
+      checks.push([item.nodeId + ".characters", item.translatedText, text ? text.characters : undefined]);
+    }
+    return checks;
+  },
+  set_annotation: function (node, p) {
+    const found = (node.annotations || []).some(function (a) {
+      return a.label === p.label || a.labelMarkdown === p.label;
+    });
+    return [["annotation", true, found]];
+  },
+  set_reactions: function (node, p) {
+    return [["reactions.length", p.reactions.length, (node.reactions || []).length]];
+  },
+  bind_component_property: function (node, p) {
+    const reference = (node.componentPropertyReferences || {})[p.field];
+    const wanted = p.propertyName ? String(p.propertyName).split("#")[0] : undefined;
+    return [[p.field, wanted, reference === undefined ? undefined : String(reference).split("#")[0]]];
+  },
+  add_component_property: function (node, p, result) {
+    const definition = (node.componentPropertyDefinitions || {})[result.propertyName];
+    const checks = [["property", true, Boolean(definition)]];
+    if (definition && (p.type === "BOOLEAN" || p.type === "TEXT")) {
+      checks.push(["defaultValue", String(p.defaultValue), String(definition.defaultValue)]);
+    }
+    return checks;
+  },
+  edit_component_property: function (node, p, result) {
+    const definition = (node.componentPropertyDefinitions || {})[result.propertyName];
+    const checks = [["property", true, Boolean(definition)]];
+    if (definition && p.defaultValue !== undefined) {
+      checks.push(["defaultValue", String(p.defaultValue), String(definition.defaultValue)]);
+    }
+    return checks;
+  },
+  delete_component_property: function (node, p, result) {
+    return [["deleted", true, !(result.deleted in (node.componentPropertyDefinitions || {}))]];
+  },
+  set_variable_mode: function (collection, p, result) {
+    const mode = collection.modes.filter(function (m) { return m.modeId === result.modeId; })[0];
+    if (p.action === "remove") return [["removed", true, !mode]];
+    const wanted = p.action === "rename" ? p.newName : p.newName || p.modeName;
+    return [["modeName", wanted, mode ? mode.name : undefined]];
+  },
+  bind_text_style_variables: async function (style, p) {
+    const checks = [];
+    for (const field of Object.keys(p.bindings || {})) {
+      const ref = p.bindings[field];
+      const ids = boundIds((style.boundVariables || {})[field]);
+      if (ref === null) {
+        checks.push([field, 0, ids.length]);
+      } else {
+        const variable = await resolveVariableRef(ref, p.collectionName);
+        checks.push([field, variable.id, ids[0]]);
+      }
+    }
+    return checks;
+  },
+  apply_image_transform: function (node, p) {
+    const fill = firstFill(node, "IMAGE");
+    const transform = fill.imageTransform || [[], []];
+    const checks = requestedProps(fill, p, ["scaleMode", "rotation"]);
+    if (p.scale !== undefined) checks.push(["scale", p.scale, transform[0][0]]);
+    if (p.translateX !== undefined) checks.push(["translateX", p.translateX, transform[0][2]]);
+    if (p.translateY !== undefined) checks.push(["translateY", p.translateY, transform[1][2]]);
+    return checks;
+  },
+  replace_image_fill: function (node) {
+    return [["imageFill", true, Boolean(firstFill(node, "IMAGE").imageHash)]];
+  },
+  delete_node: function (node) {
+    return [["deleted", true, !node || Boolean(node.removed)]];
+  },
+  delete_page: function (page) {
+    return [["deleted", true, !page]];
+  },
+  ungroup_nodes: function (node) {
+    return [["removed", true, !node || Boolean(node.removed)]];
+  },
+  group_nodes: function (group, p) {
+    const inside = childIdList(group);
+    return p.nodeIds.map(function (id) { return ["contains " + id, true, inside.indexOf(id) !== -1]; });
+  },
+  insert_child: function (child, p, result) {
+    const siblings = childIdList(child.parent);
+    return [
+      ["parentId", p.parentId, child.parent ? child.parent.id : undefined],
+      ["index", result.index, siblings.indexOf(child.id)]
+    ];
+  },
+  reorder_node: function (node, p, result) {
+    return [["index", result.newIndex, childIdList(node.parent).indexOf(node.id)]];
+  },
+  flatten_node: function (node) {
+    return [["exists", true, Boolean(node)]];
+  },
+  convert_to_frame: function (node) {
+    return [["type", "FRAME", node.type]];
+  },
+  detach_instance: function (node) {
+    return [["type", "FRAME", node.type]];
+  },
+  boolean_operation: function (node) {
+    return [["type", "BOOLEAN_OPERATION", node.type]];
+  },
+  duplicate_page: function (page) {
+    return [["type", "PAGE", page.type]];
+  },
+  create_page: function (page, p) {
+    return requestedProps(page, p, ["name"]);
+  },
+  create_variable_collection: function (collection, p) {
+    const checks = requestedProps(collection, p, ["name"]);
+    if (p.modes) checks.push(["modes", p.modes, collection.modes.map(function (m) { return m.name; })]);
+    return checks;
+  },
+  create_text_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
+  },
+  create_paint_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
+  },
+  create_effect_style: function (style, p) {
+    return requestedProps(style, p, ["name"]);
+  }
+};
+
+const BOX = ["x", "y", "width", "height", "name"];
+const CREATE_CHECKS = {
+  create_rectangle: BOX,
+  create_frame: BOX,
+  create_ellipse: BOX,
+  create_polygon: BOX,
+  create_star: BOX,
+  create_section: BOX,
+  create_sticky: ["x", "y", "name"],
+  create_shape_with_text: BOX,
+  create_text: ["x", "y", "name"],
+  create_line: ["name"],
+  create_vector: ["name"],
+  create_connector: ["name"],
+  set_svg: ["x", "y", "name"],
+  create_component_instance: ["x", "y"],
+  clone_node: ["x", "y"],
+  create_component_from_node: ["name"],
+  create_component_set: ["name"]
+};
+
+const WRITE_TARGETS = {
+  set_variable: function (p, result) { return figma.variables.getVariableByIdAsync(result.variableId); },
+  set_variable_mode: function (p, result) { return figma.variables.getVariableCollectionByIdAsync(result.collectionId); },
+  create_variable_collection: function (p, result) { return figma.variables.getVariableCollectionByIdAsync(result.id); },
+  bind_text_style_variables: function (p, result) { return figma.getStyleByIdAsync(result.styleId); },
+  rename_style: function (p) { return figma.getStyleByIdAsync(p.styleId); },
+  create_text_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  create_paint_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  create_effect_style: function (p, result) { return figma.getStyleByIdAsync(result.id); },
+  set_guide: function (p) { return pageById(p.pageId); },
+  rename_page: function (p) { return pageById(p.pageId); },
+  delete_page: function (p) { return pageById(p.pageId); },
+  create_page: function (p, result) { return pageById(result.id); },
+  duplicate_page: function (p, result) { return pageById(result.id); },
+  group_nodes: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  flatten_node: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  convert_to_frame: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  boolean_operation: function (p, result) { return figma.getNodeByIdAsync(result.id); },
+  detach_instance: function (p, result) { return figma.getNodeByIdAsync(result.frameId); },
+  insert_child: function (p) { return figma.getNodeByIdAsync(p.childId); }
+};
+const TARGET_MAY_BE_GONE = ["delete_node", "delete_page", "ungroup_nodes"];
+
+function pageById(id) {
+  return figma.root.children.filter(function (page) { return page.id === id; })[0];
+}
+
+function printable(value) {
+  if (typeof value === "symbol") return "mixed";
+  return value === undefined ? null : value;
+}
+
+function notAppliedError(command, id, failed) {
+  return new Error("NOT_APPLIED: " + JSON.stringify({
+    command: command,
+    nodeId: id,
+    fields: failed.map(function (c) {
+      return { field: c[0], requested: printable(c[1]), actual: printable(c[2]) };
+    }),
+    hint: "Figma ignored or changed the value (auto layout, hug sizing or an instance sublayer can cause this). Other fields of the same call may have been written."
+  }));
+}
+
+function splitChecks(checks) {
+  const applied = {};
+  checks.forEach(function (c) { applied[c[0]] = printable(c[2]); });
+  return {
+    applied: applied,
+    failed: checks.filter(function (c) { return !sameValue(c[1], c[2], c[0]); })
+  };
+}
+
+async function verifyCreation(command, params, result) {
+  const node = await figma.getNodeByIdAsync(result.id);
+  if (!node) throw new Error("NOT_APPLIED: " + command + ": the new node " + result.id + " does not exist");
+  if (params.parentId && node.parent && node.parent.id !== params.parentId) {
+    throw notAppliedError(command, node.id, [["parentId", params.parentId, node.parent.id]]);
+  }
+  const outcome = splitChecks(requestedProps(node, params, CREATE_CHECKS[command]));
+  const extra = { applied: outcome.applied };
+  if (outcome.failed.length > 0) {
+    extra.notApplied = outcome.failed.map(function (c) {
+      return { field: c[0], requested: c[1], actual: printable(c[2]) };
+    });
+  }
+  return Object.assign({}, result, extra);
+}
+
+async function verifyWrite(command, params, result) {
+  const has = Object.prototype.hasOwnProperty;
+  if (has.call(CREATE_CHECKS, command)) return await verifyCreation(command, params, result);
+  if (!has.call(WRITE_CHECKS, command)) return result;
+  const target = has.call(WRITE_TARGETS, command)
+    ? await WRITE_TARGETS[command](params, result)
+    : await figma.getNodeByIdAsync(params.nodeId);
+  if (!target && TARGET_MAY_BE_GONE.indexOf(command) === -1) {
+    throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
+  }
+  const outcome = splitChecks(await WRITE_CHECKS[command](target, params, result));
+  if (outcome.failed.length > 0) {
+    throw notAppliedError(command, target ? target.id : params.nodeId, outcome.failed);
+  }
+  return Object.assign({}, result, { applied: outcome.applied });
+}
+
+async function runCommand(command, params) {
   switch (command) {
     case "ping":
       // fileKey/fileName let the MCP server reopen the plugin in the right tab
@@ -1812,7 +2330,9 @@ async function setTextContent(params) {
   try {
     await figma.loadFontAsync(node.fontName);
 
-    await setCharacters(node, text);
+    if ((await setCharacters(node, text)) === false) {
+      throw new Error("NOT_APPLIED: Figma rejected the new characters");
+    }
 
     return {
       id: node.id,
@@ -2634,40 +3154,11 @@ async function setMultipleTextContents(params) {
         console.log(`Original text: "${originalText}"`);
         console.log(`Will translate to: "${replacement.text}"`);
 
-        // Highlight the node before changing text
-        let originalFills;
-        try {
-          // Save original fills for restoration later
-          originalFills = JSON.parse(JSON.stringify(textNode.fills));
-          // Apply highlight color (orange with 30% opacity)
-          textNode.fills = [
-            {
-              type: "SOLID",
-              color: { r: 1, g: 0.5, b: 0 },
-              opacity: 0.3,
-            },
-          ];
-        } catch (highlightErr) {
-          console.error(`Error highlighting text node: ${highlightErr.message}`);
-          // Continue anyway, highlighting is just visual feedback
-        }
-
         // Use the existing setTextContent function to handle font loading and text setting
         await setTextContent({
           nodeId: replacement.nodeId,
           text: replacement.text
         });
-
-        // Keep highlight for a moment after text change, then restore original fills
-        if (originalFills) {
-          try {
-            // Use delay function for consistent timing
-            await delay(500);
-            textNode.fills = originalFills;
-          } catch (restoreErr) {
-            console.error(`Error restoring fills: ${restoreErr.message}`);
-          }
-        }
 
         console.log(`Successfully replaced text in node: ${replacement.nodeId}`);
         return {
@@ -3471,7 +3962,7 @@ async function setEffects(params) {
             type: effect.type,
             color: effect.color || { r: 0, g: 0, b: 0, a: 0.5 },
             offset: effect.offset || { x: 0, y: 0 },
-            radius: effect.radius || 5,
+            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
             spread: effect.spread || 0,
             visible: effect.visible !== undefined ? effect.visible : true,
             blendMode: effect.blendMode || "NORMAL"
@@ -3480,7 +3971,7 @@ async function setEffects(params) {
         case "BACKGROUND_BLUR":
           return {
             type: effect.type,
-            radius: effect.radius || 5,
+            radius: effect.radius === undefined || effect.radius === null ? 5 : effect.radius,
             visible: effect.visible !== undefined ? effect.visible : true
           };
         default:
@@ -5181,16 +5672,14 @@ async function rotateNode(params) {
     throw new Error(`Node type ${node.type} does not support rotation`);
   }
 
-  if (relative) {
-    node.rotation = node.rotation + angle;
-  } else {
-    node.rotation = angle;
-  }
+  const requestedRotation = relative ? node.rotation + angle : angle;
+  node.rotation = requestedRotation;
 
   return {
     id: node.id,
     name: node.name,
-    rotation: node.rotation
+    rotation: node.rotation,
+    requestedRotation: requestedRotation
   };
 }
 
