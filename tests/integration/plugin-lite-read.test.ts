@@ -1,4 +1,12 @@
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHarness } from "../helpers/plugin-harness";
+import { registerDocumentTools } from "../../src/talk_to_figma_mcp/tools/document-tools";
+
+jest.mock("../../src/talk_to_figma_mcp/utils/websocket", () => ({
+  sendCommandToFigma: jest.fn().mockResolvedValue({}),
+  joinChannel: jest.fn(),
+}));
 
 const click = (destinationId: string) => ({
   trigger: { type: "ON_CLICK" },
@@ -197,5 +205,161 @@ describe("plugin: execute-command keeps the reason of a rejection", () => {
 
   it("serialises an object rejection", async () => {
     expect((await failWith({ code: 7 })).error).toBe('{"code":7}');
+  });
+});
+
+const tools: Record<string, { schema: z.ZodObject<any>; handler: Function }> = {};
+beforeAll(() => {
+  const server = new McpServer({ name: "t", version: "1" }, { capabilities: { tools: {} } });
+  const orig = server.tool.bind(server);
+  jest.spyOn(server, "tool").mockImplementation((...args: any[]) => {
+    if (args.length === 4) tools[args[0]] = { schema: z.object(args[2]), handler: args[3] };
+    return (orig as any)(...args);
+  });
+  registerDocumentTools(server);
+});
+
+async function throughTool(name: string, args: any, pluginAnswer: any) {
+  const send = require("../../src/talk_to_figma_mcp/utils/websocket").sendCommandToFigma as jest.Mock;
+  send.mockReset();
+  send.mockResolvedValue(pluginAnswer);
+  const out = await tools[name].handler(tools[name].schema.parse(args), { meta: {} });
+  return JSON.parse(out.content[0].text);
+}
+
+describe("get_node_info and get_nodes_info keep the prototype links", () => {
+  it("shows the links of a big frame to whoever uses the tool", async () => {
+    const h = createHarness();
+    const root = bigFrame(h);
+    h.registry.get("5:1-c3")!.reactions = [click("9:9")];
+    root.appendChild(h.mk("5:v1", "VECTOR", { reactions: [click("9:7")] }));
+    root.appendChild(h.mk("5:v2", "VECTOR", {}));
+    const answer = await h.run("get_node_info", { nodeId: "5:1", depth: 1 });
+    const seen = await throughTool("get_node_info", { nodeId: "5:1", depth: 1 }, answer);
+    expect(seen.interactionsSource).toBe("reactions");
+    expect(seen.skipped).toEqual({ VECTOR: 1 });
+    expect(seen.children[3].interactions).toEqual([click("9:9")]);
+    expect(seen.children.find((c: any) => c.id === "5:v1").interactions).toEqual([click("9:7")]);
+    expect(seen.children.find((c: any) => c.id === "5:v2")).toBeUndefined();
+  });
+
+  it("shows the links of a small frame, including a linked VECTOR", async () => {
+    const h = createHarness();
+    const root = h.mk("1:1", "FRAME", { reactions: [click("9:1")] });
+    root.exportAsync = async () => ({
+      document: {
+        id: "1:1", type: "FRAME", name: "R", interactions: [click("9:1")],
+        children: [
+          { id: "1:2", type: "FRAME", name: "A", interactions: [click("9:2")] },
+          { id: "1:3", type: "VECTOR", name: "V", interactions: [click("9:3")] },
+          { id: "1:4", type: "VECTOR", name: "W" },
+        ],
+      },
+    });
+    const answer = await h.run("get_node_info", { nodeId: "1:1", depth: 1 });
+    const seen = await throughTool("get_node_info", { nodeId: "1:1", depth: 1 }, answer);
+    expect(seen.interactions).toEqual([click("9:1")]);
+    expect(seen.children.map((c: any) => c.id)).toEqual(["1:2", "1:3"]);
+    expect(seen.children[0].interactions).toEqual([click("9:2")]);
+    expect(seen.children[1].interactions).toEqual([click("9:3")]);
+    expect(seen.skipped).toEqual({ VECTOR: 1 });
+  });
+
+  it("gives the same stubs beyond depth in both reads", async () => {
+    const small = createHarness();
+    const sroot = small.mk("1:1", "FRAME", {});
+    sroot.exportAsync = async () => ({
+      document: {
+        id: "1:1", type: "FRAME", name: "R",
+        children: [{
+          id: "1:2", type: "FRAME", name: "A",
+          children: [
+            { id: "1:3", type: "RECTANGLE", name: "B", interactions: [click("9:3")] },
+            { id: "1:4", type: "VECTOR", name: "V", interactions: [click("9:4")] },
+            { id: "1:5", type: "VECTOR", name: "W" },
+          ],
+        }],
+      },
+    });
+    const sdoc = await small.run("get_node_info", { nodeId: "1:1", depth: 1 });
+    const big = createHarness();
+    const broot = bigFrame(big, "5:1", 800);
+    const a = big.registry.get("5:1-c0")!;
+    a.appendChild(big.mk("5:b", "RECTANGLE", { name: "B", reactions: [click("9:3")] }));
+    a.appendChild(big.mk("5:v", "VECTOR", { name: "V", reactions: [click("9:4")] }));
+    a.appendChild(big.mk("5:w", "VECTOR", { name: "W" }));
+    const bdoc = await big.run("get_node_info", { nodeId: "5:1", depth: 1 });
+    const shape = (doc: any) => doc.children[0].children
+      .filter((c: any) => c.type !== "RECTANGLE" || c.interactions)
+      .map((c: any) => ({ type: c.type, interactions: c.interactions }));
+    expect(shape(bdoc).filter((c: any) => c.interactions)).toEqual(shape(sdoc).filter((c: any) => c.interactions));
+    expect(sdoc.children[0].children.some((c: any) => c.name === "W")).toBe(false);
+    expect(bdoc.children[0].children.some((c: any) => c.name === "W")).toBe(false);
+    expect(sdoc.skipped).toEqual({ VECTOR: 1 });
+    expect(bdoc.skipped).toEqual({ VECTOR: 1 });
+    const viaTool = await throughTool("get_node_info", { nodeId: "1:1", depth: 1 }, sdoc);
+    expect(viaTool.children[0].children.map((c: any) => c.interactions)).toEqual([[click("9:3")], [click("9:4")]]);
+    expect(broot.children.length).toBe(800);
+  });
+
+  it("says so when the reactions cannot be read", async () => {
+    const h = createHarness();
+    bigFrame(h);
+    const bad = h.registry.get("5:1-c2")!;
+    Object.defineProperty(bad, "reactions", { get: () => { throw new Error("no access to reactions"); } });
+    const answer = await h.run("get_node_info", { nodeId: "5:1", depth: 1 });
+    expect(answer.children[2].interactionsError).toBe("no access to reactions");
+    expect(answer.children[2].interactions).toBeUndefined();
+    const seen = await throughTool("get_node_info", { nodeId: "5:1", depth: 1 }, answer);
+    expect(seen.children[2].interactionsError).toBe("no access to reactions");
+  });
+
+  it("keeps a VECTOR whose reactions cannot be read", async () => {
+    const h = createHarness();
+    const root = bigFrame(h);
+    const vec = h.mk("5:v1", "VECTOR", {});
+    Object.defineProperty(vec, "reactions", { get: () => { throw new Error("no access to reactions"); } });
+    root.appendChild(vec);
+    const answer = await h.run("get_node_info", { nodeId: "5:1", depth: 1 });
+    expect(answer.children.find((c: any) => c.id === "5:v1").interactionsError).toBe("no access to reactions");
+  });
+
+  it("passes the links through get_nodes_info", async () => {
+    const h = createHarness();
+    bigFrame(h);
+    h.registry.get("5:1-c1")!.reactions = [click("9:9")];
+    const answer = await h.run("get_nodes_info", { nodeIds: ["5:1"], depth: 1 });
+    const seen = await throughTool("get_nodes_info", { nodeIds: ["5:1"], depth: 1 }, answer);
+    expect(seen[0].children[1].interactions).toEqual([click("9:9")]);
+    expect(seen[0].interactionsSource).toBe("reactions");
+  });
+});
+
+describe("find_nodes does not give up the turn without a reason", () => {
+  it("two short searches started together leave the flag as it was", async () => {
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    for (let i = 0; i < 5; i++) root.appendChild(h.mk(`2:${i}`, "RECTANGLE"));
+    h.figma.skipInvisibleInstanceChildren = false;
+    const [a, b] = await Promise.all([
+      h.run("find_nodes", { rootId: "1:0" }),
+      h.run("find_nodes", { rootId: "1:0" }),
+    ]);
+    expect(a.nodes).toHaveLength(6);
+    expect(b.nodes).toHaveLength(6);
+    expect(h.figma.skipInvisibleInstanceChildren).toBe(false);
+  });
+
+  it("three searches with different hidden settings leave the flag as it was", async () => {
+    const h = createHarness();
+    const root = h.mk("1:0", "FRAME");
+    for (let i = 0; i < 5; i++) root.appendChild(h.mk(`2:${i}`, "RECTANGLE"));
+    h.figma.skipInvisibleInstanceChildren = false;
+    await Promise.all([
+      h.run("find_nodes", { rootId: "1:0" }),
+      h.run("find_nodes", { rootId: "1:0", includeHidden: true }),
+      h.run("find_nodes", { rootId: "1:0" }),
+    ]);
+    expect(h.figma.skipInvisibleInstanceChildren).toBe(false);
   });
 });

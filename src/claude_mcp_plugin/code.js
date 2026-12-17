@@ -1041,17 +1041,23 @@ async function findNodes(params) {
       engage();
     }
   };
-  const load = function (node) {
-    if (node.type === "PAGE" && typeof node.loadAsync === "function") return whileReleased(function () { return loadIfPage(node); });
-    return null;
+  let pageToLoad = null;
+  const wantLoad = function (node) {
+    if (node.type === "PAGE" && typeof node.loadAsync === "function") pageToLoad = node;
+  };
+  const loadWanted = async function () {
+    if (!pageToLoad) return;
+    const node = pageToLoad;
+    pageToLoad = null;
+    await whileReleased(function () { return loadIfPage(node); });
   };
   try {
     const chain = [root];
     const path = [];
-    await load(root);
+    await loadIfPage(root);
     engage();
 
-    const advance = async function () {
+    const advance = function () {
       const children = chain[chain.length - 1].children;
       if (children && children.length) {
         chain.push(children[0]);
@@ -1070,7 +1076,7 @@ async function findNodes(params) {
         }
         if (!moved) return false;
       }
-      await load(chain[chain.length - 1]);
+      wantLoad(chain[chain.length - 1]);
       return true;
     };
 
@@ -1082,14 +1088,17 @@ async function findNodes(params) {
         if (!children || !children[index]) throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
         chain.push(children[index]);
         path.push(index);
-        await load(children[index]);
+        wantLoad(children[index]);
+        if (pageToLoad) await loadWanted();
       }
       if (chain[chain.length - 1].id !== cursor.id) {
         throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
       }
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
     } else if (root === figma.root) {
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
     }
 
     const nodes = [];
@@ -1110,7 +1119,8 @@ async function findNodes(params) {
       }
       const resumeAt = { path: path.slice(), id: node.id };
       const full = nodes.length >= limit || scanned >= FIND_SCAN_BUDGET || bytes >= FIND_BYTE_BUDGET;
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
       if (full && more) {
         nextCursor = JSON.stringify(resumeAt);
         break;
@@ -2376,12 +2386,26 @@ function childStub(child) {
 
 // Prune an exported REST doc to `depth` levels (same shape filterFigmaNode gives deeper levels).
 // `ctx` = { budget: {left}, truncated }: once the shared budget is spent, remaining children become stubs.
+function exportedStub(child) {
+  const stub = childStub(child);
+  if (Array.isArray(child.interactions) && child.interactions.length > 0) stub.interactions = child.interactions;
+  return stub;
+}
+
+function exportedSkipsVector(child) {
+  return child.type === "VECTOR" && !(Array.isArray(child.interactions) && child.interactions.length > 0);
+}
+
 function pruneExportedDoc(doc, depth, level, ctx) {
   if (!doc) return doc;
   if (level === 0) ctx.budget.left--;
   if (!doc.children) return doc;
   if (level >= depth) {
-    doc.children = doc.children.filter((c) => c.type !== "VECTOR").map(childStub);
+    doc.children = doc.children.filter(function (c) {
+      if (!exportedSkipsVector(c)) return true;
+      liteSkip(ctx, c);
+      return false;
+    }).map(exportedStub);
   } else {
     const kept = [];
     for (let i = 0; i < doc.children.length; i++) {
@@ -2470,23 +2494,35 @@ function liteTextStyle(node) {
 
 function liteInteractions(node) {
   let reactions = null;
-  try { reactions = "reactions" in node ? node.reactions : null; } catch (e) { reactions = null; }
-  if (!Array.isArray(reactions) || reactions.length === 0) return null;
-  return reactions.map(function (r) {
-    const actions = Array.isArray(r.actions) ? r.actions : r.action ? [r.action] : [];
-    return { trigger: r.trigger, actions: actions };
-  });
+  try {
+    reactions = "reactions" in node ? node.reactions : null;
+  } catch (e) {
+    return { error: e && e.message ? e.message : String(e) };
+  }
+  if (!Array.isArray(reactions) || reactions.length === 0) return {};
+  return {
+    list: reactions.map(function (r) {
+      const actions = Array.isArray(r.actions) ? r.actions : r.action ? [r.action] : [];
+      return { trigger: r.trigger, actions: actions };
+    })
+  };
+}
+
+function withInteractions(target, node) {
+  const found = liteInteractions(node);
+  if (found.list) target.interactions = found.list;
+  if (found.error) target.interactionsError = found.error;
+  return target;
 }
 
 function liteStub(child) {
-  const stub = childStub(child);
-  const interactions = liteInteractions(child);
-  if (interactions) stub.interactions = interactions;
-  return stub;
+  return withInteractions(childStub(child), child);
 }
 
 function liteSkipsVector(child) {
-  return child.type === "VECTOR" && !liteInteractions(child);
+  if (child.type !== "VECTOR") return false;
+  const found = liteInteractions(child);
+  return !found.list && !found.error;
 }
 
 function liteSkip(ctx, child) {
@@ -2497,8 +2533,7 @@ function liteSkip(ctx, child) {
 // REST-like document built by hand, walking only `depth` levels. No exportAsync.
 async function liteSerialize(node, depth, level, ctx) {
   const doc = { id: node.id, name: node.name, type: node.type };
-  const interactions = liteInteractions(node);
-  if (interactions) doc.interactions = interactions;
+  withInteractions(doc, node);
   if (node.visible === false) doc.visible = false;
   const fills = node.fills;
   if (Array.isArray(fills) && fills.length > 0) doc.fills = fills.map(litePaint);
@@ -2582,6 +2617,7 @@ async function readNodeDoc(node, depth, budget) {
     format: "JSON_REST_V1",
   });
   doc = pruneExportedDoc(response.document, d, 0, ctx);
+  if (ctx.skipped) doc.skipped = ctx.skipped;
   // Add local coordinates if node supports positioning
   if ("x" in node && "y" in node) {
     doc.localPosition = {
