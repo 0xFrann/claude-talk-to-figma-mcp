@@ -75,14 +75,14 @@ Those three are rules for agents, and the record is there so that breaking them 
 | Changed | Deploy does |
 |---|---|
 | `src/socket.ts` | build, restart the relay, check the plugin answers `ping` |
-| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file, check `ping` with a new `startedAt` |
+| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, wait up to 15 s for every plugin that answered before the move to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
 | `src/talk_to_figma_mcp/**` | build. Sessions pick it up on `/mcp` → Reconnect or a new session |
 | anything else | fast-forward and build |
 | `package.json`, `bun.lock` | also `bun install --frozen-lockfile` |
 
 After every build it starts the MCP server and asks it for its tools, so a build that leaves new sessions without tools is not recorded as `live-*`. It requires a `ping` only from the plugins that answered one right before the restart: with Figma closed there is nothing to check, and the tag says `ping: skipped`.
 
-**Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. Before that second restart it gives commands in flight up to 60 s to finish, not the full quiet wait, because what is running is the broken version. Then it records a `rollback-*` tag and exits 1.
+**Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. What it does and when is in the decision table in [restarting.md](restarting.md): in short, it goes back in the same run, and only postpones (moves nothing, exits 1, the next `deploy` finishes the rollback first) when an agent's command is in flight on a plugin that answers and does not finish within 60 s (`--rollback-wait`). Its own `ping`s never count as work, and a change that is only the MCP server or the dependencies goes back at once. Then it records a `rollback-*` tag and exits 1.
 
 **The commit stays on `main`**, so `deploy` refuses from then on, also for later merges, until a later commit says `Fixes-Rollback: rollback-YYYYMMDD-N`. Put that line in the body of the PR that fixes or reverts it: `pr-merge.mjs` copies it to the merge commit. If Franco merges by hand, it has to be in a commit message, on a line of its own, anywhere in the message.
 
@@ -90,7 +90,11 @@ If the cause was not the commit (Figma was being closed, the disk was full), `--
 
 **An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, and restarts again what the interrupted one had restarted, even if `main` reverted that change since. If it was in the middle of a rollback, it finishes the rollback.
 
-**Exit codes.** 2: refused, nothing was restarted. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
+**Screen.** When a deploy needs the Figma menu (a plugin file other than `code.js` changed, the deploy continues an interrupted one, or the last rollback left plugins unchecked) and a plugin is connected (or one is still unchecked), a locked or unreadable screen makes `deploy` refuse with exit 2 before moving anything; it looks again right before moving. With only `code.js` changed it goes on, and if a plugin does not reload by itself it rolls back and says so. The plugins that answer are written down before the move, and a rollback restores only the ones that changed.
+
+**Plugins left unchecked.** `deploy`, `plugin` and `all` reopen them and remove from the list only the ones that answered. If a plugin's file was closed on purpose, the person running the script removes it with `--drop-unverified <channel>`; it is written in the output and in the tag.
+
+**Exit codes.** 2: refused. Usually nothing was restarted; if the relay stopped being quiet after the build, plugins may have reloaded with the new code and been put back, and the output says so. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
 
 ## The record
 
