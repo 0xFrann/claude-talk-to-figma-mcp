@@ -31,7 +31,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
-| `set_image_fill` | Apply image to node | Set product photos, avatars |
+| `set_image_fill` | Apply image to node from URL or base64 (`imageSource` + `sourceType`), or re-apply an image already in the file by `imageHash` (exactly one of the two; full resolution, no upload) | Set product photos, avatars; put a replaced picture back |
+| `set_image` | Set an image fill from base64 `imageData`, or by `imageHash` of an image already in the file (exactly one of the two) | Same, from raw bytes |
 | `get_image_from_node` | Extract image metadata | Audit images in design |
 | `replace_image_fill` | Swap images | Update assets, placeholders |
 | `apply_image_transform` | Adjust image position/scale/rotation | Pan, zoom, rotate image inside node |

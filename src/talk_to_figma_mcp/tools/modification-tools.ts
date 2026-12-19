@@ -748,17 +748,21 @@ export function registerModificationTools(server: McpServer): void {
   // Set Image Fill Tool
   server.tool(
     "set_image",
-    "Set an image fill on a node from base64-encoded image data. Supports PNG, JPEG, GIF, WebP. Max ~5MB after decode.",
+    "Set an image fill on a node from base64-encoded image data (PNG, JPEG, GIF, WebP; max ~5MB after decode), or re-apply an image already in the file by its imageHash (full resolution, no upload). Give either imageData or imageHash, not both.",
     {
       nodeId: z.string().describe("The ID of the node to apply the image fill to"),
-      imageData: z.string().max(7_000_000).describe("Base64-encoded image data (PNG, JPEG, GIF, or WebP). Max ~5MB after decode."),
+      imageData: z.string().max(7_000_000).optional().describe("Base64-encoded image data (PNG, JPEG, GIF, or WebP). Max ~5MB after decode."),
+      imageHash: z.string().min(1).optional().describe("Hash of an image already in this file; use instead of imageData"),
       scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("How the image is scaled within the node (default: FILL)"),
     },
-    async ({ nodeId, imageData, scaleMode }) => {
+    async ({ nodeId, imageData, imageHash, scaleMode }) => {
       try {
+        if ((imageData === undefined) === (imageHash === undefined)) {
+          throw new Error("Pass exactly one of imageData or imageHash");
+        }
         const result = await sendCommandToFigma("set_image", {
           nodeId,
-          imageData,
+          ...(imageHash !== undefined ? { imageHash } : { imageData }),
           scaleMode: scaleMode || "FILL",
         });
         const typedResult = result as { name: string; imageHash: string };

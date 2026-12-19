@@ -14,21 +14,27 @@ export function registerImageTools(server: McpServer): void {
   // Set Image Fill Tool
   server.tool(
     "set_image_fill",
-    "Apply image to node from URL or base64 data",
+    "Apply image to node from URL or base64 data, or re-apply an image already in the file by its imageHash (full resolution, no upload; hashes come from get_image_from_node). Give either imageSource + sourceType, or imageHash, not both.",
     {
       nodeId: z.string().describe("The ID of the node to apply image to"),
-      imageSource: z.string().describe("Image URL or base64 data string"),
-      sourceType: z.enum(["url", "base64"]).describe("Source type: 'url' for image URL, 'base64' for base64 encoded data"),
+      imageSource: z.string().optional().describe("Image URL or base64 data string (with sourceType)"),
+      sourceType: z.enum(["url", "base64"]).optional().describe("Source type: 'url' for image URL, 'base64' for base64 encoded data (required with imageSource)"),
+      imageHash: z.string().min(1).optional().describe("Hash of an image already in this file; use instead of imageSource + sourceType"),
       scaleMode: z.enum(["FILL", "FIT", "CROP", "TILE"]).optional().describe("Image scaling mode (default: FILL)"),
     },
-    async ({ nodeId, imageSource, sourceType, scaleMode }) => {
+    async ({ nodeId, imageSource, sourceType, imageHash, scaleMode }) => {
       try {
-        const result = await sendCommandToFigma("set_image_fill", {
-          nodeId,
-          imageSource,
-          sourceType,
-          scaleMode: scaleMode || "FILL",
-        }, 60000); // 60 second timeout for image upload
+        const hasSource = imageSource !== undefined || sourceType !== undefined;
+        if (imageHash !== undefined && hasSource) {
+          throw new Error("Pass either imageHash or imageSource + sourceType, not both");
+        }
+        if (imageHash === undefined && (imageSource === undefined || sourceType === undefined)) {
+          throw new Error("Pass imageSource + sourceType, or imageHash");
+        }
+        const payload = imageHash !== undefined
+          ? { nodeId, imageHash, scaleMode: scaleMode || "FILL" }
+          : { nodeId, imageSource, sourceType, scaleMode: scaleMode || "FILL" };
+        const result = await sendCommandToFigma("set_image_fill", payload, 60000); // 60 second timeout for image upload
 
         const typedResult = result as { name: string; scaleMode: string };
         return {
