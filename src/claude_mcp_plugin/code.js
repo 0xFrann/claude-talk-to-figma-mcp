@@ -6845,12 +6845,50 @@ function base64ToUint8Array(base64) {
 
 // Image manipulation commands
 
+// Put an image that already exists in the file back on a node by its hash (full resolution, no re-upload).
+async function applyImageByHash(nodeId, imageHash, scaleMode) {
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) {
+    throw new Error(`Node not found with ID: ${nodeId}`);
+  }
+  if (!("fills" in node)) {
+    throw new Error(`Node type ${node.type} does not support fills`);
+  }
+  if (typeof imageHash !== "string") {
+    throw new Error("imageHash must be a string");
+  }
+  if (!figma.getImageByHash(imageHash)) {
+    throw new Error(`No image found in this file with imageHash: ${imageHash}`);
+  }
+  node.fills = [{
+    type: "IMAGE",
+    imageHash: imageHash,
+    scaleMode: scaleMode || "FILL"
+  }];
+  return {
+    id: node.id,
+    name: node.name,
+    imageHash: imageHash,
+    scaleMode: scaleMode || "FILL"
+  };
+}
+
 async function setImageFill(params) {
   try {
-    const { nodeId, imageSource, sourceType, scaleMode } = params || {};
+    const { nodeId, imageSource, sourceType, scaleMode, imageHash } = params || {};
+
+    if (imageHash) {
+      if (imageSource || sourceType) {
+        throw new Error("Pass either imageHash or imageSource + sourceType, not both");
+      }
+      if (!nodeId) {
+        throw new Error("Missing nodeId parameter");
+      }
+      return await applyImageByHash(nodeId, imageHash, scaleMode);
+    }
 
     if (!nodeId || !imageSource || !sourceType) {
-      throw new Error("Missing required parameters: nodeId, imageSource, sourceType");
+      throw new Error("Missing required parameters: nodeId, imageSource, sourceType (or imageHash)");
     }
 
     const node = await figma.getNodeByIdAsync(nodeId);
@@ -7662,13 +7700,19 @@ async function getSvg(params) {
 
 // Set image fill on a node from base64-encoded image data
 async function setImage(params) {
-  const { nodeId, imageData, scaleMode } = params || {};
+  const { nodeId, imageData, scaleMode, imageHash } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
   }
+  if (imageHash) {
+    if (imageData) {
+      throw new Error("Pass either imageHash or imageData, not both");
+    }
+    return await applyImageByHash(nodeId, imageHash, scaleMode);
+  }
   if (!imageData) {
-    throw new Error("Missing imageData parameter");
+    throw new Error("Missing imageData parameter (or imageHash)");
   }
 
   const node = await getNodeByIdSafe(nodeId);
