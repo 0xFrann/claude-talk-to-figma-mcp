@@ -5,6 +5,9 @@ import { joinChannel } from "../utils/websocket";
 import { filterFigmaNode } from "../utils/figma-helpers";
 import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 
+// WHY: the default command timeout is 300000 ms; a stuck plugin must not hold get_document_info for 5 minutes (same 12 s as joinChannel's ping).
+const PING_TIMEOUT_MS = 12000;
+
 /**
  * Register document-related tools to the MCP server
  * @param server - The MCP server instance
@@ -13,19 +16,31 @@ export function registerDocumentTools(server: McpServer): void {
   // Document Info Tool
   server.tool(
     "get_document_info",
-    "Get detailed information about the current Figma document",
+    "Get detailed information about the current Figma document. The result includes fileKey and fileName of the file the plugin is attached to (fileKey is null when Figma gives none, e.g. a draft that was never saved): check them before copying a key into docs or scripts.",
     {},
     async () => {
       try {
         const result = await sendCommandToFigma("get_document_info");
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(result)
-            }
-          ]
-        };
+        // WHY: the plugin's ping already returns the file identity; a failed ping must not hide the document info.
+        let fileKey: string | null = null;
+        let fileName: string | null = null;
+        let pingError: string | null = null;
+        try {
+          const ping = (await sendCommandToFigma("ping", {}, PING_TIMEOUT_MS)) as { fileKey?: string | null; fileName?: string | null };
+          fileKey = ping?.fileKey ?? null;
+          fileName = ping?.fileName ?? null;
+        } catch (error) {
+          pingError = error instanceof Error ? error.message : String(error);
+        }
+        const content: { type: "text"; text: string }[] = [
+          { type: "text", text: JSON.stringify({ ...(result as object), fileKey, fileName }) },
+        ];
+        if (pingError) {
+          content.push({ type: "text", text: `fileKey and fileName unavailable: the ping to the plugin failed (${pingError})` });
+        } else if (fileKey === null) {
+          content.push({ type: "text", text: `fileKey is null: Figma gave no key for this file${fileName ? ` ("${fileName}")` : ""}. Do not copy a key from elsewhere; confirm the file by name.` });
+        }
+        return { content };
       } catch (error) {
         return {
           content: [
