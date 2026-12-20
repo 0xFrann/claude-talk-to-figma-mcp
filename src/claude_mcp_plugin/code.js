@@ -1687,11 +1687,13 @@ const WRITE_CHECKS = {
     }
     return checks;
   },
-  set_annotation: function (node, p) {
-    const found = (node.annotations || []).some(function (a) {
-      return a.label === p.label || a.labelMarkdown === p.label;
+  set_annotation: function (node, p, result) {
+    const actual = (node.annotations || []).map(annotationText);
+    const checks = [["annotations.length", result.annotationCount, actual.length]];
+    result.labels.forEach(function (label, i) {
+      checks.push(["annotations." + i, label, actual[i]]);
     });
-    return [["annotation", true, found]];
+    return checks;
   },
   set_reactions: function (node, p) {
     const actual = node.reactions || [];
@@ -7905,15 +7907,82 @@ async function getGuide(params) {
   };
 }
 
-// Set annotation on a node (proposed API)
+// Copy an annotation for rewriting: Figma rejects label + labelMarkdown together
+function copyAnnotation(a) {
+  const copy = JSON.parse(JSON.stringify(a));
+  if (copy.label && copy.labelMarkdown) {
+    delete copy.labelMarkdown;
+  }
+  return copy;
+}
+
+function annotationText(a) {
+  return a ? (a.label !== undefined ? a.label : a.labelMarkdown) : undefined;
+}
+
+// Labels given as strings or { label } objects
+function annotationInputs(list) {
+  if (!Array.isArray(list)) {
+    throw new Error("annotations must be an array of labels");
+  }
+  return list.map(function (item, i) {
+    const label = typeof item === "string" ? item : item && item.label;
+    if (typeof label !== "string" || label === "") {
+      throw new Error("annotations[" + i + "] needs a non-empty label");
+    }
+    return { label: label, properties: [] };
+  });
+}
+
+// Set annotation on a node (proposed API). mode: append (default), replace, delete.
 async function setAnnotation(params) {
-  const { nodeId, label } = params || {};
+  const { nodeId, label, annotations } = params || {};
+  const mode = params && params.mode !== undefined ? params.mode : "append";
+  const index = params && params.index !== undefined && params.index !== null ? params.index : undefined;
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
   }
-  if (!label) {
-    throw new Error("Missing label parameter");
+  if (mode !== "append" && mode !== "replace" && mode !== "delete") {
+    throw new Error("Invalid mode: " + mode + ". Use append, replace or delete");
+  }
+  if (index !== undefined && (!Number.isInteger(index) || index < 0)) {
+    throw new Error("Invalid index: " + index + ". Use an integer 0 or more");
+  }
+  if (index !== undefined && mode === "append") {
+    throw new Error("index only works with mode replace or delete");
+  }
+  if (mode === "delete" && (label !== undefined || annotations !== undefined)) {
+    throw new Error("mode delete takes no label or annotations");
+  }
+
+  // Validate the input before touching the node
+  let given = [];
+  if (mode === "append") {
+    if (annotations !== undefined && label) {
+      throw new Error("Pass label or annotations, not both");
+    }
+    given = annotations !== undefined ? annotationInputs(annotations) : [];
+    if (annotations === undefined) {
+      if (!label) throw new Error("Missing label parameter");
+      given = [{ label: label, properties: [] }];
+    } else if (given.length === 0) {
+      throw new Error("annotations is empty: nothing to append");
+    }
+  } else if (mode === "replace") {
+    if (annotations !== undefined && label) {
+      throw new Error("Pass label or annotations, not both");
+    }
+    if (annotations !== undefined) {
+      given = annotationInputs(annotations);
+    } else if (label) {
+      given = [{ label: label, properties: [] }];
+    } else {
+      throw new Error("mode replace needs label or annotations (annotations: [] clears them all)");
+    }
+    if (index !== undefined && given.length !== 1) {
+      throw new Error("mode replace with index needs exactly one label");
+    }
   }
 
   const node = await getNodeByIdSafe(nodeId);
@@ -7930,24 +7999,38 @@ async function setAnnotation(params) {
   }
 
   // node.annotations is ReadonlyArray — must create a new array with deep copies
-  // Strip labelMarkdown from copies since Figma auto-generates it from label
-  // and rejects annotations that have both label + labelMarkdown
-  const existing = node.annotations
-    ? node.annotations.map(a => {
-        const copy = JSON.parse(JSON.stringify(a));
-        if (copy.label && copy.labelMarkdown) {
-          delete copy.labelMarkdown;
-        }
-        return copy;
-      })
-    : [];
-  existing.push({ label: label, properties: [] });
-  node.annotations = existing;
+  const existing = (node.annotations || []).map(copyAnnotation);
+  if (index !== undefined && index >= existing.length) {
+    throw new Error(
+      "Index " + index + " is out of range: the node has " + existing.length + " annotation(s)" +
+      (existing.length > 0 ? " (valid index 0 to " + (existing.length - 1) + ")" : "")
+    );
+  }
+
+  let next;
+  if (mode === "append") {
+    next = existing.concat(given);
+  } else if (mode === "replace") {
+    if (index !== undefined) {
+      next = existing.slice();
+      next[index] = given[0];
+    } else {
+      next = given;
+    }
+  } else if (index !== undefined) {
+    next = existing.filter(function (a, i) { return i !== index; });
+  } else {
+    next = [];
+  }
+  node.annotations = next;
 
   return {
     id: node.id,
     name: node.name,
-    annotationCount: existing.length
+    mode: mode,
+    previousCount: existing.length,
+    annotationCount: next.length,
+    labels: next.map(annotationText)
   };
 }
 

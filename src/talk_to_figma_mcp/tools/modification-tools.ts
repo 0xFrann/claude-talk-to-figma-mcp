@@ -941,20 +941,35 @@ export function registerModificationTools(server: McpServer): void {
   // Set Annotation Tool
   server.tool(
     "set_annotation",
-    "Add an annotation label to a node in Figma. Uses the proposed Annotations API — requires Figma Desktop with enableProposedApi.",
+    "Add, replace or delete annotations on a node in Figma. mode \"append\" (default) adds `label` after the existing ones. mode \"replace\" sets the node's annotations to `annotations` (array of labels; [] clears them all) or to the single `label`; with `index` (0-based, see get_annotation) it replaces only that annotation with `label`. mode \"delete\" removes the annotation at `index`, or all of them without `index`. An index out of range is an error. Returns the resulting annotation count and labels, read back from the node. Uses the proposed Annotations API — requires Figma Desktop with enableProposedApi.",
     {
       nodeId: z.string().describe("The ID of the node to annotate"),
-      label: z.string().describe("The annotation label text"),
+      label: z.string().optional().describe("The annotation label text (required for append; for replace, one annotation)"),
+      mode: z.enum(["append", "replace", "delete"]).optional().describe("append (default), replace or delete"),
+      index: z.coerce.number().int().min(0).optional().describe("0-based position of one annotation, for replace or delete"),
+      annotations: coerceJson(z.array(z.union([z.string(), z.object({ label: z.string() })]))).optional().describe("Labels for mode replace (replaces them all; [] clears) or append (several at once)"),
     },
-    async ({ nodeId, label }) => {
+    async ({ nodeId, label, mode, index, annotations }) => {
       try {
-        const result = await sendCommandToFigma("set_annotation", { nodeId, label });
-        const typedResult = result as { name: string; annotationCount: number };
+        const params: Record<string, unknown> = { nodeId };
+        if (label !== undefined) params.label = label;
+        if (mode !== undefined) params.mode = mode;
+        if (index !== undefined) params.index = index;
+        if (annotations !== undefined) params.annotations = annotations;
+        const result = await sendCommandToFigma("set_annotation", params);
+        const typedResult = result as { name: string; annotationCount: number; previousCount?: number; labels?: string[] };
+        const action = mode ?? "append";
+        const text =
+          action === "delete"
+            ? `Deleted ${index !== undefined ? `annotation ${index}` : "all annotations"} of node "${typedResult.name}" (${typedResult.annotationCount} annotations left)`
+            : action === "replace"
+              ? `Replaced ${index !== undefined ? `annotation ${index}` : "the annotations"} of node "${typedResult.name}" (${typedResult.annotationCount} annotations now)`
+              : `Added annotation "${label ?? (typedResult.labels ?? []).slice(-1)[0]}" to node "${typedResult.name}" (${typedResult.annotationCount} total annotations)`;
         return {
           content: [
             {
               type: "text",
-              text: `Added annotation "${label}" to node "${typedResult.name}" (${typedResult.annotationCount} total annotations)`,
+              text: `${text}. Labels read back: ${JSON.stringify(typedResult.labels ?? [])}`,
             },
           ],
         };
