@@ -90,6 +90,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_fill_color` | Element colors | Apply brand colors |
 | `set_stroke_color` | Border colors | Outline styles |
 | `set_selection_colors` | Bulk recolor | Recolor icons and child groups |
+| `set_annotation` | Add, replace or delete annotations. `mode`: `append` (default, adds `label`, or several at once with `annotations: [...]`), `replace` (`annotations: [...]` replaces all, `[]` clears; with `index` and `label` replaces one), `delete` (`index` removes one, none removes all). Index out of range is an error; the answer has the count and labels read back. Not available inside `apply_operations` | Fix an annotation that was added twice |
 | `move_node` | Positioning | Layout adjustments |
 | `resize_node` | Size changes | Responsive scaling |
 | `rename_node` | Rename node | Organize layers and components |

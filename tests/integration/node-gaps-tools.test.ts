@@ -77,3 +77,42 @@ describe("get_design_context (MCP side)", () => {
     expect(response.content[1].text).toBe("No screenshot: timeout");
   });
 });
+
+describe("set_annotation tool (MCP side)", () => {
+  it("keeps the old payload when only nodeId and label are given", async () => {
+    sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 2, labels: ["a", "b"] });
+    const { set_annotation } = tools();
+    const response = await set_annotation.run({ nodeId: "1:1", label: "b" });
+    expect(sendCommandToFigma).toHaveBeenCalledWith("set_annotation", { nodeId: "1:1", label: "b" });
+    expect(response.content[0].text).toContain("Added annotation \"b\"");
+    expect(response.content[0].text).toContain("2 total annotations");
+  });
+
+  it("says how many annotations a list appended", async () => {
+    sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 3, added: 2, labels: ["a", "x", "y"] });
+    const { set_annotation } = tools();
+    const response = await set_annotation.run({ nodeId: "1:1", annotations: ["x", "y"] });
+    expect(response.content[0].text).toContain("Added 2 annotation(s)");
+  });
+
+  it("forwards mode, index and a JSON annotations list, and reports the count", async () => {
+    sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 1, labels: ["x"] });
+    const { set_annotation } = tools();
+    const replaced = await set_annotation.run({ nodeId: "1:1", mode: "replace", annotations: '["x"]' });
+    expect(sendCommandToFigma).toHaveBeenCalledWith("set_annotation", { nodeId: "1:1", mode: "replace", annotations: ["x"] });
+    expect(replaced.content[0].text).toContain("1 annotations now");
+    sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 0, labels: [] });
+    const deleted = await set_annotation.run({ nodeId: "1:1", mode: "delete", index: "0" });
+    expect(sendCommandToFigma).toHaveBeenLastCalledWith("set_annotation", { nodeId: "1:1", mode: "delete", index: 0 });
+    expect(deleted.content[0].text).toContain("0 annotations left");
+  });
+
+  it("rejects an unknown mode and a negative index; returns plugin errors as text", async () => {
+    const { set_annotation } = tools();
+    expect(() => set_annotation.run({ nodeId: "1:1", mode: "wipe" })).toThrow();
+    expect(() => set_annotation.run({ nodeId: "1:1", mode: "delete", index: -1 })).toThrow();
+    sendCommandToFigma.mockRejectedValue(new Error("Index 4 is out of range"));
+    const response = await set_annotation.run({ nodeId: "1:1", mode: "delete", index: 4 });
+    expect(response.content[0].text).toBe("Error setting annotation: Index 4 is out of range");
+  });
+});
