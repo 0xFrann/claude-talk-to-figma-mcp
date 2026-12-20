@@ -1688,10 +1688,12 @@ const WRITE_CHECKS = {
     return checks;
   },
   set_annotation: function (node, p, result) {
-    const actual = (node.annotations || []).map(annotationText);
+    const actual = node.annotations || [];
     const checks = [["annotations.length", result.annotationCount, actual.length]];
     result.labels.forEach(function (label, i) {
-      checks.push(["annotations." + i, label, actual[i]]);
+      // compare by the field that was written: Figma may add the other one when reading
+      const field = result.fields[i];
+      checks.push(["annotations." + i + "." + field, label, actual[i] ? actual[i][field] : undefined]);
     });
     return checks;
   },
@@ -7907,17 +7909,23 @@ async function getGuide(params) {
   };
 }
 
-// Copy an annotation for rewriting: Figma rejects label + labelMarkdown together
+// Copy an annotation for rewriting: Figma rejects label + labelMarkdown together.
+// When a read returns both, keep labelMarkdown (it loses no formatting).
 function copyAnnotation(a) {
   const copy = JSON.parse(JSON.stringify(a));
-  if (copy.label && copy.labelMarkdown) {
-    delete copy.labelMarkdown;
+  if (copy.labelMarkdown !== undefined && copy.labelMarkdown !== null) {
+    delete copy.label;
   }
   return copy;
 }
 
+// The field an annotation is written with
+function annotationField(a) {
+  return a.labelMarkdown !== undefined && a.labelMarkdown !== null ? "labelMarkdown" : "label";
+}
+
 function annotationText(a) {
-  return a ? (a.label !== undefined ? a.label : a.labelMarkdown) : undefined;
+  return a ? a[annotationField(a)] : undefined;
 }
 
 // Labels given as strings or { label } objects
@@ -8030,7 +8038,9 @@ async function setAnnotation(params) {
     mode: mode,
     previousCount: existing.length,
     annotationCount: next.length,
-    labels: next.map(annotationText)
+    added: mode === "append" ? given.length : 0,
+    labels: next.map(annotationText),
+    fields: next.map(annotationField)
   };
 }
 

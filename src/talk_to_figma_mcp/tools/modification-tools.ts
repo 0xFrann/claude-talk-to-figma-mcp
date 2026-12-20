@@ -941,7 +941,7 @@ export function registerModificationTools(server: McpServer): void {
   // Set Annotation Tool
   server.tool(
     "set_annotation",
-    "Add, replace or delete annotations on a node in Figma. mode \"append\" (default) adds `label` after the existing ones. mode \"replace\" sets the node's annotations to `annotations` (array of labels; [] clears them all) or to the single `label`; with `index` (0-based, see get_annotation) it replaces only that annotation with `label`. mode \"delete\" removes the annotation at `index`, or all of them without `index`. An index out of range is an error. Returns the resulting annotation count and labels, read back from the node. Uses the proposed Annotations API — requires Figma Desktop with enableProposedApi.",
+    "Add, replace or delete annotations on a node in Figma. mode \"append\" (default) adds `label` after the existing ones. mode \"replace\" sets the node's annotations to `annotations` (array of labels; [] clears them all) or to the single `label`; with `index` (0-based, see get_annotation) it replaces only that annotation with `label` (its categoryId and properties are dropped). mode \"delete\" removes the annotation at `index`, or all of them without `index`. An index out of range is an error. Returns the resulting annotation count and labels, read back from the node. Uses the proposed Annotations API — requires Figma Desktop with enableProposedApi.",
     {
       nodeId: z.string().describe("The ID of the node to annotate"),
       label: z.string().optional().describe("The annotation label text (required for append; for replace, one annotation)"),
@@ -957,14 +957,16 @@ export function registerModificationTools(server: McpServer): void {
         if (index !== undefined) params.index = index;
         if (annotations !== undefined) params.annotations = annotations;
         const result = await sendCommandToFigma("set_annotation", params);
-        const typedResult = result as { name: string; annotationCount: number; previousCount?: number; labels?: string[] };
+        const typedResult = result as { name: string; annotationCount: number; previousCount?: number; added?: number; labels?: string[] };
         const action = mode ?? "append";
         const text =
           action === "delete"
             ? `Deleted ${index !== undefined ? `annotation ${index}` : "all annotations"} of node "${typedResult.name}" (${typedResult.annotationCount} annotations left)`
             : action === "replace"
               ? `Replaced ${index !== undefined ? `annotation ${index}` : "the annotations"} of node "${typedResult.name}" (${typedResult.annotationCount} annotations now)`
-              : `Added annotation "${label ?? (typedResult.labels ?? []).slice(-1)[0]}" to node "${typedResult.name}" (${typedResult.annotationCount} total annotations)`;
+              : annotations !== undefined
+                ? `Added ${typedResult.added ?? annotations.length} annotation(s) to node "${typedResult.name}" (${typedResult.annotationCount} total annotations)`
+                : `Added annotation "${label}" to node "${typedResult.name}" (${typedResult.annotationCount} total annotations)`;
         return {
           content: [
             {

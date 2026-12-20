@@ -88,6 +88,13 @@ describe("set_annotation tool (MCP side)", () => {
     expect(response.content[0].text).toContain("2 total annotations");
   });
 
+  it("says how many annotations a list appended", async () => {
+    sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 3, added: 2, labels: ["a", "x", "y"] });
+    const { set_annotation } = tools();
+    const response = await set_annotation.run({ nodeId: "1:1", annotations: ["x", "y"] });
+    expect(response.content[0].text).toContain("Added 2 annotation(s)");
+  });
+
   it("forwards mode, index and a JSON annotations list, and reports the count", async () => {
     sendCommandToFigma.mockResolvedValue({ name: "F", annotationCount: 1, labels: ["x"] });
     const { set_annotation } = tools();

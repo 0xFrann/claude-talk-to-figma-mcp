@@ -101,3 +101,40 @@ describe("plugin: set_annotation modes", () => {
     await expect(h.run("set_annotation", { nodeId: "1:1", label: "x" })).rejects.toThrow(/not available on this node type/);
   });
 });
+
+describe("plugin: annotations read back with both label and labelMarkdown", () => {
+  // Like Figma: reads return both fields, writing both is rejected
+  function strictNode(h: ReturnType<typeof createHarness>) {
+    let stored: any[] = [
+      { label: "a", labelMarkdown: "a", properties: [] },
+      { label: "bold", labelMarkdown: "**bold**", properties: [] },
+    ];
+    const node = h.mk("1:1", "FRAME", {});
+    Object.defineProperty(node, "annotations", {
+      get() { return stored.map((a) => ({ ...a })); },
+      set(list: any[]) {
+        list.forEach((a) => { if (a.label !== undefined && a.labelMarkdown !== undefined) throw new Error("both label and labelMarkdown"); });
+        stored = list.map((a) => (a.label !== undefined ? { ...a, labelMarkdown: a.label } : { ...a, label: String(a.labelMarkdown).replace(/\*/g, "") }));
+      },
+    });
+    return node;
+  }
+
+  it("keeps the markdown of the other annotations on delete and replace", async () => {
+    const h = createHarness();
+    const node = strictNode(h);
+    const result = await h.run("set_annotation", { nodeId: "1:1", mode: "delete", index: 0 });
+    expect(node.annotations.map((a: any) => a.labelMarkdown)).toEqual(["**bold**"]);
+    expect(result.annotationCount).toBe(1);
+    await h.run("set_annotation", { nodeId: "1:1", mode: "replace", index: 0, label: "new" });
+    expect(node.annotations[0].label).toBe("new");
+  });
+
+  it("appends next to a markdown annotation and reports how many it added", async () => {
+    const h = createHarness();
+    const node = strictNode(h);
+    const result = await h.run("set_annotation", { nodeId: "1:1", annotations: ["x", "y"] });
+    expect(node.annotations.map((a: any) => a.labelMarkdown)).toEqual(["a", "**bold**", "x", "y"]);
+    expect(result.added).toBe(2);
+  });
+});
