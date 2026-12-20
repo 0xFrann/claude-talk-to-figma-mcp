@@ -8,7 +8,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
-| `get_document_info` | Document analysis | Get project overview |
+| `get_document_info` | Document analysis; also `fileKey` and `fileName` of the file the plugin is attached to (from a `ping`; says so when `fileKey` is null) | Get project overview, confirm which file you are in |
 | `get_selection` | Current selection | What is currently selected |
 | `get_node_info` | Element details (incl. `boundVariables` with variable names, `explicitVariableModes`, `styles`) | Inspect a specific component, verify token bindings |
 | `get_node_children` | Lightweight paged list of a node's direct children (`id`, `name`, `type`, local `x`/`y`, size, `visible`, `childCount`). `nodeId` any node incl. a page; omit for the current page, `0:0` lists pages; `offset`, `limit` (default 200, max 1000). No export, no recursion | Navigate big pages/sections before reading them |
