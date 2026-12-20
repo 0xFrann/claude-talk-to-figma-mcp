@@ -42,6 +42,13 @@ describe("get_document_info file identity", () => {
     expect(res.content).toHaveLength(1);
   });
 
+  it("sends the ping with a short explicit timeout", async () => {
+    mockFigma({ status: "ok", fileKey: "abc123", fileName: "Landing" });
+    await getHandler()();
+    const pingCall = send().mock.calls.find((c: any[]) => c[0] === "ping");
+    expect(pingCall[2]).toBe(12000);
+  });
+
   it("says so when fileKey is null", async () => {
     mockFigma({ status: "ok", fileKey: null, fileName: "Draft" });
     const res = await getHandler()();

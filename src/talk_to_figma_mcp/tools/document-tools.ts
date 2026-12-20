@@ -5,6 +5,9 @@ import { joinChannel } from "../utils/websocket";
 import { filterFigmaNode } from "../utils/figma-helpers";
 import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 
+// WHY: the default command timeout is 300000 ms; a stuck plugin must not hold get_document_info for 5 minutes (same 12 s as joinChannel's ping).
+const PING_TIMEOUT_MS = 12000;
+
 /**
  * Register document-related tools to the MCP server
  * @param server - The MCP server instance
@@ -23,7 +26,7 @@ export function registerDocumentTools(server: McpServer): void {
         let fileName: string | null = null;
         let pingError: string | null = null;
         try {
-          const ping = (await sendCommandToFigma("ping")) as { fileKey?: string | null; fileName?: string | null };
+          const ping = (await sendCommandToFigma("ping", {}, PING_TIMEOUT_MS)) as { fileKey?: string | null; fileName?: string | null };
           fileKey = ping?.fileKey ?? null;
           fileName = ping?.fileName ?? null;
         } catch (error) {
