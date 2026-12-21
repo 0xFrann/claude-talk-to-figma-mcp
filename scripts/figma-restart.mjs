@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const USAGE = `figma-restart: load a change into the running relay, plugin or live checkout without cutting off other agents.
 
   node scripts/figma-restart.mjs status    who is connected and whether anything is in flight
+  node scripts/figma-restart.mjs sessions  which version of the MCP server each open session runs (reads only)
   node scripts/figma-restart.mjs relay     build, restart the relay, check the plugin answers
   node scripts/figma-restart.mjs plugin    build, reopen the Figma plugin, check it answers
   node scripts/figma-restart.mjs all       relay and plugin
@@ -53,7 +54,7 @@ const opt = (name, fallback) => {
 };
 const positional = argv.filter((a, i) => !a.startsWith("--") && !VALUE_OPTS.includes(argv[i - 1]));
 const target = positional[0] || "status";
-const TARGETS = ["relay", "plugin", "all", "status", "deploy", "help"];
+const TARGETS = ["relay", "plugin", "all", "status", "sessions", "deploy", "help"];
 if (flag("help") || target === "help") {
   console.log(USAGE);
   process.exit(0);
@@ -75,6 +76,7 @@ const DROP_UNVERIFIED = argv.filter((_, i) => argv[i - 1] === "--drop-unverified
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
 const RELOAD_WAIT_S = Number(opt("reload-wait", 15));
 const ROLLBACK_WAIT_S = Number(opt("rollback-wait", 60));
+const SESSIONS_WAIT_S = 20;
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const RECORD = !flag("no-record");
@@ -381,10 +383,11 @@ async function waitForPlugin(channel, notStartedAt, notBefore = null) {
 function checkMcpStarts() {
   const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
   return new Promise((resolve, reject) => {
+    // WHY: without FIGMA_KEEPER=0 it would start the published version instead of the one just built.
     const child = spawn(process.execPath, [serverJs, "--port=1"], {
       cwd: REPO,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, FIGMA_SOCKET_AUTOSTART: "0", FIGMA_PLUGIN_AUTOLAUNCH: "0" },
+      env: { ...process.env, FIGMA_SOCKET_AUTOSTART: "0", FIGMA_PLUGIN_AUTOLAUNCH: "0", FIGMA_KEEPER: "0" },
     });
     let out = "";
     let err = "";
@@ -477,16 +480,83 @@ function rememberedChannels() {
   }
 }
 
-function staleMcpServers() {
+const LIVE_DIR = path.join(REPO, ".figma-live");
+const readJson = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+};
+const publishedVersion = () => readJson(path.join(LIVE_DIR, "current.json"));
+
+const SESSIONS_DIR = path.join(LIVE_DIR, "sessions");
+
+function openSessions() {
   const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
-  let built;
-  try { built = fs.statSync(serverJs).mtimeMs; } catch { return null; }
-  const rows = sh("ps", ["-axo", "pid=,lstart=,command="]).split("\n").filter((l) => l.includes(serverJs));
-  const stale = rows.filter((l) => {
-    const m = l.trim().match(/^(\d+)\s+(\w{3} \w{3}\s+\d+ [\d:]+ \d{4})/);
-    return m && new Date(m[2]).getTime() < built;
+  const current = publishedVersion();
+  const servers = sh("ps", ["-axo", "pid=,command="]).split("\n")
+    .map((l) => l.trim().match(/^(\d+)\s+(.*server\.js.*)$/)).filter(Boolean);
+  return servers.flatMap(([, pid, command]) => {
+    const s = readJson(path.join(SESSIONS_DIR, `${pid}.json`));
+    if (s) return [{ ...s, state: s.id === current?.id ? "current" : "behind" }];
+    return command.includes(` ${serverJs}`) ? [{ pid: Number(pid), state: "manual" }] : [];
   });
-  return { total: rows.length, stale: stale.length };
+}
+
+function describeSessions(list) {
+  const current = publishedVersion();
+  const count = (state) => list.filter((s) => s.state === state).length;
+  const rows = list.map((s) => s.state === "manual"
+    ? `  pid ${s.pid}: opened before sessions updated by themselves; it keeps the build it started with until it is restarted`
+    : `  pid ${s.pid}: ${s.sha.slice(0, 12)}${s.state === "current" ? "" : " (behind)"}, channel ${s.channel ?? "none"}, ${s.cwd}${s.session ? `, session ${s.session}` : ""}${s.note ? `. ${s.note}` : ""}`);
+  return [
+    `Published version: ${current ? `${current.sha.slice(0, 12)} (${current.at})` : "none"}.`,
+    `Open sessions: ${list.length}. On it: ${count("current")}, behind: ${count("behind")}, need one restart by hand: ${count("manual")}.`,
+    ...rows,
+  ].join("\n");
+}
+
+function publishMcp(sha) {
+  const built = fs.readFileSync(path.join(REPO, "dist", "talk_to_figma_mcp", "tools-server.js"));
+  const lock = path.join(REPO, "bun.lock");
+  // WHY: the id is the content, so a deploy that does not change the server does not restart it in every session.
+  const hash = createHash("sha256").update(built);
+  if (fs.existsSync(lock)) hash.update(fs.readFileSync(lock));
+  const id = hash.digest("hex").slice(0, 16);
+  const versions = path.join(LIVE_DIR, "versions");
+  const server = path.join("versions", id, "server.js");
+  fs.mkdirSync(path.join(versions, id), { recursive: true });
+  // WHY: it ignores itself, so the checkout stays clean even on a commit whose .gitignore does not know it.
+  fs.writeFileSync(path.join(LIVE_DIR, ".gitignore"), "*\n");
+  const writeWhole = (file, data) => {
+    fs.writeFileSync(`${file}.tmp`, data);
+    fs.renameSync(`${file}.tmp`, file);
+  };
+  writeWhole(path.join(LIVE_DIR, server), built);
+  const previous = publishedVersion();
+  writeWhole(path.join(LIVE_DIR, "current.json"), `${JSON.stringify({ id, sha, at: new Date().toISOString(), server }, null, 2)}\n`);
+  const open = openSessions();
+  const used = new Set([id, previous?.id, ...open.map((s) => s.id)]);
+  for (const old of fs.readdirSync(versions)) {
+    if (!used.has(old)) fs.rmSync(path.join(versions, old), { recursive: true, force: true });
+  }
+  if (!fs.existsSync(SESSIONS_DIR)) return;
+  for (const file of fs.readdirSync(SESSIONS_DIR)) {
+    if (!open.some((s) => file === `${s.pid}.json`)) fs.rmSync(path.join(SESSIONS_DIR, file), { force: true });
+  }
+}
+
+async function updateSessions(sha) {
+  try {
+    publishMcp(sha);
+  } catch (e) {
+    log(`The deploy is done, but the MCP server was not published to the open sessions: ${e.message}. Run deploy again to publish it.`);
+    return;
+  }
+  const until = Date.now() + SESSIONS_WAIT_S * 1000;
+  let list = openSessions();
+  while (list.some((s) => s.state === "behind") && Date.now() < until) {
+    await sleep(500);
+    list = openSessions();
+  }
+  log(describeSessions(list));
 }
 
 function takeLock() {
@@ -725,6 +795,7 @@ async function restartTarget(state, proc) {
   if (target === "all" && built && result.ok) {
     writeDeployState({ deployed: head, pending: null });
     log(`${head.slice(0, 12)} is now the last completed deploy of ${REPO}.`);
+    await updateSessions(head);
   }
   return result.ok ? 0 : 1;
 }
@@ -912,6 +983,11 @@ async function deploy(state, proc) {
   const to = git("rev-parse", `${REF}^{commit}`);
   if (from === to && head === to && !left && !unverified.length) {
     log(`Nothing to deploy: ${to.slice(0, 12)} is the last completed deploy.`);
+    if (!DRY && publishedVersion()?.sha !== to) {
+      build();
+      await checkMcpStarts();
+      await updateSessions(to);
+    }
     return 0;
   }
   if (left) log(`The deploy of ${left.to.slice(0, 12)} was interrupted; deploying again from ${from.slice(0, 12)}.`);
@@ -1039,14 +1115,15 @@ async function deploy(state, proc) {
 
   record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false, ...(dropped.length ? { dropped_unverified: dropped.join(", ") } : {}) });
   writeDeployState({ deployed: to, pending: null, unverified: unverified.filter((ch) => !answered.includes(ch)) });
-  if (pieces.mcp || pieces.install) {
-    const mcp = staleMcpServers();
-    log(`MCP changes reach each session after /mcp → Reconnect or a new session${mcp ? ` (${mcp.stale} of ${mcp.total} MCP servers run the old build)` : ""}.`);
-  }
+  await updateSessions(to);
   return 0;
 }
 
 async function main() {
+  if (target === "sessions") {
+    log(describeSessions(openSessions()));
+    return 0;
+  }
   const { state, s } = await relayState();
   const proc = relayProcess();
   log(`Relay ${STATUS_URL}: ${state === "down" ? "down" : `${state} (pid ${proc?.pid ?? "?"}, ${proc?.script ?? proc?.command ?? "?"})`}`);

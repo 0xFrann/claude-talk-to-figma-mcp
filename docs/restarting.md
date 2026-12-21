@@ -17,7 +17,7 @@ The script refuses on its own (exit 2, nothing changed) until it has seen the re
 | Piece | Process | Loaded from | Who starts it |
 |---|---|---|---|
 | Relay (`src/socket.ts`) | one `bun run dist/socket.js` on `127.0.0.1:3055`, shared by everyone | the live checkout's `dist/` | the first MCP server that finds the port free, or a client's own start script |
-| MCP server (`src/talk_to_figma_mcp`) | one `node dist/talk_to_figma_mcp/server.js` **per Claude session** (it is in the user-scope MCP config, so every session has one, even if it never uses Figma) | the live checkout's `dist/`, read once when the session starts | Claude Code |
+| MCP server (`src/talk_to_figma_mcp`) | one `node dist/talk_to_figma_mcp/server.js` **per Claude session** (it is in the user-scope MCP config, so every session has one, even if it never uses Figma): the session keeper, with the server as its child | the version the last finished deploy published in the live checkout's `.figma-live/` ([one-version.md](one-version.md)) | Claude Code |
 | Plugin (`src/claude_mcp_plugin`) | inside Figma desktop, one per open file that runs it | the source files directly (no build) | Figma, when someone runs it; the MCP server's autolaunch on macOS |
 
 The **live checkout** is the one in the MCP config (path in [ops.md](ops.md)). Changes reach agents only once they are merged to `main` and deployed there (`figma-restart.mjs deploy`). Building in a worktree changes nothing for other sessions.
@@ -26,16 +26,16 @@ The **live checkout** is the one in the MCP config (path in [ops.md](ops.md)). C
 
 | You changed | What has to restart | Who is affected | How |
 |---|---|---|---|
-| A tool in `src/talk_to_figma_mcp` (schema, description, result text) | the MCP server of each session that wants it | only sessions that reconnect | `deploy`; each session runs `/mcp` → ClaudeTalkToFigma → Reconnect (or starts fresh). No shared restart. |
+| A tool in `src/talk_to_figma_mcp` (schema, description, result text) | the MCP server of each session, by itself | nobody: each session changes when it has no call in flight, and keeps its channel | `deploy`. No shared restart. |
 | The relay, `src/socket.ts` | the relay process | **everyone** connected | `deploy` (restarts the relay) |
 | The plugin, `src/claude_mcp_plugin/*` | the plugin in each Figma file that runs it | agents on that file's channel | `deploy` (reopens the plugin) |
-| A new command (MCP tool + plugin handler) | both: plugin, then MCP server per session | as above | `deploy`, then `/mcp` reconnect |
+| A new command (MCP tool + plugin handler) | both: plugin, then MCP server per session | as above | `deploy` |
 
 A tool change usually touches the plugin too (`code.js` handles the command). Without the plugin restart the new tool answers `Unknown command`.
 
 ## What the script does
 
-`scripts/figma-restart.mjs <relay|plugin|all|status|deploy>` (`--help` lists the options):
+`scripts/figma-restart.mjs <relay|plugin|all|status|sessions|deploy>` (`--help` lists the options):
 
 1. Reads `http://127.0.0.1:3055/status`. Relays from 2026-12-16 on report `channels: [{channel, agents, plugins}]` (an MCP server or script joins with a `sessionId`, the plugin without one). Older relays only have `agentCount` (clients that sent a command), which the script uses instead.
 2. Refuses if the running relay comes from another checkout than `--repo` (so a worktree never takes over the shared relay by accident).
@@ -100,7 +100,7 @@ Tell the agents on that channel (or put it in their task) to:
 1. Call `join_channel` with their channel again if a command says "Must join a channel" (MCP servers started before 2026-12-16).
 2. Check whether the command that failed applied (`get_node_info` on the node), and only then retry it. Never repeat a create blindly: it can make a duplicate.
 3. If a command says "No Figma plugin connected", retry once: the autolaunch opens the plugin.
-4. To get new MCP tools, run `/mcp` → ClaudeTalkToFigma → Reconnect. Reconnecting drops the channel: `join_channel` again.
+4. If new MCP tools don't show up, look at `node scripts/figma-restart.mjs sessions`. A session it lists as opened before sessions updated by themselves needs one restart (or `/mcp` → Reconnect in the terminal), and then `join_channel` again.
 
 ## How it was tested (2026-12-16)
 

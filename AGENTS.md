@@ -12,7 +12,7 @@ Claude session ──stdio──► MCP server ──ws──► relay :3055 ─
                           node, dist/…/server.js  bun, dist/socket.js code.js + ui.html (no build)
 ```
 
-- **MCP server** (`src/talk_to_figma_mcp`, TypeScript → `dist/talk_to_figma_mcp/server.js`). Defines the tools (`tools/*.ts`, zod schemas), sends each call as a command over the websocket (`utils/websocket.ts`) and turns the plugin's answer into text. One process per Claude session: the server is in the user-scope MCP config, so every session starts one, even if it never touches Figma. It starts the relay if port 3055 is free (`utils/socket-autostart.ts`, `FIGMA_SOCKET_AUTOSTART=0` to disable), and on macOS reopens the plugin when a command gets "No Figma plugin connected" (`utils/plugin-autolaunch.ts`, `FIGMA_PLUGIN_AUTOLAUNCH=0`). After a reconnect it joins its last channel again.
+- **MCP server** (`src/talk_to_figma_mcp`, TypeScript → `dist/talk_to_figma_mcp/server.js`). Defines the tools (`tools/*.ts`, zod schemas), sends each call as a command over the websocket (`utils/websocket.ts`) and turns the plugin's answer into text. One process per Claude session: the server is in the user-scope MCP config, so every session starts one, even if it never touches Figma. It starts the relay if port 3055 is free (`utils/socket-autostart.ts`, `FIGMA_SOCKET_AUTOSTART=0` to disable), and on macOS reopens the plugin when a command gets "No Figma plugin connected" (`utils/plugin-autolaunch.ts`, `FIGMA_PLUGIN_AUTOLAUNCH=0`). After a reconnect it joins its last channel again. What Claude starts is a small **session keeper** (`session-keeper.ts`, built as `server.js`) that runs the server as a child and changes it for the new version when a deploy finishes ([docs/one-version.md](docs/one-version.md)).
 - **Relay** (`src/socket.ts` → `dist/socket.js`, needs Bun). One shared process on `127.0.0.1:3055`. Clients join a **channel** (one per Figma file; the plugin shows its id). Per channel it queues agent commands and sends one at a time to the plugin, routes each answer back to the agent that asked, blocks `set_current_page`, and rejects creates without `parentId` (`CREATION_COMMANDS`). `GET /status` says who is connected.
 - **Plugin** (`src/claude_mcp_plugin`). `ui.html` holds the websocket (reconnects forever, same channel); `code.js` runs in Figma's sandbox: `handleCommand(command, params)` is one big `switch` that calls a handler per command. No build step: Figma loads the files when the plugin opens.
 - **Clients** are the repos whose agents use Figma through this. They connect with `join_channel <channel>`, and some of their scripts talk to the relay directly with the same command names. What a client does in its own file (which file and channel, pages nobody may touch, naming, how many writes at a time) is documented in the client's repo, not here. This repo stays agnostic of any client.
@@ -25,17 +25,18 @@ The **live checkout** is the one in the MCP config (path in [docs/ops.md](docs/o
 |---|---|
 | `src/talk_to_figma_mcp/tools/*-tools.ts` | MCP tools by area (document, creation, modification, text, component, image, svg, variable, figjam, style); `tools/index.ts` registers them |
 | `src/talk_to_figma_mcp/types/index.ts` | `FigmaCommand`: the union of every command name |
+| `src/talk_to_figma_mcp/session-keeper.ts` | what each session starts: runs the published server and swaps it after a deploy. Open sessions keep the copy they started with |
 | `src/talk_to_figma_mcp/utils/` | websocket client, relay autostart, plugin autolaunch, node filtering (`figma-helpers.ts`), `coerceJson` / `coerceBoolean` for params that arrive as strings |
 | `src/claude_mcp_plugin/code.js` | every command handler (`handleCommand` near the top) |
 | `src/socket.ts` | the relay |
-| `scripts/figma-restart.mjs` | safe restart and `deploy` of the live checkout, with rollback ([docs/restarting.md](docs/restarting.md)) |
+| `scripts/figma-restart.mjs` | safe restart and `deploy` of the live checkout, with rollback; `sessions` says which version each open session runs ([docs/restarting.md](docs/restarting.md)) |
 | `scripts/pr-merge.mjs` | merges a PR only when the autonomous merge rules hold ([docs/ops.md](docs/ops.md)) |
 | `scripts/ops-log.mjs` | the record of merges, deploys, restarts and rollbacks, read from git |
 | `tests/integration/plugin-*.test.ts` | plugin handlers run in a vm with a fake `figma` (`tests/helpers/plugin-sandbox.ts` for variables and styles, `plugin-harness.ts` for nodes) |
 | `tests/integration/*-tools.test.ts` | MCP tools with `sendCommandToFigma` mocked: schema, payload, result text |
 | `COMMANDS.md` | the tool reference agents read |
 | `CAPABILITY-GAPS.md` | the backlog: what agents needed and could not do |
-| `docs/` | [ops.md](docs/ops.md), [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
+| `docs/` | [ops.md](docs/ops.md), [one-version.md](docs/one-version.md), [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
 
 ## Build and test
 
