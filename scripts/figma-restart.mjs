@@ -493,22 +493,27 @@ function openSessions() {
   const current = publishedVersion();
   const servers = sh("ps", ["-axo", "pid=,command="]).split("\n")
     .map((l) => l.trim().match(/^(\d+)\s+(.*server\.js.*)$/)).filter(Boolean);
-  return servers.flatMap(([, pid, command]) => {
+  const open = servers.flatMap(([, pid, command]) => {
     const s = readJson(path.join(SESSIONS_DIR, `${pid}.json`));
     if (s) return [{ ...s, state: s.id === current?.id ? "current" : "behind" }];
     return command.includes(` ${serverJs}`) ? [{ pid: Number(pid), state: "manual" }] : [];
   });
+  const files = fs.existsSync(SESSIONS_DIR) ? fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json")) : [];
+  const ended = files.map((f) => readJson(path.join(SESSIONS_DIR, f))).filter((s) => s?.ended).map((s) => ({ ...s, state: "ended" }));
+  return [...open.filter((s) => !s.ended), ...ended];
 }
 
 function describeSessions(list) {
   const current = publishedVersion();
   const count = (state) => list.filter((s) => s.state === state).length;
+  const ended = count("ended");
+  const label = { current: "", behind: " (behind)", ended: " (ENDED: its server failed)" };
   const rows = list.map((s) => s.state === "manual"
     ? `  pid ${s.pid}: opened before sessions updated by themselves; it keeps the build it started with until it is restarted`
-    : `  pid ${s.pid}: ${s.sha.slice(0, 12)}${s.state === "current" ? "" : " (behind)"}, channel ${s.channel ?? "none"}, ${s.cwd}${s.session ? `, session ${s.session}` : ""}${s.note ? `. ${s.note}` : ""}`);
+    : `  pid ${s.pid}: ${s.sha.slice(0, 12)}${label[s.state]}, channel ${s.channel ?? "none"}, ${s.cwd}${s.session ? `, session ${s.session}` : ""}${s.note ? `. ${s.note}` : ""}`);
   return [
     `Published version: ${current ? `${current.sha.slice(0, 12)} (${current.at})` : "none"}.`,
-    `Open sessions: ${list.length}. On it: ${count("current")}, behind: ${count("behind")}, need one restart by hand: ${count("manual")}.`,
+    `Open sessions: ${list.length - ended}. On it: ${count("current")}, behind: ${count("behind")}, need one restart by hand: ${count("manual")}.${ended ? ` Ended by a failure since the last publish: ${ended}.` : ""}`,
     ...rows,
   ].join("\n");
 }
@@ -532,8 +537,8 @@ function publishMcp(sha) {
   writeWhole(path.join(LIVE_DIR, server), built);
   const previous = publishedVersion();
   writeWhole(path.join(LIVE_DIR, "current.json"), `${JSON.stringify({ id, sha, at: new Date().toISOString(), server }, null, 2)}\n`);
-  const open = openSessions();
-  const used = new Set([id, previous?.id, ...open.map((s) => s.id)]);
+  const open = openSessions().filter((s) => s.state !== "ended");
+  const used = new Set([id, previous?.id, ...open.flatMap((s) => [s.id, s.previous])]);
   for (const old of fs.readdirSync(versions)) {
     if (!used.has(old)) fs.rmSync(path.join(versions, old), { recursive: true, force: true });
   }

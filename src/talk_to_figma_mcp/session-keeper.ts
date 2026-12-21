@@ -30,7 +30,13 @@ const KEEPER_VERSION = 1;
 const POLL_MS = 2_000;
 const HANDSHAKE_MS = 15_000;
 const REJOIN_MS = 5_000;
-const RETRY_MS = [30_000, 300_000];
+const FIRST_RETRY_MS = 30_000;
+const RETRY_MS = 300_000;
+const QUICK_DEATH_MS = 10_000;
+const REPEATED_DEATH_MS = 600_000;
+// WHY: longer than any real call. One command to Figma gives up after 5 minutes without news, and a
+// call can queue, reopen the plugin and send more than one. The keeper can't see that progress.
+const CALL_LIMIT_MS = 1_800_000;
 const INIT_ID = "figma-keeper-initialize";
 const TOOLS_ID = "figma-keeper-tools";
 
@@ -69,11 +75,10 @@ function onLines(stream: NodeJS.ReadableStream, handle: (line: string) => void) 
 }
 
 class Server {
-  readonly startedAt = Date.now();
   readonly process: ChildProcess;
   onLine: (line: string, message: Message) => void = () => {};
   onChannel: (channel: string | null) => void = () => {};
-  onExit: (code: number | null) => void = () => {};
+  onExit: (how: string) => void = () => {};
   private exited: Promise<never>;
   private ready: Promise<void>;
 
@@ -90,9 +95,10 @@ class Server {
     this.process.stdin!.on("error", () => {});
     this.exited = new Promise((_, reject) => {
       this.process.on("error", (e) => reject(e));
-      this.process.on("exit", (code, signal) => {
+      // WHY: "exit" can come before the last answers in the pipe; "close" comes after them.
+      this.process.on("close", (code, signal) => {
         reject(new Error(`it exited (${signal ?? `code ${code}`})`));
-        this.onExit(code);
+        this.onExit(signal ?? `code ${code}`);
       });
     });
     this.exited.catch(() => {});
@@ -152,7 +158,7 @@ class Server {
   stop() {
     this.onLine = () => {};
     this.onExit = () => {};
-    this.process.kill();
+    this.process.kill("SIGKILL");
   }
 }
 
@@ -162,20 +168,26 @@ class Keeper {
   private channel: string | null = null;
   private initialize: Message | null = null;
   private initialized = false;
-  private pending = new Map<string | number, string>();
+  private pending = new Map<string | number, { method: string; since: number }>();
   private held: string[] | null = null;
   private waiting = false;
   // Schemas by tool name: what the running server has, and what the client last read.
   private tools = new Map<string, Message>();
   private seen = new Map<string, Message>();
   private changed = new Set<string>();
+  // The version before the last swap, to go back to, and when the running one started and last died.
+  private previous: Version | null = null;
+  private usedAt = 0;
+  private diedAt = 0;
   private failure: { key: string; times: number; retryAt: number; why: string } | null = null;
+  // The version this session went back from. The id is its content, so publishing the same again changes nothing.
+  private rejected: { id: string; why: string } | null = null;
   private lastState = "";
 
   start(version: Version) {
     this.use(new Server(version, null));
     onLines(process.stdin, (line) => this.fromClient(line));
-    const leave = () => this.leave(0);
+    const leave = () => this.leave();
     process.stdin.on("end", leave);
     process.stdout.on("error", leave);
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, leave);
@@ -186,12 +198,13 @@ class Keeper {
   private use(server: Server) {
     this.server = server;
     this.alive = true;
+    this.usedAt = Date.now();
     server.onLine = (line, m) => this.fromServer(line, m);
     server.onChannel = (channel) => {
       this.channel = channel;
       this.saveState();
     };
-    server.onExit = (code) => this.serverDied(code);
+    server.onExit = (how) => this.serverDied(how);
   }
 
   private toClient(message: Message) {
@@ -219,15 +232,16 @@ class Keeper {
         return;
       }
     }
-    if (m.method && m.id !== undefined) this.pending.set(m.id, m.method);
+    if (m.method && m.id !== undefined) this.pending.set(m.id, { method: m.method, since: Date.now() });
     this.server.send(line);
   }
 
   private fromServer(line: string, m: Message) {
-    if (!m.method && m.id !== undefined) {
-      if (this.pending.get(m.id) === "tools/list" && m.result?.tools) {
+    if (!m.method && m.id != null) {
+      if (!this.pending.has(m.id)) return; // cancelled, or already answered with an error
+      if (this.pending.get(m.id)!.method === "tools/list" && m.result?.tools) {
         this.tools = schemas(m.result.tools);
-        this.seen = this.tools;
+        this.seen = new Map(this.tools);
       }
       this.pending.delete(m.id);
     }
@@ -239,12 +253,13 @@ class Keeper {
   private outdatedCall({ name, arguments: args }: Message): string | null {
     const now = this.tools.get(name);
     const before = this.seen.get(name);
-    const build = this.server.version.sha.slice(0, 12);
+    const build = short(this.server.version);
     if (!now) {
       return before ? `Error: ${name} no longer exists: the Figma MCP server was updated to ${build}. Nothing was sent to Figma. List the tools again.` : null;
     }
     const accepted = `It now takes: ${JSON.stringify(now)}`;
     if (before && JSON.stringify(before) !== JSON.stringify(now)) {
+      this.seen.set(name, now); // the error carries the definition, for clients that don't list the tools again
       return `Error: ${name} changed: the Figma MCP server was updated to ${build}. Nothing was sent to Figma. Check the call and repeat it. ${accepted}`;
     }
     if (!this.changed.has(name) || !now.properties) return null;
@@ -256,36 +271,53 @@ class Keeper {
   private async update() {
     const next = published();
     if (!next || this.held || !this.initialized) return;
+    if (this.rejected && this.rejected.id !== next.id) this.rejected = null;
     if (next.id === this.server.version.id) {
       this.failure = null;
       this.saveState();
       return;
     }
+    if (this.rejected) return;
     const key = `${next.id} ${next.at}`;
     if (this.failure?.key !== key) this.failure = null;
     if (this.failure && Date.now() < this.failure.retryAt) return;
-    this.waiting = this.pending.size > 0;
+    const stuck = [...this.pending.values()].every((call) => Date.now() - call.since >= CALL_LIMIT_MS);
+    this.waiting = this.pending.size > 0 && !stuck;
     if (this.waiting) {
       this.saveState("waiting for a call in flight to finish");
       return;
     }
-    try {
-      await this.replace(next);
-      this.failure = null;
-      log(`now runs ${next.sha.slice(0, 12)}`);
-    } catch (error) {
-      const times = (this.failure?.times ?? 0) + 1;
-      this.failure = { key, times, retryAt: Date.now() + (RETRY_MS[times - 1] ?? Infinity), why: reason(error) };
-      log(`${next.sha.slice(0, 12)} does not start: ${reason(error)}. Still on ${this.server.version.sha.slice(0, 12)}`);
-      if (!this.alive) this.leave(1);
-    }
+    this.failPending(`did not answer in ${CALL_LIMIT_MS / 60_000} minutes and the server is being updated`);
+    await this.holding(async () => {
+      const old = this.server.version;
+      try {
+        await this.replace(next);
+        this.previous = old;
+        this.diedAt = 0;
+        this.failure = null;
+        log(`now runs ${short(next)}`);
+      } catch (error) {
+        const times = (this.failure?.times ?? 0) + 1;
+        this.failure = { key, times, retryAt: Date.now() + (times === 1 ? FIRST_RETRY_MS : RETRY_MS), why: reason(error) };
+        log(`${short(next)} does not start: ${reason(error)}. Still on ${short(old)}`);
+        if (!this.alive) await this.recover("it stopped while the next version was starting");
+      }
+    });
     this.saveState();
   }
 
-  // INVARIANT: called with no call in flight, and the client's messages are held until it ends, so
-  // one server at a time talks to the client and the channel can't change halfway.
-  private async replace(version: Version) {
+  /** Keeps the client's messages until `work` ends, so they reach the server that is left. */
+  private async holding(work: () => Promise<void>) {
     this.held = [];
+    await work();
+    const held = this.held;
+    this.held = null;
+    for (const line of held) this.fromClient(line);
+  }
+
+  // INVARIANT: called with no call in flight and inside holding(), so one server at a time talks to
+  // the client and the channel can't change halfway.
+  private async replace(version: Version) {
     const next = new Server(version, this.channel);
     try {
       const list = await next.handshake(this.initialize!);
@@ -303,32 +335,58 @@ class Keeper {
     } catch (error) {
       next.stop();
       throw error;
-    } finally {
-      const held = this.held;
-      this.held = null;
-      if (this.alive) for (const line of held) this.fromClient(line);
     }
   }
 
-  private async serverDied(code: number | null) {
-    this.alive = false;
+  private failPending(what: string) {
     for (const id of this.pending.keys()) {
       this.toClient({
         id,
-        error: { code: -32000, message: "The Figma MCP server stopped during this call. Check in Figma whether it applied before repeating it." },
+        error: { code: -32000, message: `This call to the Figma MCP server ${what}. Check in Figma whether it applied before repeating it.` },
       });
     }
     this.pending.clear();
-    if (this.held) return;
-    if (!this.initialized || Date.now() - this.server.startedAt < 10_000) return this.leave(code || 1);
-    log(`the server stopped (code ${code}); starting it again`);
-    await this.replace(this.server.version).catch((error) => {
-      log(`it does not start again: ${reason(error)}`);
-      this.leave(1);
-    });
   }
 
-  private saveState(note = this.failure && `could not start the published version: ${this.failure.why}`) {
+  private async serverDied(how: string) {
+    this.alive = false;
+    this.failPending("was cut: the server stopped during this call");
+    if (this.held) return;
+    if (!this.initialized) return this.leave(`${short(this.server.version)} stopped (${how}) before the session started`);
+    await this.holding(() => this.recover(`it stopped (${how})`));
+    this.saveState();
+  }
+
+  /**
+   * The server is dead. Starts the same version again after a first late death; after a quick or a
+   * repeated one, goes back to the version before the last swap. There is one way back, so a session
+   * whose previous version fails too ends instead of going round.
+   */
+  private async recover(why: string) {
+    const broken = this.server.version;
+    const now = Date.now();
+    const again = now - this.usedAt >= QUICK_DEATH_MS && now - this.diedAt >= REPEATED_DEATH_MS;
+    this.diedAt = now;
+    if (again) {
+      log(`${short(broken)}: ${why}; starting it again`);
+      try {
+        return await this.replace(broken);
+      } catch (error) {
+        why += `, and it does not start again: ${reason(error)}`;
+      }
+    }
+    const back = this.previous;
+    if (!back) return this.leave(`${short(broken)}: ${why}, and there is no earlier version to go back to`);
+    this.previous = null;
+    this.diedAt = 0;
+    this.rejected = { id: broken.id, why: `went back from ${short(broken)}: ${why}` };
+    log(`${this.rejected.why}. Starting ${short(back)}`);
+    await this.replace(back).catch((error) =>
+      this.leave(`${short(broken)}: ${why}, and the version before it, ${short(back)}, does not start: ${reason(error)}`));
+  }
+
+  private saveState(note?: string, ended = false) {
+    note ??= this.rejected?.why ?? (this.failure ? `could not start the published version: ${this.failure.why}` : undefined);
     const state = JSON.stringify({
       pid: process.pid,
       keeper: KEEPER_VERSION,
@@ -338,7 +396,9 @@ class Keeper {
       channel: this.channel,
       cwd: process.cwd(),
       session: process.env.ORCA_AGENT_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || null,
-      note: note || null,
+      previous: this.previous?.id ?? null,
+      note: note ?? null,
+      ended,
     });
     if (state === this.lastState) return;
     this.lastState = state;
@@ -351,12 +411,18 @@ class Keeper {
     }
   }
 
-  private leave(code: number) {
+  /** Ends the session. With a problem, its state file stays so that `sessions` can say what happened. */
+  private leave(problem?: string): never {
     this.server.stop();
-    fs.rmSync(STATE_FILE, { force: true });
-    process.exit(code);
+    if (problem) {
+      log(`the session ends: ${problem}`);
+      this.saveState(problem, true);
+    } else fs.rmSync(STATE_FILE, { force: true });
+    process.exit(problem ? 1 : 0);
   }
 }
+
+const short = (version: Version) => version.sha.slice(0, 12);
 
 function schemas(tools: Message[]) {
   return new Map<string, Message>(tools.map((t) => [t.name, t.inputSchema ?? {}]));

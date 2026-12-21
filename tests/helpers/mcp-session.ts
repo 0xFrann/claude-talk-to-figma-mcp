@@ -13,16 +13,27 @@ export function bundle(file: string): string {
   return bundles.get(file)!;
 }
 
+/** The session keeper with some of its times (constants of session-keeper.ts, in ms) made shorter. */
+export function keeperWith(times: Record<string, number>): string {
+  return Object.entries(times).reduce((code, [name, ms]) => {
+    const line = new RegExp(`\\b${name} = [^;,]+`);
+    if (!line.test(code)) throw new Error(`session-keeper.ts has no ${name}`);
+    return code.replace(line, `${name} = ${ms}`);
+  }, bundle("session-keeper.ts"));
+}
+
 /**
  * An MCP server whose tools answer "<name>: <tool> <args>". `slow` answers 1.5 s later and `die`
- * kills it. A tool is a name or [name, params].
+ * kills it. `stuck` never answers. A tool is a name or [name, params]. With `diesAfter` it dies by
+ * itself, that many ms after starting.
  */
-export function fakeServer(name: string, tools: (string | [string, string[]])[]): string {
+export function fakeServer(name: string, tools: (string | [string, string[]])[], diesAfter = 0): string {
   const list = tools.map((t) => {
     const [tool, params] = typeof t === "string" ? [t, []] : t;
     return { name: tool, inputSchema: { type: "object", properties: Object.fromEntries(params.map((p) => [p, { type: "string" }])) } };
   });
   return `let text = "";
+${diesAfter ? `setTimeout(() => process.exit(7), ${diesAfter});` : ""}
 const tools = ${JSON.stringify(list)};
 const say = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
 process.stdin.on("data", (d) => {
@@ -36,6 +47,7 @@ process.stdin.on("data", (d) => {
     if (m.method === "tools/list") say({ id: m.id, result: { tools } });
     if (m.method === "tools/call") {
       if (m.params.name === "die") process.exit(3);
+      if (m.params.name === "stuck") continue;
       const answer = () => say({ id: m.id, result: { content: [{ type: "text", text: "${name}: " + m.params.name + " " + JSON.stringify(m.params.arguments) }] } });
       setTimeout(answer, m.params.name === "slow" ? 1500 : 0);
     }

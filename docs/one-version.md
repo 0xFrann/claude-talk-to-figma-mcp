@@ -12,11 +12,14 @@ Claude ──stdio──► session keeper ──stdio──► server, version 
 - Claude starts `dist/talk_to_figma_mcp/server.js`, as always. That file is now the **session keeper** (`src/talk_to_figma_mcp/session-keeper.ts`): it runs the real server (`server.ts`, built as `tools-server.js`) as a child and passes messages through.
 - A deploy that finished well copies `tools-server.js` to `.figma-live/versions/<id>/` in the live checkout and then replaces `.figma-live/current.json` in one step. Keepers read only that file, every 2 s, never `dist/`. A failed deploy does not touch it. The id is the content, so a deploy that does not change the server restarts nothing.
 - To swap, a keeper waits until the session has no call in flight, holds new messages, starts the new server, repeats `initialize`, lets it rejoin the session's channel (without a `ping`), stops the old one, sends `tools/list_changed` and releases the held messages.
-- If the new server does not start, the session stays on the old one. It tries again after 30 s and 5 min, and says why in its log and in `sessions`.
+- If the new server does not start, the session stays on the old one. It tries again after 30 s and then every 5 minutes, and says why in its log and in `sessions`.
+- If it starts but then dies within 10 s, or twice in 10 minutes, the session goes back to the version it had before, on the same channel. It does not try that content again; the next different version is tried normally. After one late death it just starts the same version again.
+- If the version before it does not work either, the session's connection ends, with the reason in its log and in `sessions`. There is one way back, so it never goes round.
+- A swap waits for the calls in flight for up to 30 minutes from the start of each. After that they get an error and the swap goes on. A command to Figma gives up after 5 minutes without news, and a call can queue, reopen the plugin and send more than one, so nothing real should take that long. With no update waiting there is no limit.
 - A call written for a tool that changed or no longer exists answers an error with the current definition, and nothing is sent to Figma.
 - In a worktree or a package install nothing is published, so the keeper runs the server next to it in its own process, as before.
 
-`node scripts/figma-restart.mjs sessions` (reads only) says which version each open session runs, its channel and folder, and which ones still need a restart by hand.
+`node scripts/figma-restart.mjs sessions` (reads only) says which version each open session runs, its channel and folder, and which ones still need a restart by hand, went back or ended.
 
 ## Limits
 
@@ -24,7 +27,8 @@ Claude ──stdio──► session keeper ──stdio──► server, version 
 - What Claude reads once, in `initialize` (server name, capabilities, instructions), stays as it was when the session opened. New kinds of capability, such as resources, need a new session.
 - The swap needs the client to send `initialize`. If an SDK update drops that step, sessions stay behind and `sessions` shows it.
 - The published server uses the checkout's `node_modules`.
-- A server that starts well and dies within 10 s of a swap ends the session's connection.
+- A session opened on a version that keeps dying has no earlier one to go back to, so its connection ends.
+- What a deploy prints is the state right after publishing. A failure that comes later only shows in `sessions`.
 
 ## Why this and not one shared HTTP server
 

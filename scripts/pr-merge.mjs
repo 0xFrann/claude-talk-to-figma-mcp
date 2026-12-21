@@ -24,6 +24,8 @@ const NEEDS_FRANCO = [
   /^src\/talk_to_figma_mcp\/utils\/websocket\.ts$/,
   /^src\/talk_to_figma_mcp\/utils\/socket-autostart\.ts$/,
   /^src\/talk_to_figma_mcp\/utils\/plugin-autolaunch\.ts$/,
+  /^src\/talk_to_figma_mcp\/utils\/keeper-link\.ts$/,
+  /^src\/talk_to_figma_mcp\/session-keeper\.ts$/,
   /^src\/talk_to_figma_mcp\/relaunch-plugin\.ts$/,
   /^\.github\//,
   /^package\.json$/,

@@ -768,6 +768,33 @@ describe("figma-restart review of the reload by itself", () => {
       expect(list.out).toContain(`pid ${session.pid}: ${second.slice(0, 12)}, channel none`);
     });
 
+    it("that went back or ended after a deploy show in `sessions`, and the version to go back to is kept", async () => {
+      f.markDeployed();
+      const first = f.commit("feat(mcp): keeper (#2)", {
+        "src/talk_to_figma_mcp/server.js": bundle("session-keeper.ts"),
+        "src/talk_to_figma_mcp/tools-server.js": fakeServer("one", ["same", "die"]),
+      });
+      await f.run("deploy").done;
+      const session = await open();
+      const second = f.commit("feat(mcp): dies (#3)", { "src/talk_to_figma_mcp/tools-server.js": fakeServer("two", ["same", "die"]) });
+      await f.run("deploy").done;
+      f.commit("docs(x): same server (#4)", { "README.md": "1" });
+      await f.run("deploy").done;
+
+      await session.call("die");
+      await session.swapped(2);
+      const back = (await f.run("sessions").done).out;
+      expect(back).toContain("Open sessions: 1. On it: 0, behind: 1");
+      expect(back).toMatch(new RegExp(`${first.slice(0, 12)} \\(behind\\).*went back from ${second.slice(0, 12)}: it stopped`));
+
+      await session.call("die");
+      await until("the session to end", () => session.exitCode !== undefined);
+      sessions.pop();
+      const ended = (await f.run("sessions").done).out;
+      expect(ended).toMatch(/Open sessions: 0\..*Ended by a failure since the last publish: 1\./);
+      expect(ended).toMatch(/ENDED.*there is no earlier version/);
+    });
+
     it("are not restarted by a deploy that does not change the MCP server, and one more deploy publishes what is missing", async () => {
       f.markDeployed();
       f.commit("docs(x): one (#2)", { "README.md": "1" });

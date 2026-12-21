@@ -118,7 +118,7 @@ describe("pr-merge", () => {
 
   it.each([
     "src/socket.ts", "src/claude_mcp_plugin/ui.html", "src/talk_to_figma_mcp/utils/websocket.ts",
-    "src/talk_to_figma_mcp/utils/socket-autostart.ts", "package.json", "scripts/check-plugin.mjs", ".github/workflows/test.yml",
+    "src/talk_to_figma_mcp/utils/socket-autostart.ts", "src/talk_to_figma_mcp/session-keeper.ts", "src/talk_to_figma_mcp/utils/keeper-link.ts", "package.json", "scripts/check-plugin.mjs", ".github/workflows/test.yml",
   ])("refuses a change to %s", (file) => refuses({ files: [{ now: file, before: null }] }, /paths that need Franco/));
 
   it("sees a protected file that was renamed, and refuses an incomplete file list", () => {
