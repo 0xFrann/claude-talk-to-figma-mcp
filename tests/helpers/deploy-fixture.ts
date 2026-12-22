@@ -103,6 +103,7 @@ export class DeployFixture {
       "build.mjs": BUILD,
       "src/socket.ts": fs.readFileSync(path.join(ROOT, "src/socket.ts"), "utf8"),
       "src/talk_to_figma_mcp/server.js": SERVER,
+      "src/talk_to_figma_mcp/tools-server.js": SERVER,
       "src/talk_to_figma_mcp/relaunch-plugin.js": RELAUNCH,
       "src/claude_mcp_plugin/code.js": "1;\n",
     });

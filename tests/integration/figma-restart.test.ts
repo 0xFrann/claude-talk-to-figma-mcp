@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { DeployFixture, sleep, until } from "../helpers/deploy-fixture";
+import { bundle, fakeServer, McpSession } from "../helpers/mcp-session";
 
 jest.setTimeout(90_000);
 
@@ -720,12 +721,94 @@ describe("figma-restart review of the reload by itself", () => {
     });
   });
 
-  it("tells sessions to reconnect when only the dependencies changed", async () => {
-    f.markDeployed();
-    f.commit("chore(deps): bump (#5)", { "package.json": JSON.stringify({ type: "module", scripts: { build: "bun build.mjs" }, license: "MIT" }) });
-    const r = await f.run("deploy", "--idle", "1").done;
-    expect(r.code).toBe(0);
-    expect(r.out).toContain("Reconnect");
+  describe("open sessions", () => {
+    const open = async () => {
+      const session = new McpSession(path.join(f.live, "dist/talk_to_figma_mcp/server.js"), { env: f.env });
+      sessions.push(session);
+      await session.start();
+      return session;
+    };
+    const sessions: McpSession[] = [];
+    afterEach(() => Promise.all(sessions.splice(0).map((s) => s.close())));
+    const published = () => JSON.parse(fs.readFileSync(path.join(f.live, ".figma-live/current.json"), "utf8"));
+
+    it("move to the version of a finished deploy, stay on it after a failed one, and `sessions` says which they run", async () => {
+      f.markDeployed();
+      const first = f.commit("feat(mcp): keeper (#2)", {
+        "src/talk_to_figma_mcp/server.js": bundle("session-keeper.ts"),
+        "src/talk_to_figma_mcp/tools-server.js": fakeServer("one", ["same", "old"]),
+      });
+      expect((await f.run("deploy").done).code).toBe(0);
+      expect(published().sha).toBe(first);
+      expect(f.git(f.live, "status", "--porcelain")).toBe("");
+
+      const session = await open();
+      expect(await session.toolNames()).toEqual(["same", "old"]);
+
+      const second = f.commit("feat(mcp): tools (#3)", { "src/talk_to_figma_mcp/tools-server.js": fakeServer("two", ["same", "added"]) });
+      const good = await f.run("deploy").done;
+      expect(good.code).toBe(0);
+      expect(good.out).toContain("Open sessions: 1. On it: 1, behind: 0, need one restart by hand: 0.");
+      expect(await session.toolNames()).toEqual(["same", "added"]);
+
+      const killed = await open();
+      killed.kill();
+      await until("the killed session to end", () => killed.exitCode !== undefined);
+      sessions.pop();
+
+      f.commit("feat(mcp): does not start (#4)", { "src/talk_to_figma_mcp/tools-server.js": 'throw new Error("missing import");\n' });
+      expect((await f.run("deploy").done).code).toBe(1);
+      expect(published().sha).toBe(second);
+      expect(await session.call("same")).toBe("two: same {}");
+
+      const list = await f.run("sessions").done;
+      expect(list.code).toBe(0);
+      expect(list.out).toContain("Open sessions: 1. On it: 1");
+      expect(list.out).toContain(`Published version: ${second.slice(0, 12)}`);
+      expect(list.out).toContain(`pid ${session.pid}: ${second.slice(0, 12)}, channel none`);
+    });
+
+    it("that went back or ended after a deploy show in `sessions`, and the version to go back to is kept", async () => {
+      f.markDeployed();
+      const first = f.commit("feat(mcp): keeper (#2)", {
+        "src/talk_to_figma_mcp/server.js": bundle("session-keeper.ts"),
+        "src/talk_to_figma_mcp/tools-server.js": fakeServer("one", ["same", "die"]),
+      });
+      await f.run("deploy").done;
+      const session = await open();
+      const second = f.commit("feat(mcp): dies (#3)", { "src/talk_to_figma_mcp/tools-server.js": fakeServer("two", ["same", "die"]) });
+      await f.run("deploy").done;
+      f.commit("docs(x): same server (#4)", { "README.md": "1" });
+      await f.run("deploy").done;
+
+      await session.call("die");
+      await session.swapped(2);
+      const back = (await f.run("sessions").done).out;
+      expect(back).toContain("Open sessions: 1. On it: 0, behind: 1");
+      expect(back).toMatch(new RegExp(`${first.slice(0, 12)} \\(behind\\).*went back from ${second.slice(0, 12)}: it stopped`));
+
+      await session.call("die");
+      await until("the session to end", () => session.exitCode !== undefined);
+      sessions.pop();
+      const ended = (await f.run("sessions").done).out;
+      expect(ended).toMatch(/Open sessions: 0\..*Ended by a failure since the last publish: 1\./);
+      expect(ended).toMatch(/ENDED.*there is no earlier version/);
+    });
+
+    it("are not restarted by a deploy that does not change the MCP server, and one more deploy publishes what is missing", async () => {
+      f.markDeployed();
+      f.commit("docs(x): one (#2)", { "README.md": "1" });
+      await f.run("deploy").done;
+      const { id } = published();
+      const to = f.commit("docs(x): two (#3)", { "README.md": "2" });
+      await f.run("deploy").done;
+      expect(published()).toMatchObject({ id, sha: to });
+
+      fs.rmSync(path.join(f.live, ".figma-live/current.json"));
+      const again = await f.run("deploy").done;
+      expect(again.out).toContain("Nothing to deploy");
+      expect(published()).toMatchObject({ id, sha: to });
+    });
   });
 });
 

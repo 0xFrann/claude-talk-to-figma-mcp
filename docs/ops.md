@@ -22,9 +22,16 @@ bun run build
 node scripts/figma-restart.mjs all --wait 900
 ```
 
-`all` builds again, checks that the MCP server starts, restarts the relay, reopens the plugin and waits for its `ping`. If that works it tags `restart-*` and writes that commit down as the last completed deploy. If it exits 1, fix the cause and run `all` again: until it succeeds, `deploy` refuses. The relay running at that moment may be older than `status.channels`, and then the script learns the plugin's channel from `~/.claude-talk-to-figma/files.json`; `--channel <id>` names it explicitly. Open sessions pick up the new MCP server with `/mcp` → Reconnect.
+`all` builds again, checks that the MCP server starts, restarts the relay, reopens the plugin and waits for its `ping`. If that works it tags `restart-*` and writes that commit down as the last completed deploy. If it exits 1, fix the cause and run `all` again: until it succeeds, `deploy` refuses. The relay running at that moment may be older than `status.channels`, and then the script learns the plugin's channel from `~/.claude-talk-to-figma/files.json`; `--channel <id>` names it explicitly. Open sessions move to the new MCP server by themselves ([one-version.md](one-version.md)).
 
 Use `all` the same way if someone ever moves the checkout by hand and `deploy` refuses.
+
+### Putting the self-updating sessions into service, once
+
+Sessions opened before 2026-12-21's change keep their build until they are restarted. After merging it:
+
+1. Run `deploy` with the script of a checkout that already has the change (`node <worktree on main>/scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`). If it was run with the live checkout's own older script, run `deploy` once more: it says "Nothing to deploy" and publishes the version.
+2. `node scripts/figma-restart.mjs sessions` lists the sessions that need one restart by hand. Restart them (or `/mcp` → Reconnect in the terminal) and join the channel again. The Claude configuration does not change.
 
 ## Flow
 
@@ -50,7 +57,7 @@ Use `all` the same way if someone ever moves the checkout by hand and `deploy` r
 - base `main`, not a draft, mergeable, and with every commit of `main` (it compares the branches itself, because GitHub only reports "behind" when a ruleset asks for it);
 - the last run of `Build & Test (20.x)`, `Build & Test (22.x)` and `names` on the head commit succeeded, and no other check is red or running. A required check that was skipped or never ran doesn't count;
 - `Author-Session:` in the body, a `Review OK <head sha>` from a different session, and no session whose last word on that head is NOT OK. Sessions must be written in full (`orca_session_id:<uuid>`), and only comments and reviews from the repo owner's account count;
-- no commits from upstream (arinspunk), and none of these paths, under their new or old name: `src/socket.ts`, `src/claude_mcp_plugin/ui.html`, `src/talk_to_figma_mcp/utils/websocket.ts`, `src/talk_to_figma_mcp/utils/socket-autostart.ts`, `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`, `src/talk_to_figma_mcp/relaunch-plugin.ts`, `.github/**`, `package.json`, `scripts/check-plugin.mjs`, `scripts/pr-merge.mjs`, `scripts/figma-restart.mjs`, `docs/ops.md`.
+- no commits from upstream (arinspunk), and none of these paths, under their new or old name: `src/socket.ts`, `src/claude_mcp_plugin/ui.html`, `src/talk_to_figma_mcp/utils/websocket.ts`, `src/talk_to_figma_mcp/utils/socket-autostart.ts`, `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`, `src/talk_to_figma_mcp/session-keeper.ts`, `src/talk_to_figma_mcp/utils/keeper-link.ts`, `src/talk_to_figma_mcp/relaunch-plugin.ts`, `.github/**`, `package.json`, `scripts/check-plugin.mjs`, `scripts/pr-merge.mjs`, `scripts/figma-restart.mjs`, `docs/ops.md`.
 
 The last point needs Franco: he writes a comment on the PR that says exactly `franco-ok <full head sha>` (or merges himself). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. Using `--force` on a restart also needs him.
 
@@ -76,11 +83,11 @@ Those three are rules for agents, and the record is there so that breaking them 
 |---|---|
 | `src/socket.ts` | build, restart the relay, check the plugin answers `ping` |
 | `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, wait up to 15 s for every plugin that answered before the move to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
-| `src/talk_to_figma_mcp/**` | build. Sessions pick it up on `/mcp` → Reconnect or a new session |
+| `src/talk_to_figma_mcp/**` | build, then publish it: open sessions change to it by themselves, each when it has no call in flight |
 | anything else | fast-forward and build |
 | `package.json`, `bun.lock` | also `bun install --frozen-lockfile` |
 
-After every build it starts the MCP server and asks it for its tools, so a build that leaves new sessions without tools is not recorded as `live-*`. It requires a `ping` only from the plugins that answered one right before the restart: with Figma closed there is nothing to check, and the tag says `ping: skipped`.
+After every build it starts the MCP server and asks it for its tools, so a build that leaves new sessions without tools is not recorded as `live-*`. When everything worked, the last step publishes the MCP server to the open sessions, waits up to 20 s and prints which version each one runs; `figma-restart.mjs sessions` prints the same at any time. Run it again a few minutes after a deploy: it also says which sessions went back because the new version failed later, or ended, and why. A deploy that fails publishes nothing. It requires a `ping` only from the plugins that answered one right before the restart: with Figma closed there is nothing to check, and the tag says `ping: skipped`.
 
 **Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. What it does and when is in the decision table in [restarting.md](restarting.md): in short, it goes back in the same run, and only postpones (moves nothing, exits 1, the next `deploy` finishes the rollback first) when an agent's command is in flight on a plugin that answers and does not finish within 60 s (`--rollback-wait`). Its own `ping`s never count as work, and a change that is only the MCP server or the dependencies goes back at once. Then it records a `rollback-*` tag and exits 1.
 

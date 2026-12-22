@@ -66,10 +66,11 @@ function findSocketScript(): string | null {
   // MCP entry is dist/talk_to_figma_mcp/server.js → relay is dist/socket.js
   const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
   const candidates = [
+    process.env.FIGMA_SOCKET_SCRIPT || "", // set by the session keeper
     path.resolve(path.dirname(entry), "../socket.js"),
     path.resolve(path.dirname(entry), "../socket.cjs"),
   ];
-  return candidates.find((p) => fs.existsSync(p)) || null;
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
 function findBun(): string | null {
