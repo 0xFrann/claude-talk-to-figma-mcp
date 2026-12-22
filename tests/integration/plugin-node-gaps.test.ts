@@ -200,3 +200,39 @@ describe("plugin: set_instance_variant with a variant and other properties", () 
     expect(calls[1]).toEqual({ "label#9:0": "Paso" });
   });
 });
+
+describe("plugin: node lookups always answer", () => {
+  it("answers not found at once for an id the plugin deleted, without asking Figma again", async () => {
+    const h = createHarness();
+    const parent = h.mk("1:1", "FRAME");
+    const child = h.mk("1:2", "RECTANGLE");
+    parent.appendChild(child);
+    await h.run("delete_node", { nodeId: "1:1" });
+    const lookup = jest.fn(async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); });
+    h.figma.getNodeByIdAsync = lookup;
+    await expect(h.run("get_node_info", { nodeId: "1:1" })).rejects.toThrow(/Node not found with ID: 1:1/);
+    await expect(h.run("get_node_info", { nodeId: "1:2" })).rejects.toThrow(/Node not found with ID: 1:2/);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("does not remember an id when the removal fails", async () => {
+    const h = createHarness();
+    const node = h.mk("1:1", "FRAME");
+    node.remove = () => { throw new Error("locked"); };
+    await expect(h.run("delete_node", { nodeId: "1:1" })).rejects.toThrow("locked");
+    const message = await h.run("get_node_info", { nodeId: "1:1" }).then(() => "", (e: Error) => e.message);
+    expect(message).not.toMatch(/Node not found/);
+  });
+
+  it("explains Figma's connection error for an id it cannot load", async () => {
+    const h = createHarness();
+    h.figma.getNodeByIdAsync = async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); };
+    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/could not be loaded.*connection to Figma is fine/);
+  });
+
+  it("gives up with a clear error when a lookup never finishes", async () => {
+    const h = createHarness({ setTimeout: ((fn: () => void) => globalThis.setTimeout(fn, 0)) as any });
+    h.figma.getNodeByIdAsync = () => new Promise(() => {});
+    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/Figma did not load node I1:2;3:4/);
+  });
+});

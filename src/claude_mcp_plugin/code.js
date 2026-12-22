@@ -178,13 +178,76 @@ function updateSettings(settings) {
   });
 }
 
-// Helper: safe node lookup using figma.getNodeByIdAsync.
-// The original getNodeByIdAsync works fine — the bug was in ui.html's
-// sendErrorResponse which dropped error messages (no type/channel fields).
-// With that fixed, errors propagate correctly and timeouts are eliminated.
+// Helper: node lookup used by every handler (never call figma.getNodeByIdAsync directly).
+// - An id this plugin removed itself answers null at once. Figma would spend 10 s trying to
+//   load it and then fail with "Unable to establish connection to Figma after 10 seconds",
+//   which says the network is down when the node is just gone.
+// - That Figma error, and a lookup that does not finish in NODE_LOOKUP_TIMEOUT_MS, become an
+//   error that says what happened, so a command always answers instead of going silent.
+const NODE_LOOKUP_TIMEOUT_MS = 15000;
+const REMOVED_IDS_TTL_MS = 2 * 60 * 1000;
+const REMOVED_IDS_MAX = 5000;
+const removedIds = new Map();
+
+function rememberRemoved(node) {
+  const now = Date.now();
+  if (removedIds.size > REMOVED_IDS_MAX) removedIds.clear();
+  const ids = [];
+  const walk = function (n, budget) {
+    ids.push(n.id);
+    if (n.type === "INSTANCE" || !("children" in n)) return;
+    const kids = n.children || [];
+    for (let i = 0; i < kids.length && budget.left > 0; i++) {
+      budget.left--;
+      walk(kids[i], budget);
+    }
+  };
+  try {
+    walk(node, { left: 500 });
+  } catch (error) {
+    if (ids.indexOf(node.id) === -1) ids.push(node.id);
+  }
+  ids.forEach(function (id) { removedIds.set(id, now); });
+  return ids;
+}
+
+function forgetRemoved(ids) {
+  ids.forEach(function (id) { removedIds.delete(id); });
+}
+
+function isRemovedId(nodeId) {
+  const at = removedIds.get(nodeId);
+  if (at === undefined) return false;
+  if (Date.now() - at > REMOVED_IDS_TTL_MS) {
+    removedIds.delete(nodeId);
+    return false;
+  }
+  return true;
+}
+
 async function getNodeByIdSafe(nodeId) {
   if (!nodeId) return null;
-  return await figma.getNodeByIdAsync(nodeId);
+  if (isRemovedId(nodeId)) return null;
+  // Figma fails a lookup it cannot load after 10 s by itself; the extra bound is for nested
+  // ids (I<instance>;<child>), whose lookup can hang while a clone is still loading.
+  const nested = /^I[^;]*;/.test(String(nodeId)) && typeof setTimeout === "function";
+  let timer;
+  try {
+    if (!nested) return await figma.getNodeByIdAsync(nodeId);
+    const timeout = new Promise(function (resolve, reject) {
+      timer = setTimeout(function () {
+        reject(new Error(`Figma did not load node ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. The node may have been deleted, or it is a nested instance of a clone that is not ready yet; read its parent and try again.`));
+      }, NODE_LOOKUP_TIMEOUT_MS);
+    });
+    return await Promise.race([figma.getNodeByIdAsync(nodeId), timeout]);
+  } catch (error) {
+    if (error && /Unable to establish connection to Figma/.test(String(error.message))) {
+      throw new Error(`Node ${nodeId} could not be loaded: it does not exist (deleted), or it is a nested instance of a clone that Figma has not finished loading. The connection to Figma is fine. If the node should exist, read its parent and try again. Figma said: ${error.message}`);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer);
+  }
 }
 
 const BATCH_MAX_OPERATIONS = 200;
@@ -326,7 +389,7 @@ async function snapshotGeometry(node) {
 }
 
 async function restoreAncestor(saved, errors) {
-  const node = await figma.getNodeByIdAsync(saved.id);
+  const node = await getNodeByIdSafe(saved.id);
   if (!node) return;
   ANCESTOR_PROPS.forEach(function (key) {
     if (!(key in saved.props) || !differs(node, key, saved.props[key])) return;
@@ -380,7 +443,7 @@ async function restoreBindings(node, saved, attempt) {
 }
 
 async function restoreNode(saved, errors) {
-  const node = await figma.getNodeByIdAsync(saved.id);
+  const node = await getNodeByIdSafe(saved.id);
   if (!node) {
     errors.push(saved.id + ": node no longer exists");
     return;
@@ -624,7 +687,7 @@ async function removeNodes(ids, errors, allowed) {
       continue;
     }
     try {
-      const node = await figma.getNodeByIdAsync(id);
+      const node = await getNodeByIdSafe(id);
       if (node && !node.removed) node.remove();
     } catch (e) {
       errors.push(id + ": " + e.message);
@@ -676,7 +739,7 @@ async function captureStructure(parent, structure) {
 async function verifyStructure(structure, errors) {
   for (const id of Object.keys(structure.nodes)) {
     const before = structure.nodes[id];
-    const node = await figma.getNodeByIdAsync(id);
+    const node = await getNodeByIdSafe(id);
     if (!node) {
       errors.push(id + ": no longer exists");
       continue;
@@ -1682,7 +1745,7 @@ const WRITE_CHECKS = {
     const checks = [];
     for (const item of result.results || []) {
       if (!item.success) continue;
-      const text = await figma.getNodeByIdAsync(item.nodeId);
+      const text = await getNodeByIdSafe(item.nodeId);
       checks.push([item.nodeId + ".characters", item.translatedText, text ? text.characters : undefined]);
     }
     return checks;
@@ -3150,7 +3213,14 @@ async function deleteNode(params) {
     type: node.type,
   };
 
-  node.remove();
+  // Remember the ids first (the children cannot be read once removed); forget them if the removal fails.
+  const removedNow = rememberRemoved(node);
+  try {
+    node.remove();
+  } catch (error) {
+    forgetRemoved(removedNow);
+    throw error;
+  }
 
   return nodeInfo;
 }
@@ -6912,7 +6982,7 @@ function base64ToUint8Array(base64) {
 
 // Put an image that already exists in the file back on a node by its hash (full resolution, no re-upload).
 async function applyImageByHash(nodeId, imageHash, scaleMode) {
-  const node = await figma.getNodeByIdAsync(nodeId);
+  const node = await getNodeByIdSafe(nodeId);
   if (!node) {
     throw new Error(`Node not found with ID: ${nodeId}`);
   }
@@ -6956,7 +7026,7 @@ async function setImageFill(params) {
       throw new Error("Missing required parameters: nodeId, imageSource, sourceType (or imageHash)");
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7005,7 +7075,7 @@ async function getImageFromNode(params) {
     if (!nodeId) {
       throw new Error("Missing nodeId parameter");
     }
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7050,7 +7120,7 @@ async function replaceImageFill(params) {
       throw new Error("Missing required parameters: nodeId, newImageSource, sourceType");
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7125,7 +7195,7 @@ async function getImageBytes(params) {
         throw new Error(`Image not found with hash: ${imageHash}`);
       }
     } else {
-      const node = await figma.getNodeByIdAsync(nodeId);
+      const node = await getNodeByIdSafe(nodeId);
       if (!node) {
         throw new Error(`Node not found with ID: ${nodeId}`);
       }
@@ -7169,7 +7239,7 @@ async function applyImageTransform(params) {
     if (!nodeId) {
       throw new Error("Missing nodeId parameter");
     }
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7250,7 +7320,7 @@ async function setImageFilters(params) {
       throw new Error("Missing required parameters: nodeId, filters");
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error("Node not found with ID: " + nodeId);
     }
@@ -9469,7 +9539,7 @@ async function setReactions(params) {
       for (const a of r.actions) {
         if (a.type === "NODE" && a.navigation === "OVERLAY" && a.destinationId) {
           try {
-            const destNode = await figma.getNodeByIdAsync(a.destinationId);
+            const destNode = await getNodeByIdSafe(a.destinationId);
             const info = { destId: a.destinationId, type: destNode ? destNode.type : "not found" };
             if (destNode) {
               // For instances, set overlay properties on the main component
