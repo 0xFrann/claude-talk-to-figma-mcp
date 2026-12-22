@@ -47,9 +47,10 @@ export function registerTextTools(server: McpServer): void {
 
   server.tool(
     "set_text_properties",
-    "Set truncation (textTruncation, maxLines) and per-range colors of a text node. Ranges use character positions, end excluded, and take a color or a COLOR variable.",
+    "Set sizing (textAutoResize), truncation (textTruncation, maxLines) and per-range colors of an existing text node. Returns id, name, textAutoResize, textTruncation and maxLines as read back. Ranges use character positions, end excluded, and take a color or a COLOR variable.",
     {
       nodeId: z.string().describe("The ID of the text node"),
+      textAutoResize: z.enum(["WIDTH_AND_HEIGHT", "HEIGHT", "NONE", "TRUNCATE"]).optional().describe("WIDTH_AND_HEIGHT grows both ways, HEIGHT keeps the width and grows down, NONE is fixed size"),
       textTruncation: z.enum(["DISABLED", "ENDING"]).optional().describe("ENDING truncates with an ellipsis"),
       maxLines: z.coerce.number().int().min(1).nullable().optional().describe("Lines before truncating (implies ENDING); null removes the limit"),
       ranges: coerceJson(z.array(z.object({

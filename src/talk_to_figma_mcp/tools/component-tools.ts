@@ -129,7 +129,7 @@ export function registerComponentTools(server: McpServer): void {
   // Set Instance Variant Tool
   server.tool(
     "set_instance_variant",
-    "Change the variant and component property values (variant, boolean, text, instance swap) of a component instance without recreating it. This preserves instance overrides and is more efficient than delete + create workflow.",
+    "Change the variant and component property values (variant, boolean, text, instance swap) of a component instance without recreating it. This preserves instance overrides and is more efficient than delete + create workflow. A variant value together with TEXT/BOOLEAN/INSTANCE_SWAP values works in one call, also on a nested instance (I<instance>;<child> ids): the variant is applied first, the instance is read again, then the rest (use base names, since property ids can change with the swap).",
     {
       nodeId: z.string().describe("The ID of the instance node to modify"),
       properties: coerceJson(z.record(z.union([z.string(), z.boolean()]))).describe("Properties to set as key-value pairs: variant values as strings (e.g., { \"State\": \"Hover\" }), BOOLEAN props as true/false, TEXT props as strings, INSTANCE_SWAP as a component node id. Base names (\"Label\") are resolved to Figma's \"Label#12:0\" keys."),

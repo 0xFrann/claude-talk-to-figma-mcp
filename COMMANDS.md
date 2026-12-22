@@ -121,9 +121,9 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_text_decoration` | Text styles | Underline/strikethrough |
 | `get_styled_text_segments` | Text analysis | Rich text inspection |
 | `load_font_async` | Font loading | Custom font access |
-| `set_text_properties` | Truncation and per-range colors | Ellipsis after N lines, color one word |
+| `set_text_properties` | Sizing, truncation and per-range colors | Fixed width that grows down, ellipsis after N lines, color one word |
 
-`set_text_properties` takes `textTruncation` (`DISABLED`/`ENDING`), `maxLines` (null removes it) and `ranges` (`{start, end, color | variableId}`, end excluded, no overlaps).
+`set_text_properties` takes `textAutoResize` (`WIDTH_AND_HEIGHT`/`HEIGHT`/`NONE`/`TRUNCATE`, on an existing text), `textTruncation` (`DISABLED`/`ENDING`), `maxLines` (null removes it) and `ranges` (`{start, end, color | variableId}`, end excluded, no overlaps).
 
 ## Component tools
 
@@ -132,7 +132,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `get_local_components` | Project components | Design system audit |
 | `get_remote_components` | Team libraries | Access shared components |
 | `create_component_instance` | Use components | Consistent UI elements |
-| `set_instance_variant` | Change variant, boolean, text and instance-swap property values of an instance (base names resolved) | Switch button states, toggle an icon |
+| `set_instance_variant` | Change variant, boolean, text and instance-swap property values of an instance (base names resolved) | Switch button states, toggle an icon. A variant plus TEXT/BOOLEAN values works in one call, also on nested `I<instance>;<child>` ids (variant first, then the rest; use base names) |
 | `get_component_properties` | List `componentPropertyDefinitions` of a component set/component | Audit variant/boolean/text props |
 | `add_component_property` | Add BOOLEAN / TEXT / INSTANCE_SWAP / VARIANT property | Expose a label or icon toggle |
 | `edit_component_property` | Rename, change default / preferred values | Rename a prop |
