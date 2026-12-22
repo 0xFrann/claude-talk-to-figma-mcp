@@ -10,7 +10,7 @@ Several agents can use Figma through one relay at the same time (workers of anot
 node scripts/figma-restart.mjs status          # who is connected, per channel
 ```
 
-The script refuses on its own (exit 2, nothing changed) until it has seen the relay quiet for `--idle` seconds (default 120), and `--wait <s>` keeps waiting for that up to `<s>` seconds. Use `--force` only when Franco asks for it, and tell the other agents (see [Recovery](#if-a-restart-cut-someone-off)). Changes reach the agents through `deploy` ([ops.md](ops.md)); `relay`, `plugin` and `all` are for restarting the current build.
+The script refuses on its own (exit 2, nothing changed) until it has seen the relay quiet for `--idle` seconds (default 120), and `--wait <s>` keeps waiting for that up to `<s>` seconds. Use `--force` only when Franco asks for it (it cuts other agents' commands in flight, and no rollback gives them back), and tell the other agents (see [Recovery](#if-a-restart-cut-someone-off)). Changes reach the agents through `deploy` ([ops.md](ops.md)); `relay`, `plugin` and `all` are for restarting the current build.
 
 ## What runs where
 

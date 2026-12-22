@@ -33,7 +33,7 @@ Options:
   --no-build       skip bun run build (relay, plugin, all)
   --no-record      do not tag the deploy or restart
   --here           allow moving the relay to --repo when it runs from another checkout
-  --force          restart even with commands in flight (only with Franco's go)
+  --force          restart even with commands in flight (only with Franco's go: it cuts other agents' commands)
   --dry-run        say what would happen, change nothing
   --port <n>       relay port (default FIGMA_SOCKET_PORT or 3055)
 

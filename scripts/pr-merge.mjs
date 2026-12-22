@@ -13,12 +13,14 @@ Merges only when:
   - the body has "Author-Session: orca_session_id:<uuid>";
   - the repo owner's account commented "Review OK <head sha>" with "Reviewed-By-Session: orca_session_id:<uuid>"
     from another session, and no session's last review of that head is "Review NOT OK <head sha>";
-  - it brings no upstream commits and touches no path that needs Franco, unless the owner's account
-    wrote a comment that says exactly "franco-ok <full head sha>" and nothing else.
+  - if it touches a protected path (relay, protocol, autolaunch, session keeper, CI, package.json, these
+    scripts, docs/ops.md), the accepted "Review OK <head sha>" also has a line "Protected-Paths: checked";
+  - it brings no upstream commits, unless the owner's account wrote a comment that says exactly
+    "franco-ok <full head sha>" and nothing else (such a comment also stands in for "Protected-Paths: checked").
 
 Exit codes: 0 merged (or would merge with --dry-run), 2 refused, 1 failed.`;
 
-const NEEDS_FRANCO = [
+const PROTECTED = [
   /^src\/socket\.ts$/,
   /^src\/claude_mcp_plugin\/ui\.html$/,
   /^src\/talk_to_figma_mcp\/utils\/websocket\.ts$/,
@@ -113,10 +115,11 @@ function verdictsOn(notes, head) {
     const no = (body || "").match(/^(?:Review[ \t]+)?NOT OK\b[ \t]*([0-9a-f]{7,40})?/im);
     const yes = (body || "").match(/^Review OK[ \t]+([0-9a-f]{7,40})\b/im);
     const session = sessionIn(body, "Reviewed-By-Session");
+    const protectedChecked = /^Protected-Paths:[ \t]*checked[ \t\r]*$/im.test(body || "");
     if (no) {
       if (!no[1] || isHead(no[1])) last.set(session || url, { ok: false, session, url });
     } else if (yes && isHead(yes[1]) && session) {
-      last.set(session, { ok: true, session, url });
+      last.set(session, { ok: true, session, url, protectedChecked });
     }
   }
   return [...last.values()];
@@ -190,19 +193,23 @@ function main() {
   if (!author) problems.push('the body has no "Author-Session: orca_session_id:<uuid>" line');
   const verdicts = verdictsOn(notes, head);
   const oks = verdicts.filter((v) => v.ok);
-  const reviewer = oks.find((v) => v.session !== author)?.session;
+  const others = oks.filter((v) => v.session !== author);
   for (const v of verdicts.filter((x) => !x.ok)) {
     problems.push(v.session
       ? `${v.session} says NOT OK (${v.url}); that session has to review again`
       : `a review without a session says NOT OK (${v.url}); another review doesn't lift it: edit it to add its session, or delete it`);
   }
   if (!oks.length) problems.push(`no "Review OK ${short}" from ${OWNER}'s account with a "Reviewed-By-Session: orca_session_id:<uuid>" line for the current head`);
-  else if (!reviewer) problems.push("the only review of the current head comes from the author's own session");
+  else if (!others.length) problems.push("the only review of the current head comes from the author's own session");
 
   const files = api(`pulls/${pr.number}/files?per_page=100`, ".[] | {now: .filename, before: .previous_filename}");
   if (files.length !== pr.changedFiles) problems.push(`GitHub lists ${files.length} of its ${pr.changedFiles} files, so the protected paths can't be checked`);
-  const touched = [...new Set(files.flatMap((f) => [f.now, f.before]).filter((p) => p && NEEDS_FRANCO.some((re) => re.test(p))))];
-  if (touched.length && !francoOk) problems.push(`it touches paths that need Franco (${touched.join(", ")}): he writes a comment with only "franco-ok ${head}"`);
+  const touched = [...new Set(files.flatMap((f) => [f.now, f.before]).filter((p) => p && PROTECTED.some((re) => re.test(p))))];
+  const accepted = (touched.length && !francoOk && others.find((v) => v.protectedChecked)) || others[0];
+  const reviewer = accepted ? accepted.session : null;
+  if (touched.length && others.length && !francoOk && !others.some((v) => v.protectedChecked)) {
+    problems.push(`it touches protected paths (${touched.join(", ")}): the reviewer reads them and adds a line "Protected-Paths: checked" to its "Review OK ${short}" (edit the comment or post a new one)`);
+  }
 
   const upstream = upstreamCommits(pr);
   if (upstream === null) problems.push("could not compare the PR with upstream (git fetch failed)");
@@ -219,6 +226,7 @@ function main() {
     `Author-Session: ${author}`,
     `Reviewed-By-Session: ${reviewer}`,
     `Merged-By-Session: ${WHO}`,
+    touched.length ? `Protected-Paths: ${touched.join(", ")}` : null,
     francoOk ? `Franco-OK: ${francoOk}` : null,
     ...fixes.map((tag) => `Fixes-Rollback: ${tag}`),
     checksUrl ? `Checks: ${checksUrl}` : null,
