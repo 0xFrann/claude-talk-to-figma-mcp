@@ -76,7 +76,9 @@ describe("plugin: component properties", () => {
     });
     h.mk("3:1", "INSTANCE", { componentProperties, setProperties });
     await h.run("set_instance_variant", { nodeId: "3:1", properties: { Label: "Go", Icon: false, size: "lg" } });
-    expect(setProperties).toHaveBeenCalledWith({ "Label#1:0": "Go", "Icon#2:0": false, size: "lg" });
+    // the variant goes first, the other properties after re-reading the instance
+    expect(setProperties).toHaveBeenNthCalledWith(1, { size: "lg" });
+    expect(setProperties).toHaveBeenNthCalledWith(2, { "Label#1:0": "Go", "Icon#2:0": false });
   });
 
   it("get_node_info on a component set returns definitions and references", async () => {

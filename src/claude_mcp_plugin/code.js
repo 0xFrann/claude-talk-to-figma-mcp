@@ -160,7 +160,7 @@ figma.ui.onmessage = async (msg) => {
         figma.ui.postMessage({
           type: "command-error",
           id: msg.id,
-          error: error.message || "Error executing command",
+          error: error.message || (error ? String(error) : "") || "Error executing command",
         });
       }
       break;
@@ -1537,7 +1537,7 @@ const WRITE_CHECKS = {
     return [["characters", p.text, node.characters]];
   },
   set_text_properties: function (node, p, result) {
-    const checks = requestedProps(node, p, ["textTruncation", "maxLines"]);
+    const checks = requestedProps(node, p, ["textAutoResize", "textTruncation", "maxLines"]);
     (p.ranges || []).forEach(function (range, i) {
       const fills = node.getRangeFills(range.start, range.end);
       const paint = Array.isArray(fills) ? fills[0] : null;
@@ -1638,7 +1638,7 @@ const WRITE_CHECKS = {
   set_instance_variant: function (node, p) {
     const existing = node.componentProperties || {};
     return Object.keys(p.properties).map(function (key) {
-      const resolved = resolvePropertyName(existing, key);
+      const resolved = resolvePropertyAfterSwap(existing, key);
       const actual = existing[resolved] ? existing[resolved].value : undefined;
       return [key, String(p.properties[key]), String(actual)];
     });
@@ -1769,13 +1769,13 @@ const WRITE_CHECKS = {
     return [["imageFill", true, Boolean(firstFill(node, "IMAGE").imageHash)]];
   },
   delete_node: function (node) {
-    return [["deleted", true, !node || Boolean(node.removed)]];
+    return [["deleted", true, isGone(node)]];
   },
   delete_page: function (page) {
     return [["deleted", true, !page]];
   },
   ungroup_nodes: function (node) {
-    return [["removed", true, !node || Boolean(node.removed)]];
+    return [["removed", true, isGone(node)]];
   },
   group_nodes: function (group, p) {
     const inside = childIdList(group);
@@ -1873,6 +1873,16 @@ const WRITE_TARGETS = {
 };
 const TARGET_MAY_BE_GONE = ["delete_node", "delete_page", "ungroup_nodes"];
 
+// A removed node may throw on any read, or still be returned with removed = true.
+function isGone(node) {
+  if (!node) return true;
+  try {
+    return Boolean(node.removed);
+  } catch (error) {
+    return true;
+  }
+}
+
 function pageById(id) {
   return figma.root.children.filter(function (page) { return page.id === id; })[0];
 }
@@ -1922,10 +1932,19 @@ async function verifyWrite(command, params, result) {
   const has = Object.prototype.hasOwnProperty;
   if (has.call(CREATE_CHECKS, command)) return await verifyCreation(command, params, result);
   if (!has.call(WRITE_CHECKS, command)) return result;
-  const target = has.call(WRITE_TARGETS, command)
-    ? await WRITE_TARGETS[command](params, result)
-    : await figma.getNodeByIdAsync(params.nodeId);
-  if (!target && TARGET_MAY_BE_GONE.indexOf(command) === -1) {
+  const mayBeGone = TARGET_MAY_BE_GONE.indexOf(command) !== -1;
+  let target;
+  try {
+    target = has.call(WRITE_TARGETS, command)
+      ? await WRITE_TARGETS[command](params, result)
+      : await figma.getNodeByIdAsync(params.nodeId);
+  } catch (error) {
+    // Looking up a node that was just removed may throw instead of returning null: for a
+    // delete that is the proof it is gone. For any other write it is a real failure.
+    if (!mayBeGone) throw error;
+    target = null;
+  }
+  if (!target && !mayBeGone) {
     throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
   }
   const outcome = splitChecks(await WRITE_CHECKS[command](target, params, result));
@@ -4741,10 +4760,13 @@ async function setStrokeStyle(params) {
 // Nuevas funciones para propiedades de texto
 
 async function setTextProperties(params) {
-  const { nodeId, textTruncation, maxLines, ranges } = params || {};
+  const { nodeId, textTruncation, maxLines, ranges, textAutoResize } = params || {};
   if (!nodeId) throw new Error("Missing nodeId parameter");
-  if (textTruncation === undefined && maxLines === undefined && !(ranges && ranges.length)) {
-    throw new Error("Nothing to set: pass textTruncation, maxLines or ranges");
+  if (textTruncation === undefined && maxLines === undefined && textAutoResize === undefined && !(ranges && ranges.length)) {
+    throw new Error("Nothing to set: pass textAutoResize, textTruncation, maxLines or ranges");
+  }
+  if (textAutoResize !== undefined && ["WIDTH_AND_HEIGHT", "HEIGHT", "NONE", "TRUNCATE"].indexOf(textAutoResize) === -1) {
+    throw new Error("Invalid textAutoResize: use WIDTH_AND_HEIGHT, HEIGHT, NONE or TRUNCATE");
   }
   const node = await getNodeByIdSafe(nodeId);
   if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
@@ -4787,6 +4809,7 @@ async function setTextProperties(params) {
     await figma.loadFontAsync(node.fontName);
   }
 
+  if (textAutoResize !== undefined) node.textAutoResize = textAutoResize;
   if (textTruncation !== undefined) node.textTruncation = textTruncation;
   if (maxLines !== undefined) {
     if (maxLines !== null && textTruncation === undefined) node.textTruncation = "ENDING";
@@ -4801,6 +4824,7 @@ async function setTextProperties(params) {
     name: node.name,
     textTruncation: node.textTruncation,
     maxLines: node.maxLines,
+    textAutoResize: node.textAutoResize,
     ranges: paints.length,
     rangeVariableIds: rangeVariableIds
   };
@@ -6566,6 +6590,14 @@ function resolvePropertyName(map, name) {
   throw new Error(`Component property not found: "${name}". Available: ${Object.keys(map || {}).join(", ") || "(none)"}`);
 }
 
+// After a variant swap the property ids of TEXT, BOOLEAN and INSTANCE_SWAP properties
+// ("label#1:0") can change, so a full id read before the swap may not exist any more:
+// fall back to its base name ("label").
+function resolvePropertyAfterSwap(map, name) {
+  if (map && Object.prototype.hasOwnProperty.call(map, name)) return name;
+  return resolvePropertyName(map, name.split("#")[0]);
+}
+
 async function getPropertyOwner(nodeId) {
   if (!nodeId) throw new Error("Missing nodeId parameter");
   const node = await getNodeByIdSafe(nodeId);
@@ -6686,17 +6718,46 @@ async function setInstanceVariant(params) {
 
   // Accept base names for BOOLEAN/TEXT/INSTANCE_SWAP props ("Label" -> "Label#12:0")
   const existing = node.componentProperties || {};
-  const resolved = {};
+  const variantKeys = [];
+  const otherKeys = [];
   for (const key of Object.keys(properties)) {
-    resolved[resolvePropertyName(existing, key)] = properties[key];
+    const resolvedKey = resolvePropertyName(existing, key);
+    (existing[resolvedKey] && existing[resolvedKey].type === "VARIANT" ? variantKeys : otherKeys).push(key);
   }
-  node.setProperties(resolved);
 
-  return {
-    id: node.id,
-    name: node.name,
-    properties: node.componentProperties
-  };
+  if (variantKeys.length === 0 || otherKeys.length === 0) {
+    const resolved = {};
+    for (const key of Object.keys(properties)) {
+      resolved[resolvePropertyName(existing, key)] = properties[key];
+    }
+    node.setProperties(resolved);
+    return { id: node.id, name: node.name, properties: node.componentProperties };
+  }
+
+  // A variant swap replaces the instance's children and can change the ids of its other
+  // properties ("label#1:0"), so apply the variant first, read the instance again, then the rest.
+  const variantValues = {};
+  for (const key of variantKeys) variantValues[resolvePropertyName(existing, key)] = properties[key];
+  node.setProperties(variantValues);
+
+  const swapped = await getNodeByIdSafe(nodeId);
+  if (!swapped || swapped.type !== "INSTANCE" || !("setProperties" in swapped)) {
+    throw new Error(`The variant of ${nodeId} was applied, but the instance could not be read again to set ${otherKeys.join(", ")}. Read it and call set_instance_variant again with those properties.`);
+  }
+  const fresh = swapped.componentProperties || {};
+  const otherValues = {};
+  for (const key of otherKeys) {
+    let resolvedKey;
+    try {
+      resolvedKey = resolvePropertyAfterSwap(fresh, key);
+    } catch (error) {
+      throw new Error(`The variant of ${nodeId} was applied, but the new variant has no property "${key}" (${error.message}). Properties not applied: ${otherKeys.join(", ")}.`);
+    }
+    otherValues[resolvedKey] = properties[key];
+  }
+  swapped.setProperties(otherValues);
+
+  return { id: swapped.id, name: swapped.name, properties: swapped.componentProperties };
 }
 
 // Create a new page

@@ -32,6 +32,15 @@ describe("node gap tools (MCP side)", () => {
     expect(set_text_properties.schema.safeParse({ nodeId: "1:1", textTruncation: "CLIP" }).success).toBe(false);
   });
 
+  it("set_text_properties forwards textAutoResize and rejects unknown values", async () => {
+    sendCommandToFigma.mockResolvedValue({ name: "T", textAutoResize: "HEIGHT" });
+    const { set_text_properties } = tools();
+    const response = await set_text_properties.run({ nodeId: "1:1", textAutoResize: "HEIGHT" });
+    expect(sendCommandToFigma).toHaveBeenCalledWith("set_text_properties", { nodeId: "1:1", textAutoResize: "HEIGHT" });
+    expect(response.content[0].text).toContain('"textAutoResize":"HEIGHT"');
+    expect(set_text_properties.schema.safeParse({ nodeId: "1:1", textAutoResize: "FILL" }).success).toBe(false);
+  });
+
   it("set_node_properties forwards arcData and isExposedInstance and reports them", async () => {
     sendCommandToFigma.mockResolvedValue({ name: "E", arcData: { innerRadius: 0.5 }, isExposedInstance: true });
     const { set_node_properties } = tools();
