@@ -203,6 +203,10 @@ describe("plugin: execute-command keeps the reason of a rejection", () => {
     expect((await failWith(new Error(""))).error).toBe("Command get_node_info failed without a message");
   });
 
+  it("uses the object's own text when it has no message or fields", async () => {
+    expect((await failWith({ toString: () => "font not loaded" })).error).toBe("font not loaded");
+  });
+
   it("serialises an object rejection", async () => {
     expect((await failWith({ code: 7 })).error).toBe('{"code":7}');
   });
