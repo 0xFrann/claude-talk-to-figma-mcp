@@ -24,10 +24,13 @@ The **live checkout** is the one in the MCP config (path in [ops.md](ops.md)). C
 
 ### The relay log
 
-Whoever starts the relay chooses the file: `claude-talk-to-figma-socket.log` in the system temp folder for the MCP server's autostart and `figma-restart.mjs`, another name for a client's own script. `lsof -a -p <relay pid> -d 1` says which one is in use.
+The relay writes its own log: **`claude-talk-to-figma-relay-<port>.log`** in the system temp folder (`$TMPDIR` on macOS), so `claude-talk-to-figma-relay-3055.log` for the shared one. `FIGMA_SOCKET_LOG_DIR`, in the environment of the process that starts the relay, changes the folder; the name always carries the port, so two running relays never share a file.
 
 - One line per message, with its time: client, channel, id, command or `result`/`error`, and size. Never the content. Connections, joins and closes (code and reason) are there too, which is what a disconnection needs.
-- **At most 10 MB**, kept by the relay itself while it runs (`LOG_MAX_BYTES` in `src/socket.ts`), whichever file it was given. At the limit it empties the file and writes back its last 1 to 2 MB of lines. Those come from its memory, so lines of an earlier relay in the same file are lost then, and a file that is already over the limit is emptied when the relay starts. Copy it first if you need it.
+- **Two files at most, 5 MB each** (`LOG_MAX_BYTES` in `src/socket.ts`). When a line does not fit, the relay renames the file to `.log.1`, replacing the previous one, and starts a new one. It checks on every line, not only at the start. A restart continues the same file, so the lines of the relay before it are still there.
+- If the log cannot be written, the relay says so once on stderr and keeps working.
+
+What a launcher redirects (`claude-talk-to-figma-socket.log` for the MCP server's autostart and `figma-restart.mjs`, another name for a client's own script) only gets the start line, which says where the log is, and what Bun prints in a crash. The relay never empties, renames or rewrites that file. **Look there when the relay does not start, or died; look in the relay's own log for everything else.**
 
 ## What each change needs
 

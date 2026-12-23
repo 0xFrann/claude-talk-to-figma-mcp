@@ -8,7 +8,7 @@ import WebSocket from "ws";
 const SOURCE = path.join(__dirname, "../../src/socket.ts");
 const MAX_BYTES = 20_000;
 let workdir: string;
-let logFile: string;
+let stdoutFile: string;
 let port: number;
 let relay: ChildProcess | undefined;
 let sockets: WebSocket[] = [];
@@ -35,13 +35,13 @@ const waitFor = async (check: () => boolean | Promise<boolean>) => {
   throw new Error("Timed out waiting");
 };
 
-const readLog = () => fs.readFileSync(logFile, "utf8");
+const logFile = () => path.join(workdir, `claude-talk-to-figma-relay-${port}.log`);
+const readLog = () => fs.readFileSync(logFile(), "utf8");
 
-async function startRelay(script: string) {
-  port = await freePort();
-  const out = fs.openSync(logFile, "a");
+async function startRelay(script: string, logDir = workdir) {
+  const out = fs.openSync(stdoutFile, "a");
   relay = spawn("bun", ["run", script], {
-    env: { ...process.env, FIGMA_SOCKET_PORT: String(port) },
+    env: { ...process.env, FIGMA_SOCKET_PORT: String(port), FIGMA_SOCKET_LOG_DIR: logDir },
     stdio: ["ignore", out, out],
   });
   fs.closeSync(out);
@@ -49,12 +49,8 @@ async function startRelay(script: string) {
 }
 
 function smallLogScript() {
-  const source = fs.readFileSync(SOURCE, "utf8");
-  const small = source
-    .replace("LOG_MAX_BYTES = 10 * 1024 * 1024", `LOG_MAX_BYTES = ${MAX_BYTES}`)
-    .replace("LOG_KEEP_BYTES = 1024 * 1024", "LOG_KEEP_BYTES = 2_000");
+  const small = fs.readFileSync(SOURCE, "utf8").replace("LOG_MAX_BYTES = 5 * 1024 * 1024", `LOG_MAX_BYTES = ${MAX_BYTES}`);
   expect(small).toContain(`LOG_MAX_BYTES = ${MAX_BYTES};`);
-  expect(small).toContain("LOG_KEEP_BYTES = 2_000;");
   const script = path.join(workdir, "socket.ts");
   fs.writeFileSync(script, small);
   return script;
@@ -72,9 +68,19 @@ const join = async (channel: string) => {
   return ws;
 };
 
-beforeEach(() => {
+const sendNotes = async (ws: WebSocket, count: number, afterEach = () => {}) => {
+  for (let i = 0; i < count; i++) {
+    const echoed = reply(ws);
+    ws.send(JSON.stringify({ type: "message", channel: "busy", message: { id: `note-${i}` } }));
+    await echoed;
+    afterEach();
+  }
+};
+
+beforeEach(async () => {
+  port = await freePort();
   workdir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-log-"));
-  logFile = path.join(workdir, "relay.log");
+  stdoutFile = path.join(workdir, "stdout.log");
 });
 
 afterEach(async () => {
@@ -130,31 +136,58 @@ describe("relay log: content", () => {
   }, 20000);
 });
 
-describe("relay log: size", () => {
-  it("never passes the limit while the relay runs, and keeps the last lines", async () => {
+describe("relay log: files", () => {
+  it("rotates to one .1 file at the limit while it runs, and leaves stdout with the start line", async () => {
     await startRelay(smallLogScript());
-    const ws = await join("busy");
     let largest = 0;
-    for (let i = 0; i < 1000; i++) {
-      const echoed = reply(ws);
-      ws.send(JSON.stringify({ type: "message", channel: "busy", message: { id: `note-${i}` } }));
-      await echoed;
-      largest = Math.max(largest, fs.statSync(logFile).size);
-    }
+    await sendNotes(await join("busy"), 1000, () => {
+      largest = Math.max(largest, fs.statSync(logFile()).size);
+    });
     expect(largest).toBeGreaterThan(MAX_BYTES / 2);
     expect(largest).toBeLessThanOrEqual(MAX_BYTES);
-    const log = readLog();
-    expect(log).toContain(`Log reached ${MAX_BYTES} bytes`);
-    expect(log).toContain("id note-999,");
-    expect(log).toContain("id note-990,");
-    expect(log).not.toContain("id note-0,");
+    expect(fs.statSync(`${logFile()}.1`).size).toBeLessThanOrEqual(MAX_BYTES);
+    expect(fs.readdirSync(workdir).filter((name) => name.includes("relay-")).sort())
+      .toEqual([path.basename(logFile()), `${path.basename(logFile())}.1`]);
+    const kept = fs.readFileSync(`${logFile()}.1`, "utf8") + readLog();
+    const ids = [...kept.matchAll(/id note-(\d+),/g)].map((match) => Number(match[1]));
+    expect(ids).toEqual(ids.map((_, i) => 1000 - ids.length + i));
+    expect(ids.length).toBeGreaterThan(50);
+    expect(fs.readFileSync(stdoutFile, "utf8")).toMatch(/^\S+ \[INFO\] .*running on port \d+, log: .*\n$/);
   }, 30000);
 
-  it("empties a file that was already over the limit when it starts", async () => {
-    fs.writeFileSync(logFile, "old line\n".repeat(MAX_BYTES));
+  it("never touches a file over the limit that a launcher put on stdout", async () => {
+    const foreign = "someone else's line\n".repeat(600_000);
+    fs.writeFileSync(stdoutFile, foreign);
     await startRelay(smallLogScript());
-    expect(fs.statSync(logFile).size).toBeLessThanOrEqual(MAX_BYTES);
-    expect(readLog()).toContain("server running on port");
-    expect(readLog()).not.toContain("old line");
+    await sendNotes(await join("busy"), 300);
+    expect(fs.existsSync(`${logFile()}.1`)).toBe(true);
+    const after = fs.readFileSync(stdoutFile, "utf8");
+    expect(after.startsWith(foreign)).toBe(true);
+    expect(after.length - foreign.length).toBeLessThan(1000);
+  }, 30000);
+
+  it("moves the lines of the relay before it to .1 instead of dropping them", async () => {
+    const earlier = "earlier relay\n".repeat(MAX_BYTES / 14);
+    fs.writeFileSync(logFile(), earlier);
+    await startRelay(smallLogScript());
+    expect(fs.readFileSync(`${logFile()}.1`, "utf8").startsWith(earlier)).toBe(true);
+    expect(readLog()).toContain("running on port");
+  }, 20000);
+
+  it("does not write in the log of the relay that already has the port", async () => {
+    await startRelay(SOURCE);
+    const before = readLog();
+    const second = spawn("bun", ["run", SOURCE], {
+      env: { ...process.env, FIGMA_SOCKET_PORT: String(port), FIGMA_SOCKET_LOG_DIR: workdir, FIGMA_SOCKET_COMMAND_TIMEOUT_MS: "1" },
+      stdio: "ignore",
+    });
+    expect(await new Promise((resolve) => second.once("exit", resolve))).not.toBe(0);
+    expect(readLog().slice(before.length)).not.toMatch(/Ignoring|running on port/);
+  }, 20000);
+
+  it("keeps working when the log cannot be written, and says it once", async () => {
+    await startRelay(SOURCE, path.join(workdir, "missing"));
+    await sendNotes(await join("busy"), 20);
+    expect(fs.readFileSync(stdoutFile, "utf8").match(/Cannot write the relay log/g)).toHaveLength(1);
   }, 20000);
 });

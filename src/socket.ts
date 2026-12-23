@@ -1,53 +1,57 @@
 import { Server, ServerWebSocket } from "bun";
-import { fstatSync, ftruncateSync, writeSync } from "node:fs";
+import { appendFileSync, renameSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { format } from "node:util";
 
-const LOG_MAX_BYTES = 10 * 1024 * 1024;
-const LOG_KEEP_BYTES = 1024 * 1024;
+const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
+
+// INVARIANT: the relay writes and renames only this file and its ".1", never what a launcher put on stdout.
+// The port in the name keeps two running relays apart, also when they share the folder.
+const LOG_FILE = join(process.env.FIGMA_SOCKET_LOG_DIR || tmpdir(), `claude-talk-to-figma-relay-${PORT}.log`);
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const LOG_LINE_MAX_CHARS = 2000;
 
-const logIsFile = (() => {
-  try { return fstatSync(1).isFile(); } catch { return false; }
-})();
-let logStart = 0;
-let olderLines = "";
-let recentLines = "";
+let linesBeforeStart: string[] | null = [];
+let logFailed = false;
 
-// WHY: the limit lives here because each launcher (autostart, figma-restart, client scripts) opens its own file
-// and hands over only the descriptor. It is write-only, so the lines to keep come from memory.
 function appendToLogFile(line: string): void {
-  if (fstatSync(1).size - logStart + Buffer.byteLength(line) > LOG_MAX_BYTES) {
-    ftruncateSync(1, 0);
-    const kept = `${new Date().toISOString()} [INFO] Log reached ${LOG_MAX_BYTES} bytes: older lines dropped\n${olderLines}${recentLines}`;
-    writeSync(1, kept);
-    // EXTERNAL: a file opened with ">" keeps its write offset, so its size does not go back to 0 (the gap uses no disk).
-    logStart = fstatSync(1).size - Buffer.byteLength(kept);
-  }
-  writeSync(1, line);
-  recentLines += line;
-  if (recentLines.length > LOG_KEEP_BYTES) {
-    olderLines = recentLines;
-    recentLines = "";
+  // INVARIANT: a log that cannot be written (disk full, no permission) never stops the relay.
+  try {
+    const size = statSync(LOG_FILE, { throwIfNoEntry: false })?.size ?? 0;
+    if (size > 0 && size + Buffer.byteLength(line) > LOG_MAX_BYTES) renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    appendFileSync(LOG_FILE, line);
+  } catch (error) {
+    if (!logFailed) console.error(`Cannot write the relay log ${LOG_FILE}: ${error}`);
+    logFailed = true;
   }
 }
 
-function log(level: string, print: (line: string) => void, message: string, args: any[]): void {
+function log(level: string, message: string, args: any[]): void {
   let text = args.length ? format(message, ...args) : message;
   if (text.length > LOG_LINE_MAX_CHARS) text = `${text.slice(0, LOG_LINE_MAX_CHARS)}… (${text.length} characters)`;
   const line = `${new Date().toISOString()} [${level}] ${text}`;
-  if (!logIsFile) return print(line);
-  // INVARIANT: a log that cannot be written (disk full) never stops the relay.
-  try { appendToLogFile(`${line}\n`); } catch {}
+  if (!linesBeforeStart) return appendToLogFile(`${line}\n`);
+  console.log(line);
+  linesBeforeStart.push(`${line}\n`);
+}
+
+// WHY: called once the port is ours, so a relay that finds it taken does not write in the running one's log.
+function startLogFile(): void {
+  const lines = linesBeforeStart ?? [];
+  linesBeforeStart = null;
+  lines.forEach(appendToLogFile);
 }
 
 const logger = {
-  info: (message: string, ...args: any[]) => log("INFO", console.log, message, args),
-  debug: (message: string, ...args: any[]) => log("DEBUG", console.log, message, args),
-  warn: (message: string, ...args: any[]) => log("WARN", console.warn, message, args),
-  error: (message: string, ...args: any[]) => log("ERROR", console.error, message, args),
+  info: (message: string, ...args: any[]) => log("INFO", message, args),
+  debug: (message: string, ...args: any[]) => log("DEBUG", message, args),
+  warn: (message: string, ...args: any[]) => log("WARN", message, args),
+  error: (message: string, ...args: any[]) => log("ERROR", message, args),
 };
 
-const brief = (value: unknown) => String(value ?? "-").slice(0, 80).replace(/\s+/g, " ");
+const brief = (value: unknown) =>
+  value == null || typeof value === "object" ? "-" : String(value).slice(0, 80).replace(/\s+/g, " ");
 
 // INVARIANT: names and sizes only, never the content of a message.
 function describeMessage(data: any): string {
@@ -577,8 +581,6 @@ function channelMembers() {
 
 // ─── Server ────────────────────────────────────────────────────────────────
 
-const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
-
 const server = Bun.serve({
   port: PORT,
   // uncomment this to allow connections in windows wsl
@@ -961,7 +963,8 @@ const server = Bun.serve({
   }
 });
 
-logger.info(`Claude to Figma WebSocket server running on port ${server.port}`);
+logger.info(`Claude to Figma WebSocket server running on port ${server.port}, log: ${LOG_FILE}`);
+startLogFile();
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {

@@ -72,7 +72,7 @@ let workdir: string;
 
 const start = (script: string, timeout: string) => {
   const child = spawn("bun", ["run", script], {
-    env: { ...process.env, FIGMA_SOCKET_PORT: String(port), FIGMA_SOCKET_COMMAND_TIMEOUT_MS: timeout },
+    env: { ...process.env, FIGMA_SOCKET_PORT: String(port), FIGMA_SOCKET_COMMAND_TIMEOUT_MS: timeout, FIGMA_SOCKET_LOG_DIR: workdir },
   });
   const output: string[] = [];
   child.stdout!.on("data", (data) => output.push(String(data)));
