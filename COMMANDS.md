@@ -12,6 +12,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `get_selection` | Current selection | What is currently selected |
 | `get_node_info` | Element details (incl. `boundVariables` with variable names, `explicitVariableModes`, `styles`) | Inspect a specific component, verify token bindings |
 | `get_node_children` | Lightweight paged list of a node's direct children (`id`, `name`, `type`, local `x`/`y`, size, `visible`, `childCount`). `nodeId` any node incl. a page; omit for the current page, `0:0` lists pages; `offset`, `limit` (default 200, max 1000). No export, no recursion | Navigate big pages/sections before reading them |
+| `get_outline` | Map of the file in one live scan: pages, sections and what sits directly inside them, in compact rows. Filters `pageId`, `parentId`, `types`, `nameContains`. For finding and planning only | Find a screen, see what is on a page, choose where to put something |
 | `get_nodes_info` | Multiple elements info (also depth-limited) | Batch inspection |
 | `scan_text_nodes` | Find all text nodes | Text audit and update |
 | `get_styles` | Document styles; text styles include `lineHeight`, `letterSpacing`, `paragraphSpacing`, `fontName` and named `boundVariables` | Color and text style audit |
@@ -25,6 +26,12 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `set_current_page` | Switch page | Go to a specific page |
 
 After `connect_file` or `join_channel`, every command carries the `fileKey` of the file that was joined (`expectedFileKey`). If the plugin on that channel is in another file it answers `WRONG_FILE` and does nothing. Scripts that talk to the relay can send `expectedFileKey` in `params` too.
+
+`get_outline` scans Figma on every call and keeps nothing; `scannedAt` is when the scan started. **Use it to find and plan. Approvals, and checks before or after a write, read the node live** (`get_node_info`).
+
+- Each row is `[id, name, type, parent, x, y, width, height, children]` (named in `columns`). `x`/`y` are relative to the parent; a page's parent is `0:0`. Nested sections are opened; frames are not (use `get_node_children`).
+- **Large answers** stop near 96,000 characters (about 24 k tokens), or at `limit` rows. Then `complete` is `false`, `missing` says how many rows of that page (`rowsInPage`) and how many pages (`pagesNotRead`) are left, and `nextCursor` continues: pass it as `cursor` with the same filters. If the tree changed before that point it fails with `CURSOR_STALE`; start again.
+- **Pages** are loaded one at a time, only the ones asked for. `types: ["PAGE"]` or `parentId: "0:0"` lists them without loading any (`children` is `null` when a page is not loaded). A call that has taken 10 s does not start another page: it answers with what it has and a cursor, so other agents' commands can run in between.
 
 `find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A page stops near 48 KB. A removed or moved last node fails with `CURSOR_STALE`; if only its siblings were reordered the pages can skip or repeat nodes.
 

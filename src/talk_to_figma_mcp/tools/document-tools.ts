@@ -211,6 +211,27 @@ export function registerDocumentTools(server: McpServer): void {
     }
   );
 
+  server.tool(
+    "get_outline",
+    "Map of the file in one call, scanned live from Figma: pages, sections (nested ones too) and what sits directly inside them, not what is inside frames. Use it to find things and to plan. Do not use it to approve or to check something before or after a write: for that, read the node itself live (get_node_info). Returns {scannedAt, scanMs, complete, columns, rows, nextCursor}; each row is [id, name, type, parent, x, y, width, height, children], with x/y relative to the parent and children = number of direct children (null: page not loaded, unknown). When the answer does not fit, complete is false, missing says what was left out, and the rest comes by calling again with cursor. Without pageId or parentId it loads every page, which is slow the first time in a big file: start with types [\"PAGE\"], which loads none.",
+    {
+      pageId: z.string().optional().describe("Only this page"),
+      parentId: z.string().optional().describe("Only what sits directly inside this page or section (0:0 lists the pages)"),
+      types: coerceJson(z.array(z.string())).optional().describe("Only these node types, e.g. [\"SECTION\"] or [\"PAGE\"]"),
+      nameContains: z.string().optional().describe("Only names that contain this, ignoring case"),
+      limit: z.coerce.number().int().min(1).optional().describe("Max rows in this answer (default: as many as fit in about 96,000 characters)"),
+      cursor: z.string().optional().describe("nextCursor of the previous answer, with the same filters"),
+    },
+    async (args) => {
+      try {
+        const result = await sendCommandToFigma("get_outline", args);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      } catch (error) {
+        return { content: [{ type: "text", text: `Error getting outline: ${error instanceof Error ? error.message : String(error)}` }] };
+      }
+    }
+  );
+
   // Nodes Info Tool
   server.tool(
     "get_nodes_info",

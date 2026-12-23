@@ -1,6 +1,6 @@
 # Outline and change subscription (proposal)
 
-Status: **proposal from a spike, not built**. The measurements and the recommendation are in [reviews/2026-12-23-figma-cache-spike.md](reviews/2026-12-23-figma-cache-spike.md). The prototype is on the branch [`spike/figma-outline`](https://github.com/0xFrann/claude-talk-to-figma-mcp/tree/spike/figma-outline/spike/figma-outline).
+Status: **the outline read is built for agents as the tool `get_outline`** ([COMMANDS.md](../COMMANDS.md)); the changes and the HTTP routes are a **proposal from a spike, not built**. The measurements and the recommendation are in [reviews/2026-12-23-figma-cache-spike.md](reviews/2026-12-23-figma-cache-spike.md). The prototype is on the branch [`spike/figma-outline`](https://github.com/0xFrann/claude-talk-to-figma-mcp/tree/spike/figma-outline/spike/figma-outline).
 
 The plugin is a product of its own. It offers a general contract about a Figma file and knows nothing about who reads it: no consumer's files, names, statuses or repos. What a consumer does with the data lives in the consumer's repo.
 

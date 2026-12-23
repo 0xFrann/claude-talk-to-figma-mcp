@@ -1200,6 +1200,155 @@ async function findNodes(params) {
   }
 }
 
+const OUTLINE_COLUMNS = ["id", "name", "type", "parent", "x", "y", "width", "height", "children"];
+const OUTLINE_CHAR_BUDGET = 96000;
+// WHY: the relay runs one command at a time per file, so a cold read of many pages must not hold the queue.
+const OUTLINE_TIME_BUDGET_MS = 10000;
+const OUTLINE_STALE = "CURSOR_STALE: the file changed before this point, start again without cursor";
+
+function outlineHash(seen, id) {
+  let h = seen;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+  return (h * 31 + 7) | 0;
+}
+
+function parseOutlineCursor(cursor) {
+  let parsed = null;
+  try { parsed = JSON.parse(cursor); } catch (e) { /* reported below */ }
+  if (!parsed || typeof parsed.page !== "string" || typeof parsed.node !== "string" || typeof parsed.seen !== "number") {
+    throw new Error("Invalid cursor: pass nextCursor of the previous get_outline as it came");
+  }
+  return parsed;
+}
+
+function outlineChildCount(node) {
+  // EXTERNAL: Figma throws when reading the children of a page that is not loaded; null means unknown, not empty.
+  try { return "children" in node && node.children ? node.children.length : 0; } catch (e) { return null; }
+}
+
+function outlineRow(node, parentId) {
+  const box = [node.x, node.y, node.width, node.height].map(function (v) {
+    const rounded = round2(v);
+    return rounded === undefined ? null : rounded;
+  });
+  return [node.id, node.name, node.type, parentId].concat(box, [outlineChildCount(node)]);
+}
+
+function outlineCollect(container, recurse, into) {
+  const kids = container.children;
+  for (let i = 0; i < kids.length; i++) {
+    into.push([kids[i], container.id]);
+    if (recurse && kids[i].type === "SECTION") outlineCollect(kids[i], recurse, into);
+  }
+  return into;
+}
+
+async function outlineScope(pageId, parentId) {
+  let pages = figma.root.children;
+  if (pageId) {
+    pages = pages.filter(function (page) { return page.id === pageId; });
+    if (!pages.length) throw new Error(`Page not found with ID: ${pageId}`);
+  }
+  if (!parentId || parentId === "0:0") return { pages: pages, parent: null };
+  const parent = await getNodeByIdSafe(parentId);
+  if (!parent) throw new Error(`Node not found with ID: ${parentId}`);
+  if (parent.type !== "PAGE" && parent.type !== "SECTION") {
+    throw new Error(`parentId ${parentId} is a ${parent.type}: the outline only opens pages and sections. Use get_node_children to list what is inside it`);
+  }
+  let page = parent;
+  while (page && page.type !== "PAGE") page = page.parent;
+  if (!page) throw new Error(`Node ${parentId} is not on a page`);
+  if (pageId && page.id !== pageId) throw new Error(`parentId ${parentId} is on page ${page.id}, not on ${pageId}`);
+  return { pages: [page], parent: parent };
+}
+
+// Pages, sections and what sits directly inside them, read from Figma on every call. Nothing is kept between calls.
+async function getOutline(params) {
+  const p = params || {};
+  const startedAt = Date.now();
+  const types = p.types && p.types.length ? [].concat(p.types).map(function (t) { return String(t).toUpperCase(); }) : null;
+  const needle = p.nameContains ? String(p.nameContains).toLowerCase() : null;
+  const limit = Math.max(Math.floor(Number(p.limit)) || 0, 0) || Infinity;
+  const cursor = p.cursor ? parseOutlineCursor(p.cursor) : null;
+  const scope = await outlineScope(p.pageId, p.parentId);
+  const pages = scope.pages;
+  const pagesOnly = !scope.parent && (p.parentId === "0:0" || (types !== null && types.every(function (t) { return t === "PAGE"; })));
+
+  let first = 0;
+  let seen = 0;
+  if (cursor) {
+    while (first < pages.length && pages[first].id !== cursor.page) seen = outlineHash(seen, pages[first++].id);
+    if (first === pages.length) throw new Error(OUTLINE_STALE);
+  }
+
+  const rows = [];
+  let chars = 0;
+  let pagesRead = 0;
+  let rowsLeft = 0;
+  let next = null;
+  let resume = cursor;
+  for (let i = first; i < pages.length && !next; i++) {
+    const page = pages[i];
+    if (i > first && (rows.length >= limit || Date.now() - startedAt >= OUTLINE_TIME_BUDGET_MS)) {
+      next = { page: page.id, node: page.id, seen: seen };
+      break;
+    }
+    const pageStart = seen;
+    let entries = scope.parent ? [] : [[page, "0:0"]];
+    if (!pagesOnly) {
+      await loadIfPage(page);
+      // INVARIANT: no await from here to the end of the page, so the rows of one page come from one moment.
+      entries = outlineCollect(scope.parent || page, !scope.parent, entries);
+    }
+    for (let j = 0; j < entries.length; j++) {
+      const node = entries[j][0];
+      if (resume && node.id === resume.node) {
+        if (seen !== resume.seen) throw new Error(OUTLINE_STALE);
+        resume = null;
+      }
+      const before = seen;
+      seen = outlineHash(seen, node.id);
+      if (resume) continue;
+      if (types && types.indexOf(node.type) === -1) continue;
+      if (needle && String(node.name).toLowerCase().indexOf(needle) === -1) continue;
+      if (next) {
+        rowsLeft++;
+        continue;
+      }
+      const row = outlineRow(node, entries[j][1]);
+      const size = JSON.stringify(row).length + 1;
+      if (rows.length && (rows.length >= limit || chars + size > OUTLINE_CHAR_BUDGET)) {
+        next = { page: page.id, node: node.id, seen: before };
+        rowsLeft = 1;
+        continue;
+      }
+      chars += size;
+      rows.push(row);
+    }
+    if (resume) throw new Error(OUTLINE_STALE);
+    seen = outlineHash(pageStart, page.id);
+    pagesRead++;
+  }
+
+  const result = {
+    scannedAt: new Date(startedAt).toISOString(),
+    scanMs: Date.now() - startedAt,
+    complete: !next,
+    columns: OUTLINE_COLUMNS,
+    rows: rows,
+    nextCursor: next ? JSON.stringify(next) : null
+  };
+  if (next) {
+    result.missing = {
+      rowsInPage: rowsLeft,
+      page: next.page,
+      pagesNotRead: pages.length - first - pagesRead,
+      how: "Call get_outline again with the same filters and cursor = nextCursor until it is null, or ask for less with pageId, parentId, types or nameContains"
+    };
+  }
+  return result;
+}
+
 const DESIGN_DEFAULT_DEPTH = 8;
 const DESIGN_NODE_BUDGET = 500;
 const DESIGN_BYTE_BUDGET = 48 * 1024;
@@ -2108,6 +2257,8 @@ async function runCommand(command, params) {
       return await findNodes(params);
     case "get_node_children":
       return await getNodeChildren(params);
+    case "get_outline":
+      return await getOutline(params);
     case "create_rectangle":
       return await createRectangle(params);
     case "create_frame":

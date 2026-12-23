@@ -44,6 +44,7 @@ export type FigmaCommand =
   | "get_selection"
   | "get_node_info"
   | "get_node_children"
+  | "get_outline"
   | "get_nodes_info"
   | "create_rectangle"
   | "create_frame"
