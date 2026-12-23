@@ -231,8 +231,7 @@ describe("plugin: node lookups always answer", () => {
     const h = createHarness();
     h.figma.getNodeByIdAsync = async () => { throw DISCONNECTED; };
     const message = await h.run("get_node_info", { nodeId: "3:4" }).then(() => "", (e: Error) => e.message);
-    expect(message).toMatch(/Node 3:4 could not be loaded.*tab in Figma is not connected.*plugin and the relay do work/);
-    expect(message).not.toMatch(/internet connection/);
+    expect(message).toMatch(/Node 3:4 could not be loaded: its page is not loaded yet, or the id does not exist.*not connected to Figma's servers.*plugin and the relay do work/);
   });
 
   it("gives up with a clear error when a lookup never finishes", async () => {
@@ -309,5 +308,72 @@ describe("plugin: layers inside an instance", () => {
   it("no handler asks Figma for a node by id except the shared lookup", () => {
     const code = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
     expect(code.match(/figma\.getNodeByIdAsync\(/g)).toHaveLength(1);
+  });
+});
+
+describe("plugin: the disconnected tab is explained without losing the rest of the error", () => {
+  const NOTE = /not connected to Figma's servers/g;
+
+  async function answer(h: ReturnType<typeof createHarness>, command: string, params: any) {
+    const sent: any[] = [];
+    h.figma.ui.postMessage = (message: any) => sent.push(message);
+    await h.figma.ui.onmessage({ type: "execute-command", id: "c1", command, params });
+    return sent.find((m) => m.id === "c1");
+  }
+
+  function disconnectedFonts() {
+    const h = createHarness();
+    const box = h.mk("1:1", "FRAME", { name: "before" });
+    h.mk("1:2", "TEXT", { characters: "a", fontName: { family: "Inter", style: "Regular" } });
+    h.figma.loadFontAsync = async () => { throw DISCONNECTED; };
+    return { h, box };
+  }
+
+  it("keeps the whole report of a batch that fails half way", async () => {
+    const { h, box } = disconnectedFonts();
+    const { type, error } = await answer(h, "apply_operations", {
+      operations: [
+        { command: "rename_node", params: { nodeId: "1:1", name: "after" } },
+        { command: "set_text_content", params: { nodeId: "1:2", text: "b" } },
+      ],
+    });
+    expect(type).toBe("command-error");
+    expect(error).toMatch(/^OPERATIONS_FAILED: /);
+    const report = JSON.parse(error.slice("OPERATIONS_FAILED: ".length));
+    expect(report).toMatchObject({ failedAt: 1, command: "set_text_content", rolledBack: true, rollbackErrors: [], deletedNotRestorable: [] });
+    expect(report.error).toContain(DISCONNECTED);
+    expect(report.error.match(NOTE)).toHaveLength(1);
+    expect(box.name).toBe("before");
+  });
+
+  it("reports a rollback that failed for the same reason, with its text", async () => {
+    const { h, box } = disconnectedFonts();
+    let name = "before";
+    Object.defineProperty(box, "name", { get: () => name, set: (v) => { if (v === "before") throw DISCONNECTED; name = v; } });
+    const { error } = await answer(h, "apply_operations", {
+      operations: [
+        { command: "rename_node", params: { nodeId: "1:1", name: "after" } },
+        { command: "set_text_content", params: { nodeId: "1:2", text: "b" } },
+      ],
+    });
+    const report = JSON.parse(error.slice("OPERATIONS_FAILED: ".length));
+    expect(report).toMatchObject({ failedAt: 1, rolledBack: false });
+    expect(report.rollbackErrors.join()).toContain(DISCONNECTED);
+  });
+
+  it("keeps what failed in a single command and does not blame the page or the id for a font", async () => {
+    const { h } = disconnectedFonts();
+    const { error } = await answer(h, "set_text_content", { nodeId: "1:2", text: "b" });
+    expect(error).toContain("Error setting text content: " + DISCONNECTED);
+    expect(error).not.toMatch(/page is not loaded|id does not exist/);
+  });
+
+  it("adds the note once to a failed lookup", async () => {
+    const h = createHarness();
+    h.figma.getNodeByIdAsync = async () => { throw DISCONNECTED; };
+    const { error } = await answer(h, "get_node_info", { nodeId: "3:4" });
+    expect(error).toMatch(/^Node 3:4 could not be loaded: /);
+    expect(error).toContain(DISCONNECTED);
+    expect(error.match(NOTE)).toHaveLength(1);
   });
 });

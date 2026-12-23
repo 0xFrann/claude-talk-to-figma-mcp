@@ -246,13 +246,19 @@ function errorText(error) {
   return error && typeof error.message === "string" && error.message ? error.message : String(error);
 }
 
-// EXTERNAL: Figma raises this when the file's tab is not joined to Figma's servers and the call has
-// to ask them (a page not loaded yet, an id it does not know). The relay is a different connection.
+// EXTERNAL: Figma raises this when the file's tab is not joined to Figma's servers and a call has to
+// ask them. The relay is a different connection.
+const DISCONNECTED_TEXT = /Unable to establish connection to Figma after \d+ seconds\.( Please check your internet connection\.)?/g;
+// INVARIANT: no quotes, backslashes or line breaks: it is inserted into errors that carry JSON.
+const DISCONNECTED_NOTE = " (The tab of this file in Figma is not connected to Figma's servers right now, and this call needs them. " +
+  "The plugin and the relay do work: nodes on pages already loaded can still be read and written. " +
+  "Someone has to look at the tab in Figma until it reconnects.)";
+
+// WHY: only adds the note after Figma's sentence, once: the rest of the error (a batch report, what failed) stays.
 function explainDisconnected(text) {
-  if (!/Unable to establish connection to Figma/.test(text)) return text;
-  return "This file's tab in Figma is not connected to Figma's servers right now, and this call needs them (its page is not loaded yet, or the id does not exist). " +
-    "The plugin and the relay do work: nodes on pages already loaded can still be read and written. " +
-    "Someone has to look at the tab in Figma until it reconnects.";
+  return text.split(DISCONNECTED_NOTE).join("").replace(DISCONNECTED_TEXT, function (sentence) {
+    return sentence + DISCONNECTED_NOTE;
+  });
 }
 
 function outerInstanceId(nodeId) {
@@ -296,7 +302,7 @@ async function lookupNode(nodeId) {
     const text = errorText(error);
     const explained = explainDisconnected(text);
     if (explained === text) throw error;
-    throw new Error(`Node ${nodeId} could not be loaded. ${explained}`);
+    throw new Error(`Node ${nodeId} could not be loaded: its page is not loaded yet, or the id does not exist. ${explained}`);
   }
 }
 
@@ -469,7 +475,7 @@ async function restoreAncestor(saved, errors) {
     try {
       writeProp(node, key, saved.props[key]);
     } catch (e) {
-      errors.push(saved.id + " " + key + ": " + e.message);
+      errors.push(saved.id + " " + key + ": " + errorText(e));
     }
   });
 }
@@ -525,7 +531,7 @@ async function restoreNode(saved, errors) {
     try {
       await fn();
     } catch (e) {
-      errors.push(saved.id + " " + label + ": " + e.message);
+      errors.push(saved.id + " " + label + ": " + errorText(e));
     }
   };
   if (saved.text) {
@@ -633,7 +639,7 @@ function variableUndo(id, before, after) {
       try {
         writeVariableField(v, field, before[field]);
       } catch (e) {
-        errors.push(id + " " + field + ": " + e.message);
+        errors.push(id + " " + field + ": " + errorText(e));
       }
     });
   };
@@ -763,7 +769,7 @@ async function removeNodes(ids, errors, allowed) {
       const node = await getNodeByIdSafe(id);
       if (node && !node.removed) node.remove();
     } catch (e) {
-      errors.push(id + ": " + e.message);
+      errors.push(id + ": " + errorText(e));
     }
   }
 }
@@ -912,7 +918,7 @@ async function rollback(journal, commandId, commandType) {
     try {
       await journal[i](errors);
     } catch (e) {
-      errors.push(e.message);
+      errors.push(errorText(e));
     }
   }
   return errors;
@@ -1014,12 +1020,12 @@ async function applyOperations(params) {
     try {
       await verifyStructure(batch.structure, rollbackErrors);
     } catch (e) {
-      rollbackErrors.push("structure check: " + e.message);
+      rollbackErrors.push("structure check: " + errorText(e));
     }
     throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
       failedAt: index,
       command: operations[index].command,
-      error: error.message,
+      error: errorText(error),
       rolledBack: rollbackErrors.length === 0 && deleted.length === 0,
       rollbackErrors: rollbackErrors,
       deletedNotRestorable: deleted
