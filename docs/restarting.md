@@ -22,6 +22,16 @@ The script refuses on its own (exit 2, nothing changed) until it has seen the re
 
 The **live checkout** is the one in the MCP config (path in [ops.md](ops.md)). Changes reach agents only once they are merged to `main` and deployed there (`figma-restart.mjs deploy`). Building in a worktree changes nothing for other sessions.
 
+### The relay log
+
+The relay writes its own log: **`claude-talk-to-figma-relay-<port>.log`** in the system temp folder (`$TMPDIR` on macOS), so `claude-talk-to-figma-relay-3055.log` for the shared one. `FIGMA_SOCKET_LOG_DIR`, in the environment of the process that starts the relay, changes the folder; the name always carries the port, so two running relays never share a file.
+
+- One line per message, with its time: client, channel, id, command or `result`/`error`, and size. Never the content. Connections, joins and closes (code and reason) are there too, which is what a disconnection needs.
+- **Two files at most, 5 MB each** (`LOG_MAX_BYTES` in `src/socket.ts`). When a line does not fit, the relay renames the file to `.log.1`, replacing the previous one, and starts a new one. It checks on every line, not only at the start. A restart continues the same file, so the lines of the relay before it are still there.
+- If the log cannot be written, the relay says so once on stderr and keeps working.
+
+What a launcher redirects (`claude-talk-to-figma-socket.log` for the MCP server's autostart and `figma-restart.mjs`, another name for a client's own script) only gets the start line, which says where the log is, and what Bun prints in a crash. The relay never empties, renames or rewrites that file. **Look there when the relay does not start, or died; look in the relay's own log for everything else.**
+
 ## What each change needs
 
 | You changed | What has to restart | Who is affected | How |

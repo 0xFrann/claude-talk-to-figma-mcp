@@ -1,20 +1,69 @@
 import { Server, ServerWebSocket } from "bun";
+import { appendFileSync, renameSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { format } from "node:util";
 
-// Enhanced logging system
-const logger = {
-  info: (message: string, ...args: any[]) => {
-    console.log(`[INFO] ${message}`, ...args);
-  },
-  debug: (message: string, ...args: any[]) => {
-    console.log(`[DEBUG] ${message}`, ...args);
-  },
-  warn: (message: string, ...args: any[]) => {
-    console.warn(`[WARN] ${message}`, ...args);
-  },
-  error: (message: string, ...args: any[]) => {
-    console.error(`[ERROR] ${message}`, ...args);
+const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
+
+// INVARIANT: the relay writes and renames only this file and its ".1", never what a launcher put on stdout.
+// The port in the name keeps two running relays apart, also when they share the folder.
+const LOG_FILE = join(process.env.FIGMA_SOCKET_LOG_DIR || tmpdir(), `claude-talk-to-figma-relay-${PORT}.log`);
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+const LOG_LINE_MAX_CHARS = 2000;
+
+let linesBeforeStart: string[] | null = [];
+let logFailed = false;
+
+function appendToLogFile(line: string): void {
+  // INVARIANT: a log that cannot be written (disk full, no permission) never stops the relay.
+  try {
+    const size = statSync(LOG_FILE, { throwIfNoEntry: false })?.size ?? 0;
+    if (size > 0 && size + Buffer.byteLength(line) > LOG_MAX_BYTES) renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    appendFileSync(LOG_FILE, line);
+  } catch (error) {
+    if (!logFailed) console.error(`Cannot write the relay log ${LOG_FILE}: ${error}`);
+    logFailed = true;
   }
+}
+
+function log(level: string, message: string, args: any[]): void {
+  let text = args.length ? format(message, ...args) : message;
+  if (text.length > LOG_LINE_MAX_CHARS) text = `${text.slice(0, LOG_LINE_MAX_CHARS)}… (${text.length} characters)`;
+  const line = `${new Date().toISOString()} [${level}] ${text}`;
+  if (!linesBeforeStart) return appendToLogFile(`${line}\n`);
+  console.log(line);
+  linesBeforeStart.push(`${line}\n`);
+}
+
+// WHY: called once the port is ours, so a relay that finds it taken does not write in the running one's log.
+function startLogFile(): void {
+  const lines = linesBeforeStart ?? [];
+  linesBeforeStart = null;
+  lines.forEach(appendToLogFile);
+}
+
+const logger = {
+  info: (message: string, ...args: any[]) => log("INFO", message, args),
+  debug: (message: string, ...args: any[]) => log("DEBUG", message, args),
+  warn: (message: string, ...args: any[]) => log("WARN", message, args),
+  error: (message: string, ...args: any[]) => log("ERROR", message, args),
 };
+
+const brief = (value: unknown) =>
+  value == null || typeof value === "object" ? "-" : String(value).slice(0, 80).replace(/\s+/g, " ");
+
+// INVARIANT: names and sizes only, never the content of a message.
+function describeMessage(data: any): string {
+  const message = data?.message;
+  let kind = brief(data?.type);
+  if (data?.type === "progress_update") {
+    kind = `progress ${brief(message?.data?.status)} ${brief(message?.data?.progress ?? 0)}%`;
+  } else if (message?.result !== undefined) kind = "result";
+  else if (message?.error !== undefined) kind = "error";
+  else if (message?.command) kind = `command ${brief(message.command)}`;
+  return `channel ${brief(data?.channel)}, id ${brief(message?.id ?? data?.id)}, ${kind}`;
+}
 
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
@@ -532,8 +581,6 @@ function channelMembers() {
 
 // ─── Server ────────────────────────────────────────────────────────────────
 
-const PORT = Number(process.env.FIGMA_SOCKET_PORT) || 3055;
-
 const server = Bun.serve({
   port: PORT,
   // uncomment this to allow connections in windows wsl
@@ -613,8 +660,8 @@ const server = Bun.serve({
         stats.messagesReceived++;
         const clientId = ws.data?.clientId || "unknown";
 
-        logger.debug(`Received message from client ${clientId}:`, typeof message === 'string' ? message : '<binary>');
         const data = JSON.parse(message as string);
+        logger.debug(`Message from ${clientId}: ${describeMessage(data)}, ${Buffer.byteLength(message)} bytes`);
 
         // ─── Join ──────────────────────────────────────────────────────
         if (data.type === "join") {
@@ -809,8 +856,6 @@ const server = Bun.serve({
             return;
           }
 
-          logger.debug(`Progress update for command ${data.id} in channel ${channelName}: ${data.message?.data?.status || 'unknown'} - ${data.message?.data?.progress || 0}%`);
-
           // Route progress update to the requesting agent (unicast) if tracked
           const requestId = data.id;
           if (requestId && channelQueues.get(channelName)?.currentRequestId === requestId && !agentClients.has(ws)) {
@@ -844,7 +889,8 @@ const server = Bun.serve({
 
       } catch (err) {
         stats.errors++;
-        logger.error("Error handling message:", err);
+        // WHY: a JSON parse error quotes the text it could not read.
+        logger.error(`Error handling message from ${ws.data?.clientId} (${Buffer.byteLength(message)} bytes):`, err instanceof SyntaxError ? "not valid JSON" : err);
         try {
           ws.send(JSON.stringify({
             type: "error",
@@ -917,7 +963,8 @@ const server = Bun.serve({
   }
 });
 
-logger.info(`Claude to Figma WebSocket server running on port ${server.port}`);
+logger.info(`Claude to Figma WebSocket server running on port ${server.port}, log: ${LOG_FILE}`);
+startLogFile();
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
@@ -933,7 +980,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
 
 // Print server stats every 5 minutes
 setInterval(() => {
-  logger.info("Server stats:", {
+  logger.info(`Server stats: ${JSON.stringify({
     channels: channels.size,
     ...stats,
     queueState: Array.from(channelQueues.entries()).map(([name, state]) => ({
@@ -941,5 +988,5 @@ setInterval(() => {
       depth: state.queue.length,
       processing: state.isProcessing,
     })),
-  });
+  })}`);
 }, 5 * 60 * 1000);
