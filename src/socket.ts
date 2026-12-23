@@ -1,5 +1,5 @@
 import { Server, ServerWebSocket } from "bun";
-import { appendFileSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readSync, renameSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { format } from "node:util";
@@ -36,10 +36,34 @@ function log(level: string, message: string, args: any[]): void {
   linesBeforeStart.push(`${line}\n`);
 }
 
+const STOPPING = "connections and stopping the relay";
+
+function lastLogText(bytes: number): string {
+  try {
+    const fd = openSync(LOG_FILE, "r");
+    try {
+      const size = statSync(LOG_FILE).size;
+      const buffer = Buffer.alloc(Math.min(bytes, size));
+      readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+      return buffer.toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
 // WHY: called once the port is ours, so a relay that finds it taken does not write in the running one's log.
 function startLogFile(): void {
   const lines = linesBeforeStart ?? [];
   linesBeforeStart = null;
+  // WHY: SIGKILL cannot be caught, so only the next relay can report it.
+  const tail = lastLogText(64 * 1024).trimEnd();
+  const lastRun = tail.slice(Math.max(0, tail.lastIndexOf("server running on port")));
+  if (lastRun && !lastRun.includes(STOPPING)) {
+    logger.warn(`The relay before this one was killed (SIGKILL) or crashed: it left no stop line. Its last line was at ${tail.split("\n").pop()!.slice(0, 24)}`);
+  }
   lines.forEach(appendToLogFile);
 }
 
@@ -581,7 +605,7 @@ function channelMembers() {
 
 // ─── Server ────────────────────────────────────────────────────────────────
 
-const server = Bun.serve({
+const listen = () => Bun.serve({
   port: PORT,
   // uncomment this to allow connections in windows wsl
   hostname: "127.0.0.1", // local patch: only this Mac
@@ -963,13 +987,21 @@ const server = Bun.serve({
   }
 });
 
-logger.info(`Claude to Figma WebSocket server running on port ${server.port}, log: ${LOG_FILE}`);
+let server: ReturnType<typeof listen>;
+try {
+  server = listen();
+} catch (error) {
+  console.error(`${new Date().toISOString()} [ERROR] Cannot listen on port ${PORT}: ${(error as { code?: string }).code ?? error}`);
+  process.exit(1);
+}
+
+logger.info(`Claude to Figma WebSocket server running on port ${server.port}, log: ${LOG_FILE}, pid ${process.pid}, started by pid ${process.ppid}`);
 startLogFile();
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
 
-for (const signal of ["SIGTERM", "SIGINT"] as const) {
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
   process.on(signal, () => {
-    logger.info(`${signal}: closing ${stats.activeConnections} connections and stopping the relay`);
+    logger.info(`${signal}: closing ${stats.activeConnections} ${STOPPING}`);
     channels.forEach((clients) => clients.forEach((client) => {
       try { client.close(1012, "Relay restarting"); } catch {}
     }));

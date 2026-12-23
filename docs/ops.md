@@ -9,6 +9,8 @@ Agents run what is built in one checkout on Franco's Mac: **`~/dev/tools/claude-
 - After the first step below, it only moves through `figma-restart.mjs deploy`, to a commit that is on `origin/main`. Nobody edits, builds a branch or switches branches there.
 - `export FIGMA_LIVE_CHECKOUT=~/dev/tools/claude-talk-to-figma-mcp` lets the scripts find it from a worktree; otherwise pass `--repo`.
 
+- launchd keeps its relay running once `figma-restart.mjs install-service` was run there ([restarting.md](restarting.md#who-keeps-the-relay-running)). `figma-restart.mjs status` says if it does.
+
 ### The first step onto `main`, by hand
 
 `deploy` compares `origin/main` with the **last completed deploy**, which it keeps in the checkout's `.git/figma-deploy.json`. A checkout that has none is refused, because nobody knows what is running from it. So the first time is by hand. An agent does it; `all` waits for the relay to be quiet like any restart (it restarts the relay and reopens the plugin):

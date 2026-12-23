@@ -314,6 +314,82 @@ describe("figma-restart relay", () => {
   });
 });
 
+describe("figma-restart: a relay that outlives the session that started it", () => {
+  it("start: starts a relay without the session's variables, and leaves a running one alone", async () => {
+    const r = await f.run("start").done;
+    expect(r.code).toBe(0);
+    expect(f.relayInherited("FIGMA_SOCKET_PORT")).toBe(true);
+    expect(f.relayInherited("ORCA_PROVIDER_TREE")).toBe(false);
+    const pid = f.relayPid();
+    const again = await f.run("start").done;
+    expect(again.out).toContain("nothing to start");
+    expect(f.relayPid()).toBe(pid);
+  });
+
+  it("install-service: launchd takes the relay over, brings it back when it is killed, and deploy goes through it", async () => {
+    f.markDeployed();
+    const pid = await f.startRelay();
+    await f.plugin();
+    const r = await f.run("install-service", "--idle", "1").done;
+    expect(r.out).toContain("answers ping");
+    expect(r.code).toBe(0);
+    expect(fs.readFileSync(f.servicePlist(), "utf8")).toMatch(/<key>KeepAlive<\/key><true\/>/);
+    expect(fs.readFileSync(f.servicePlist(), "utf8")).not.toContain("ORCA_");
+    const first = f.relayPid();
+    expect(first).not.toBe(pid);
+
+    process.kill(first!, "SIGKILL");
+    const second = await until("the relay to come back", () => { const p = f.relayPid(); return p !== first && p; });
+
+    const to = f.relayChange();
+    const d = await f.run("deploy", "--idle", "1").done;
+    expect(d.out).toContain("launchd dev.claude-talk-to-figma.relay");
+    expect(d.code).toBe(0);
+    expect(f.deployState()).toMatchObject({ deployed: to });
+    expect(f.relayPid()).not.toBe(second);
+    expect((await f.run("status").done).out).toContain("keeps this relay running");
+
+    const u = await f.run("uninstall-service", "--idle", "1").done;
+    expect(u.code).toBe(0);
+    expect(fs.existsSync(f.servicePlist())).toBe(false);
+    expect((await f.run("status").done).out).toContain("not installed");
+    expect(f.relayInherited("ORCA_PROVIDER_TREE")).toBe(false);
+  });
+
+  it("install-service: puts a detached relay back when launchd refuses the job", async () => {
+    await f.startRelay();
+    f.launchctlFails();
+    const r = await f.run("install-service", "--idle", "1").done;
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("Bootstrap failed");
+    expect(fs.existsSync(f.servicePlist())).toBe(false);
+    expect(f.relayPid()).not.toBeNull();
+  });
+
+  it.each([true, false])("the MCP server's autostart starts it without the session's variables (service installed: %s)", async (service) => {
+    if (service) {
+      expect((await f.run("install-service", "--idle", "1").done).code).toBe(0);
+      const old = f.relayPid();
+      f.pauseService();
+      process.kill(old!, "SIGKILL");
+      await until("the relay to stop", () => !f.relayPid());
+    }
+    await f.autostart();
+    expect(f.relayPid()).not.toBeNull();
+    expect(f.relayInherited("ORCA_PROVIDER_TREE")).toBe(false);
+    expect(f.launchctlCalls().some((call) => call.startsWith("kickstart"))).toBe(service);
+    if (service) expect((await f.run("status").done).out).toContain("keeps this relay running");
+  });
+
+  it("does not move a relay that launchd keeps for another checkout", async () => {
+    fs.mkdirSync(path.dirname(f.servicePlist()), { recursive: true });
+    fs.writeFileSync(f.servicePlist(), "<string>/elsewhere/dist/socket.js</string>");
+    const r = await f.run("start").done;
+    expect(r.code).toBe(2);
+    expect(r.out).toContain("another checkout");
+  });
+});
+
 describe("figma-restart plugin", () => {
   const reopenedPlugin = async (stale: boolean) => {
     f.markDeployed();
