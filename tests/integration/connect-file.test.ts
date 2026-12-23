@@ -11,12 +11,13 @@ jest.mock("child_process", () => ({ execFile: jest.fn() }));
 const CHEQO = "vxKwXYBejXPyg9I9GRVGHE";
 const LANDING = "4uajtCixQ6Vj4apyhkvb4p";
 
-type Plugin = { fileKey: string; busy?: boolean };
+type Plugin = { fileKey: string; busy?: boolean; startedAt?: string };
 
 /** A relay with fake plugins, and a Mac whose Figma starts a plugin on the clicked tab only when unlocked. */
 async function setup() {
   const plugins: Record<string, Plugin> = {};
-  const mac = { locked: false, tab: "", opened: [] as string[], clicks: 0, startsIn: "" };
+  // Every file is called "Untitled", like the two real ones this was written for.
+  const mac = { locked: false, tab: LANDING, opened: [] as string[], clicks: 0, startsIn: "", stuck: false, startsOn: "", onOpen: async () => {} };
   const received: any[] = [];
 
   const http: Server = createServer((_req, res) => {
@@ -35,31 +36,39 @@ async function setup() {
       if (!plugin) return answer({ error: "No Figma plugin connected to this channel" });
       const { expectedFileKey } = m.message.params;
       if (expectedFileKey && expectedFileKey !== plugin.fileKey) return answer({ error: "WRONG_FILE" });
-      answer({ result: { status: "ok", fileKey: plugin.fileKey, fileName: "Untitled" } });
+      answer({ result: { status: "ok", fileKey: plugin.fileKey, fileName: "Untitled", startedAt: plugin.startedAt } });
     });
   });
   await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
 
-  process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "connect-file-"));
+  // WHY: process.env.HOME is a copy inside jest, and os.homedir() would still give the real home.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "connect-file-"));
   process.argv = [...argv.slice(0, 2), `--port=${(http.address() as AddressInfo).port}`];
   Object.defineProperty(process, "platform", { value: "darwin" });
   jest.resetModules();
-  jest.doMock("../../src/talk_to_figma_mcp/utils/plugin-autolaunch", () => ({
-    ...jest.requireActual("../../src/talk_to_figma_mcp/utils/plugin-autolaunch"),
-    sleep: () => new Promise((r) => setTimeout(r, 20)),
-  }));
+  jest.doMock("os", () => ({ ...jest.requireActual("os"), homedir: () => home }));
+  jest.doMock("../../src/talk_to_figma_mcp/utils/sleep", () => ({ sleep: () => new Promise((r) => setTimeout(r, 1)) }));
 
   (require("child_process").execFile as jest.Mock).mockImplementation((cmd: string, args: string[], _o: object, cb: Function) => {
     const script = args.join(" ");
     if (cmd === "ioreg") return cb(null, `<plist><key>CGSSessionScreenIsLocked</key>\n<${mac.locked}/>`, "");
     if (cmd === "open") {
-      mac.tab = args[0].split("/").pop()!;
+      if (args[0] === "-a") return cb(null, "", "");
+      if (!mac.stuck) mac.tab = args[0].split("/").pop()!;
       mac.opened.push(args[0]);
+      return mac.onOpen().then(() => cb(null, "", ""));
+    } else if (script.includes("last menu item")) {
+      return cb(null, mac.tab.startsWith("recents") ? "Recents" : "Untitled", "");
     } else if (script.includes("count of windows")) {
       return cb(null, mac.locked ? "0" : "1", "");
     } else if (script.includes("click menu item")) {
       mac.clicks++;
-      if (!mac.locked) plugins[`new${mac.clicks}`] = { fileKey: mac.startsIn || mac.tab };
+      if (mac.locked) return cb(null, "", "");
+      const fileKey = mac.startsIn || mac.tab;
+      const startedAt = `click ${mac.clicks}`;
+      const running = Object.values(plugins).find((p) => p.fileKey === fileKey);
+      if (running) running.startedAt = startedAt;
+      else plugins[mac.startsOn || `new${mac.clicks}`] = { fileKey, startedAt };
     }
     cb(null, "", "");
   });
@@ -89,18 +98,16 @@ async function setup() {
     const result = await tools.connect_file({ file });
     return { ...result, text: result.content[0].text as string };
   };
-  return { plugins, mac, received, connect, websocket };
+  return { plugins, mac, received, connect, websocket, home };
 }
 
 const argv = process.argv;
 const platform = process.platform;
-const home = process.env.HOME;
 let cleanup = async () => {};
 afterEach(async () => {
   await cleanup();
   cleanup = async () => {};
   process.argv = argv;
-  process.env.HOME = home;
   Object.defineProperty(process, "platform", { value: platform });
 });
 
@@ -135,7 +142,8 @@ describe("connect_file", () => {
     t.plugins.pcgm5u5y = { fileKey: LANDING };
     const result = await t.connect(CHEQO);
     expect(JSON.parse(result.text)).toMatchObject({ connected: true, channel: "new1", fileKey: CHEQO });
-    expect(t.mac.opened).toEqual([`figma://file/${CHEQO}`]);
+    expect(t.mac.opened).toEqual(["figma://files/recents-and-sharing", `figma://file/${CHEQO}`]);
+    expect(Object.keys(JSON.parse(fs.readFileSync(path.join(t.home, ".claude-talk-to-figma/files.json"), "utf8")))).toEqual(["pcgm5u5y", "new1"]);
   });
 
   it("connects to a running plugin with the screen locked", async () => {
@@ -155,7 +163,7 @@ describe("connect_file", () => {
     await expect(t.websocket.sendCommandToFigma("rename_node", {})).rejects.toThrow(/Must join a channel/);
     t.mac.locked = false;
     for (let i = 0; i < 80 && !t.plugins.new1; i++) await new Promise((r) => setTimeout(r, 100));
-    expect(t.plugins.new1).toEqual({ fileKey: CHEQO });
+    expect(t.plugins.new1).toMatchObject({ fileKey: CHEQO });
   });
 
   it("does not open the plugin again over one that is busy and may be this file", async () => {
@@ -165,13 +173,50 @@ describe("connect_file", () => {
     expect(t.mac.clicks).toBe(0);
   });
 
-  it("does not join when the plugin started in another file", async () => {
+  it("does not click when Figma stays on another file, even with the same name", async () => {
     const t = await setup();
+    t.plugins.pcgm5u5y = { fileKey: LANDING, busy: true };
+    fs.mkdirSync(path.join(t.home, ".claude-talk-to-figma"), { recursive: true });
+    fs.writeFileSync(path.join(t.home, ".claude-talk-to-figma/files.json"), JSON.stringify({ pcgm5u5y: { fileKey: LANDING } }));
+    t.mac.stuck = true;
+    expect((await t.connect(CHEQO)).text).toMatch(/did not bring that file to the front/);
+    expect(t.mac.clicks).toBe(0);
+  });
+
+  it("does not run a command again in the file the session joined while the plugin was opening", async () => {
+    const t = await setup();
+    t.plugins.zj6iaqhj = { fileKey: CHEQO };
+    t.plugins.pcgm5u5y = { fileKey: LANDING };
+    await t.connect(CHEQO);
+    delete t.plugins.zj6iaqhj;
+    t.mac.startsOn = "zj6iaqhj";
+    t.mac.onOpen = async () => { await t.websocket.joinChannel("pcgm5u5y"); };
+    await expect(t.websocket.sendCommandToFigma("rename_node", { nodeId: "1:1" })).rejects.toThrow(/rename_node was not run: this session moved/);
+    expect(t.received.filter((m) => m.command === "rename_node").map((m) => m.channel)).toEqual(["zj6iaqhj"]);
+    expect(t.websocket.getCurrentChannel()).toBe("pcgm5u5y");
+  });
+
+  it("does not join, nor click again, when the plugin started in another file", async () => {
+    const t = await setup();
+    t.plugins.pcgm5u5y = { fileKey: LANDING, startedAt: "before" };
     t.mac.startsIn = LANDING;
     const result = await t.connect(CHEQO);
     expect(result.isError).toBe(true);
-    expect(result.text).toMatch(/did not start the plugin in that file/);
+    expect(result.text).toMatch(/started in file 4uajtCixQ6Vj4apyhkvb4p \(channel pcgm5u5y\) instead/);
+    expect(t.mac.clicks).toBe(1);
     expect(t.websocket.getCurrentChannel()).toBeNull();
+  });
+
+  it("takes over a launch lock left by a dead process, and waits for a live one", async () => {
+    const t = await setup();
+    const lock = path.join(t.home, ".claude-talk-to-figma/launch.lock");
+    const { withLaunchLock } = require("../../src/talk_to_figma_mcp/utils/plugin-autolaunch");
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, "99999999");
+    expect(await withLaunchLock(async () => fs.readFileSync(lock, "utf8"))).toBe(String(process.pid));
+    expect(fs.readdirSync(path.dirname(lock))).toEqual([]);
+    fs.writeFileSync(lock, String(process.pid));
+    await expect(withLaunchLock(async () => "ran", 20)).rejects.toThrow(/another session/);
   });
 
   it("sends the joined fileKey with every command, so a plugin in another file refuses it", async () => {

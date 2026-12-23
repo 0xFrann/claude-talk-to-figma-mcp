@@ -3,8 +3,9 @@ import { randomUUID } from "crypto";
 import { defaultPort, serverUrl, WS_URL } from "../config/config";
 import { logger } from "./logger";
 import {
-  FileInfo, ScreenLockedError, autolaunchEnabled, getRememberedFile, openPlugin, rememberFile, screenLocked, sleep, withLaunchLock,
+  FileInfo, ScreenLockedError, autolaunchEnabled, getRememberedFile, openPlugin, rememberFile, screenLocked, withLaunchLock,
 } from "./plugin-autolaunch";
+import { sleep } from "./sleep";
 
 /** Finds, or opens, the plugin of one Figma file. A file is always its fileKey, never its name. */
 
@@ -27,6 +28,8 @@ export function parseFileKey(input: string): string {
   return link[2] || link[1];
 }
 
+type PluginInfo = FileInfo & { startedAt?: string };
+
 interface RelayStatus {
   queue: { channels: { channel: string; queueDepth: number; isProcessing: boolean }[] };
   channels: { channel: string; plugins: number }[];
@@ -42,12 +45,12 @@ async function relayStatus(): Promise<RelayStatus> {
 }
 
 /** Ping a channel on its own connection, without joining this session to it. Null when it does not answer. */
-function pingChannel(channel: string): Promise<FileInfo | null> {
+function pingChannel(channel: string): Promise<PluginInfo | null> {
   return new Promise((resolve) => {
     const socket = new WebSocket(wsBase);
     const joinId = randomUUID();
     const pingId = randomUUID();
-    const done = (info: FileInfo | null) => {
+    const done = (info: PluginInfo | null) => {
       clearTimeout(timer);
       socket.close();
       resolve(info);
@@ -66,20 +69,35 @@ function pingChannel(channel: string): Promise<FileInfo | null> {
   });
 }
 
-/**
- * The channel whose plugin says it is in this file, or null. A channel that is busy or does not answer
- * counts as the file it had last time; if that is unknown this throws, because it could be this file and
- * opening the plugin again would cut its command.
- */
-export async function findChannel(fileKey: string): Promise<string | null> {
+interface FoundPlugin {
+  channel: string;
+  answered: boolean;
+  fileKey?: string;
+  startedAt?: string;
+}
+
+/** Every connected plugin. One that is busy or does not answer counts as in the file it had last time. */
+async function connectedPlugins(): Promise<FoundPlugin[]> {
   const status = await relayStatus();
   const busy = new Set(status.queue.channels.filter((q) => q.isProcessing || q.queueDepth > 0).map((q) => q.channel));
   const plugins = status.channels.filter((c) => c.plugins > 0).map((c) => c.channel);
-  const found = await Promise.all(plugins.map(async (channel) => {
+  return Promise.all(plugins.map(async (channel) => {
     const info = busy.has(channel) ? null : await pingChannel(channel);
-    if (info) rememberFile(channel, info);
-    return { channel, answered: info !== null, fileKey: info ? info.fileKey : getRememberedFile(channel)?.fileKey };
+    if (!info) return { channel, answered: false, fileKey: getRememberedFile(channel)?.fileKey };
+    rememberFile(channel, info);
+    return { channel, answered: true, fileKey: info.fileKey, startedAt: info.startedAt };
   }));
+}
+
+/**
+ * The channel whose plugin says it is in this file, or null. Throws if a plugin that does not answer could be in it:
+ * opening the plugin again would cut its command.
+ */
+export async function findChannel(fileKey: string): Promise<string | null> {
+  return channelOf(await connectedPlugins(), fileKey);
+}
+
+function channelOf(found: FoundPlugin[], fileKey: string): string | null {
   const match = found.find((f) => f.fileKey === fileKey && f.answered) || found.find((f) => f.fileKey === fileKey);
   if (match) return match.channel;
   const unknown = found.filter((f) => !f.answered && !f.fileKey);
@@ -89,12 +107,22 @@ export async function findChannel(fileKey: string): Promise<string | null> {
   return null;
 }
 
+/** The plugin that (re)started somewhere else since `before`: the click landed in its file. */
+function startedElsewhere(before: FoundPlugin[], now: FoundPlugin[]): FoundPlugin | undefined {
+  return now.find((plugin) => {
+    if (!plugin.answered) return false;
+    const old = before.find((b) => b.channel === plugin.channel);
+    return !old || (old.answered && old.startedAt !== plugin.startedAt);
+  });
+}
+
 /** The channel of the plugin in this file, opening the plugin first if it is not running. */
 export function ensurePluginInFile(fileKey: string): Promise<string> {
   return withLaunchLock(async () => {
     let problem = "";
-    const before = await findChannel(fileKey);
-    if (before) return before;
+    const before = await connectedPlugins();
+    const running = channelOf(before, fileKey);
+    if (running) return running;
     for (let attempt = 0; attempt < LAUNCH_ATTEMPTS; attempt++) {
       try {
         await openPlugin(fileKey);
@@ -102,11 +130,16 @@ export function ensurePluginInFile(fileKey: string): Promise<string> {
       } catch (e) {
         if (e instanceof ScreenLockedError || !autolaunchEnabled()) throw e;
         problem = e instanceof Error ? e.message : String(e); // the tab may still be loading
+        await sleep(2000);
+        continue;
       }
       for (let i = 0; i < ANSWER_TRIES; i++) {
         await sleep(1000);
-        const channel = await findChannel(fileKey).catch(() => null); // it may still be starting
-        if (channel) return channel;
+        const now = await connectedPlugins().catch(() => []);
+        const started = now.find((plugin) => plugin.answered && plugin.fileKey === fileKey);
+        if (started) return started.channel;
+        const other = startedElsewhere(before, now);
+        if (other) throw new Error(`the plugin started in file ${other.fileKey || "without a key"} (channel ${other.channel}) instead; it was not tried again`);
       }
     }
     throw new Error(problem);
@@ -122,7 +155,7 @@ export function openWhenUnlocked(fileKey: string): void {
   const until = Date.now() + UNLOCK_WAIT_MS;
   (async () => {
     while (Date.now() < until) {
-      await new Promise<void>((r) => setTimeout(r, UNLOCK_POLL_MS).unref());
+      await sleep(UNLOCK_POLL_MS);
       if (await screenLocked().catch(() => true)) continue;
       try {
         logger.info(`Screen unlocked: file ${fileKey} is on channel ${await ensurePluginInFile(fileKey)}`);

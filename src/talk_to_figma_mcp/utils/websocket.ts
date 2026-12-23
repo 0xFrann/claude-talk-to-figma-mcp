@@ -217,6 +217,7 @@ export async function joinChannel(channelName: string, fileKey?: string): Promis
 
     try {
       const file = ((await sendCommandToFigma("ping", {}, 12000)) || {}) as FileInfo;
+      if (currentChannel !== channelName) throw new Error("this session joined another channel meanwhile");
       if (fileKey && file.fileKey !== fileKey) {
         throw new Error(`the plugin there is in file ${file.fileKey || "without a key"}, not ${fileKey}`);
       }
@@ -226,7 +227,7 @@ export async function joinChannel(channelName: string, fileKey?: string): Promis
       logger.info(`Joined channel: ${channelName}`);
       return file;
     } catch (verificationError) {
-      leaveChannel();
+      if (currentChannel === channelName) leaveChannel();
       const errorMsg = verificationError instanceof Error
         ? verificationError.message
         : String(verificationError);
@@ -250,7 +251,7 @@ export function leaveChannel(): void {
 function rejoinChannel(channelName: string): void {
   sendRaw("join", { channel: channelName }, 10000)
     .then(() => {
-      if (!currentChannel) currentChannel = channelName;
+      if (!currentChannel && lastJoinedChannel === channelName) currentChannel = channelName;
       logger.info(`Rejoined channel ${channelName} after reconnecting`);
     })
     .catch((error) => {
@@ -279,32 +280,40 @@ export async function sendCommandToFigma(
   params: unknown = {},
   timeoutMs: number = 300000
 ): Promise<unknown> {
-  try {
+  // The file this command is for. The session may join another one while the plugin is being opened.
+  const channel = currentChannel;
+  const fileKey = joinedFileKey;
+  const send = async () => {
     const result = await sendRaw(command, params, timeoutMs);
-    if (command === "ping" && currentChannel) rememberFile(currentChannel, result);
+    if (command === "ping" && channel) rememberFile(channel, result);
     return result;
+  };
+  try {
+    return await send();
   } catch (error) {
-    if (command === "join" || !currentChannel || !isPluginMissingError(error) || !autolaunchEnabled()) {
+    if (command === "join" || !channel || !isPluginMissingError(error) || !autolaunchEnabled()) {
       throw error;
     }
-    await ensurePlugin(currentChannel, error as Error);
-    const result = await sendRaw(command, params, timeoutMs);
-    if (command === "ping") rememberFile(currentChannel, result);
-    return result;
+    await ensurePlugin(channel, fileKey, error as Error);
+    if (currentChannel !== channel || joinedFileKey !== fileKey) {
+      throw new Error(`${command} was not run: this session moved from channel "${channel}" to another one while its plugin was being opened`);
+    }
+    return send();
   }
 }
 
-// One relaunch at a time; concurrent commands wait on the same attempt.
-let pluginLaunch: Promise<void> | null = null;
+// Concurrent commands for a channel wait on the same attempt.
+const pluginLaunches = new Map<string, Promise<void>>();
 
 /**
  * The plugin isn't on the channel (e.g. Figma restarted overnight): open it in the channel's file.
  * With the screen locked that can't be done, so it is left to happen on the unlock.
  */
-function ensurePlugin(channel: string, original: Error): Promise<void> {
-  if (!pluginLaunch) {
-    pluginLaunch = (async () => {
-      const fileKey = joinedFileKey || getRememberedFile(channel)?.fileKey;
+function ensurePlugin(channel: string, joinedKey: string | null, original: Error): Promise<void> {
+  let launch = pluginLaunches.get(channel);
+  if (!launch) {
+    launch = (async () => {
+      const fileKey = joinedKey || getRememberedFile(channel)?.fileKey;
       if (!fileKey) {
         throw new Error(`${original.message}. No Figma file is known for channel "${channel}": use connect_file with the file's link.`);
       }
@@ -314,7 +323,7 @@ function ensurePlugin(channel: string, original: Error): Promise<void> {
       } catch (e) {
         if (e instanceof ScreenLockedError) {
           openWhenUnlocked(fileKey);
-          throw new Error(`${original.message}, and ${e.message}. It will open by itself when the screen is unlocked; try again then.`);
+          throw new Error(`${original.message}, and ${e.message}. Try again when the screen is unlocked.`);
         }
         throw new Error(
           `${original.message}. Tried to open the Figma plugin in file ${fileKey} but failed: ` +
@@ -326,10 +335,11 @@ function ensurePlugin(channel: string, original: Error): Promise<void> {
       }
       logger.info(`Plugin autolaunch: plugin is back on channel ${channel}`);
     })().finally(() => {
-      pluginLaunch = null;
+      pluginLaunches.delete(channel);
     });
+    pluginLaunches.set(channel, launch);
   }
-  return pluginLaunch;
+  return launch;
 }
 
 function sendRaw(

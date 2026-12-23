@@ -21,7 +21,7 @@ const publish = (code: string) => {
 };
 const useKeeper = (code: string) => fs.writeFileSync(path.join(dir, "dist/talk_to_figma_mcp/server.js"), code);
 const open = async (...args: string[]) => {
-  const session = new McpSession(path.join(dir, "dist/talk_to_figma_mcp/server.js"), { args });
+  const session = new McpSession(path.join(dir, "dist/talk_to_figma_mcp/server.js"), { args, env: { ...process.env, HOME: dir } });
   sessions.push(session);
   await session.start();
   return session;
@@ -274,11 +274,13 @@ describe("two sessions with the real server and relay", () => {
     const s = await open(`--port=${f.port}`);
     await until("joining", async () => (await s.call("join_channel", { channel: "red" })).startsWith("Successfully"));
     publish(bundle("server.ts").replace("Join a specific channel", "Version two: join a specific channel"));
-    await s.swapped();
+    // The keeper tells the client first and saves its state after: until then serverPid is the old server's.
+    await until("the state of v2", () => state(s).id === "v2");
     process.kill(state(s).serverPid, "SIGKILL");
     await s.swapped(2);
     void s.call("get_selection");
     await until("the command on red", () => plugin.held.length === 1);
+    await until("the state of v1", () => state(s).id === "v1");
     expect(state(s)).toMatchObject({ id: "v1", channel: "red", note: "went back from sha-v2: it stopped (SIGKILL)" });
   });
 

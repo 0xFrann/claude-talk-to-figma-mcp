@@ -7,7 +7,8 @@ async function main() {
   const target = process.argv[2];
   if (!target) throw new Error("Say which file: a channel, a Figma link or a fileKey");
   const fileKey = getRememberedFile(target)?.fileKey || parseFileKey(target);
-  return withLaunchLock(() => openPlugin(fileKey));
+  // figma-restart.mjs gives this 90 s: leave room for opening the file after the wait.
+  return withLaunchLock(() => openPlugin(fileKey), 30_000);
 }
 
 main()

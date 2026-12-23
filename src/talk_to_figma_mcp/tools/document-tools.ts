@@ -463,7 +463,7 @@ export function registerDocumentTools(server: McpServer): void {
 
   server.tool(
     "connect_file",
-    "Connect to a Figma file from its link or fileKey, also one never used before; no channel needed. Finds the plugin already running in that file, or opens the file and starts the plugin (macOS), checks that the plugin's fileKey is the one asked for and joins its channel. Returns channel, fileKey and fileName. From then on every command is refused with WRONG_FILE if the plugin is in another file. With the Mac's screen locked it connects only to a file whose plugin is already running; otherwise it answers NOT CONNECTED, opens the plugin by itself when the screen is unlocked, and you call it again.",
+    "Connect to a Figma file from its link or fileKey, also one never used before; no channel needed. Finds the plugin already running in that file, or opens the file and starts the plugin (macOS), checks that the plugin's fileKey is the one asked for and joins its channel. Returns channel, fileKey and fileName. From then on every command is refused with WRONG_FILE if the plugin is in another file. With the Mac's screen locked it connects only to a file whose plugin is already running; otherwise it answers NOT CONNECTED: call it again when the screen is unlocked (this session also tries to open the plugin by itself then).",
     {
       file: z.string().describe("Link to the Figma file (https://www.figma.com/design/<fileKey>/...) or its fileKey"),
     },
@@ -484,7 +484,7 @@ export function registerDocumentTools(server: McpServer): void {
             isError: true,
             content: [{
               type: "text",
-              text: `NOT CONNECTED to ${fileKey}: ${error.message}. While this session stays open, the plugin opens in that file by itself when the screen is unlocked; call connect_file again then.`,
+              text: `NOT CONNECTED to ${fileKey}: ${error.message}. Call connect_file again when the screen is unlocked; until this server is closed or updated, it also opens the plugin in that file by itself then.`,
             }],
           };
         }
