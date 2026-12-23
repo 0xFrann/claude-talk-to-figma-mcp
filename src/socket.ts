@@ -1,20 +1,65 @@
 import { Server, ServerWebSocket } from "bun";
+import { fstatSync, ftruncateSync, writeSync } from "node:fs";
+import { format } from "node:util";
 
-// Enhanced logging system
-const logger = {
-  info: (message: string, ...args: any[]) => {
-    console.log(`[INFO] ${message}`, ...args);
-  },
-  debug: (message: string, ...args: any[]) => {
-    console.log(`[DEBUG] ${message}`, ...args);
-  },
-  warn: (message: string, ...args: any[]) => {
-    console.warn(`[WARN] ${message}`, ...args);
-  },
-  error: (message: string, ...args: any[]) => {
-    console.error(`[ERROR] ${message}`, ...args);
+const LOG_MAX_BYTES = 10 * 1024 * 1024;
+const LOG_KEEP_BYTES = 1024 * 1024;
+const LOG_LINE_MAX_CHARS = 2000;
+
+const logIsFile = (() => {
+  try { return fstatSync(1).isFile(); } catch { return false; }
+})();
+let logStart = 0;
+let olderLines = "";
+let recentLines = "";
+
+// WHY: the limit lives here because each launcher (autostart, figma-restart, client scripts) opens its own file
+// and hands over only the descriptor. It is write-only, so the lines to keep come from memory.
+function appendToLogFile(line: string): void {
+  if (fstatSync(1).size - logStart + Buffer.byteLength(line) > LOG_MAX_BYTES) {
+    ftruncateSync(1, 0);
+    const kept = `${new Date().toISOString()} [INFO] Log reached ${LOG_MAX_BYTES} bytes: older lines dropped\n${olderLines}${recentLines}`;
+    writeSync(1, kept);
+    // EXTERNAL: a file opened with ">" keeps its write offset, so its size does not go back to 0 (the gap uses no disk).
+    logStart = fstatSync(1).size - Buffer.byteLength(kept);
   }
+  writeSync(1, line);
+  recentLines += line;
+  if (recentLines.length > LOG_KEEP_BYTES) {
+    olderLines = recentLines;
+    recentLines = "";
+  }
+}
+
+function log(level: string, print: (line: string) => void, message: string, args: any[]): void {
+  let text = args.length ? format(message, ...args) : message;
+  if (text.length > LOG_LINE_MAX_CHARS) text = `${text.slice(0, LOG_LINE_MAX_CHARS)}… (${text.length} characters)`;
+  const line = `${new Date().toISOString()} [${level}] ${text}`;
+  if (!logIsFile) return print(line);
+  // INVARIANT: a log that cannot be written (disk full) never stops the relay.
+  try { appendToLogFile(`${line}\n`); } catch {}
+}
+
+const logger = {
+  info: (message: string, ...args: any[]) => log("INFO", console.log, message, args),
+  debug: (message: string, ...args: any[]) => log("DEBUG", console.log, message, args),
+  warn: (message: string, ...args: any[]) => log("WARN", console.warn, message, args),
+  error: (message: string, ...args: any[]) => log("ERROR", console.error, message, args),
 };
+
+const brief = (value: unknown) => String(value ?? "-").slice(0, 80).replace(/\s+/g, " ");
+
+// INVARIANT: names and sizes only, never the content of a message.
+function describeMessage(data: any): string {
+  const message = data?.message;
+  let kind = brief(data?.type);
+  if (data?.type === "progress_update") {
+    kind = `progress ${brief(message?.data?.status)} ${brief(message?.data?.progress ?? 0)}%`;
+  } else if (message?.result !== undefined) kind = "result";
+  else if (message?.error !== undefined) kind = "error";
+  else if (message?.command) kind = `command ${brief(message.command)}`;
+  return `channel ${brief(data?.channel)}, id ${brief(message?.id ?? data?.id)}, ${kind}`;
+}
 
 // Store clients by channel
 const channels = new Map<string, Set<ServerWebSocket<any>>>();
@@ -613,8 +658,8 @@ const server = Bun.serve({
         stats.messagesReceived++;
         const clientId = ws.data?.clientId || "unknown";
 
-        logger.debug(`Received message from client ${clientId}:`, typeof message === 'string' ? message : '<binary>');
         const data = JSON.parse(message as string);
+        logger.debug(`Message from ${clientId}: ${describeMessage(data)}, ${Buffer.byteLength(message)} bytes`);
 
         // ─── Join ──────────────────────────────────────────────────────
         if (data.type === "join") {
@@ -809,8 +854,6 @@ const server = Bun.serve({
             return;
           }
 
-          logger.debug(`Progress update for command ${data.id} in channel ${channelName}: ${data.message?.data?.status || 'unknown'} - ${data.message?.data?.progress || 0}%`);
-
           // Route progress update to the requesting agent (unicast) if tracked
           const requestId = data.id;
           if (requestId && channelQueues.get(channelName)?.currentRequestId === requestId && !agentClients.has(ws)) {
@@ -844,7 +887,8 @@ const server = Bun.serve({
 
       } catch (err) {
         stats.errors++;
-        logger.error("Error handling message:", err);
+        // WHY: a JSON parse error quotes the text it could not read.
+        logger.error(`Error handling message from ${ws.data?.clientId} (${Buffer.byteLength(message)} bytes):`, err instanceof SyntaxError ? "not valid JSON" : err);
         try {
           ws.send(JSON.stringify({
             type: "error",
@@ -933,7 +977,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
 
 // Print server stats every 5 minutes
 setInterval(() => {
-  logger.info("Server stats:", {
+  logger.info(`Server stats: ${JSON.stringify({
     channels: channels.size,
     ...stats,
     queueState: Array.from(channelQueues.entries()).map(([name, state]) => ({
@@ -941,5 +985,5 @@ setInterval(() => {
       depth: state.queue.length,
       processing: state.isProcessing,
     })),
-  });
+  })}`);
 }, 5 * 60 * 1000);

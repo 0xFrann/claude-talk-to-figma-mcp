@@ -22,6 +22,13 @@ The script refuses on its own (exit 2, nothing changed) until it has seen the re
 
 The **live checkout** is the one in the MCP config (path in [ops.md](ops.md)). Changes reach agents only once they are merged to `main` and deployed there (`figma-restart.mjs deploy`). Building in a worktree changes nothing for other sessions.
 
+### The relay log
+
+Whoever starts the relay chooses the file: `claude-talk-to-figma-socket.log` in the system temp folder for the MCP server's autostart and `figma-restart.mjs`, another name for a client's own script. `lsof -a -p <relay pid> -d 1` says which one is in use.
+
+- One line per message, with its time: client, channel, id, command or `result`/`error`, and size. Never the content. Connections, joins and closes (code and reason) are there too, which is what a disconnection needs.
+- **At most 10 MB**, kept by the relay itself while it runs (`LOG_MAX_BYTES` in `src/socket.ts`), whichever file it was given. At the limit it empties the file and writes back its last 1 to 2 MB of lines. Those come from its memory, so lines of an earlier relay in the same file are lost then, and a file that is already over the limit is emptied when the relay starts. Copy it first if you need it.
+
 ## What each change needs
 
 | You changed | What has to restart | Who is affected | How |
