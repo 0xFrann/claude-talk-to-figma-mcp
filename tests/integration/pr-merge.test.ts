@@ -116,10 +116,45 @@ describe("pr-merge", () => {
     expect(merge({ comments: [notOk(REVIEWER, OLD), notOk(), ok()] }).code).toBe(0);
   });
 
+  const okProtected = (session = REVIEWER, sha = HEAD) =>
+    note(`Review OK ${sha}\nRead the diff and the protected files.\nProtected-Paths: checked\nReviewed-By-Session: ${session}`);
+
   it.each([
     "src/socket.ts", "src/claude_mcp_plugin/ui.html", "src/talk_to_figma_mcp/utils/websocket.ts",
-    "src/talk_to_figma_mcp/utils/socket-autostart.ts", "package.json", "scripts/check-plugin.mjs", ".github/workflows/test.yml",
-  ])("refuses a change to %s", (file) => refuses({ files: [{ now: file, before: null }] }, /paths that need Franco/));
+    "src/talk_to_figma_mcp/utils/socket-autostart.ts", "src/talk_to_figma_mcp/session-keeper.ts", "src/talk_to_figma_mcp/utils/keeper-link.ts", "package.json", "scripts/check-plugin.mjs", ".github/workflows/test.yml",
+  ])("merges a change to %s with another session's review that says Protected-Paths: checked, without Franco", (file) => {
+    const files = [{ now: file, before: null }];
+    refuses({ files }, /touches protected paths.*"Protected-Paths: checked"/);
+    const r = merge({ files, comments: [okProtected()] });
+    expect(r.code).toBe(0);
+    const body = r.merged![r.merged!.indexOf("--body") + 1];
+    expect(body).toContain(`Reviewed-By-Session: ${REVIEWER}\nMerged-By-Session: ${AUTHOR}`);
+    expect(body).toContain(`Protected-Paths: ${file}`);
+    expect(body).not.toContain("Franco-OK");
+  });
+
+  it("only takes Protected-Paths: checked from another session's OK on the head", () => {
+    const files = [{ now: "src/socket.ts", before: null }];
+    refuses({ files, comments: [okProtected(AUTHOR)] }, /author's own session/);
+    refuses({ files, comments: [okProtected(AUTHOR), ok()] }, /"Protected-Paths: checked"/);
+    refuses({ files, comments: [okProtected(REVIEWER, OLD), ok()] }, /"Protected-Paths: checked"/);
+    refuses({ files, comments: [ok(), note(`Protected-Paths: checked\nReviewed-By-Session: ${REVIEWER}`)] }, /"Protected-Paths: checked"/);
+    refuses({ files, comments: [okProtected(), notOk()] }, /says NOT OK/);
+    refuses({ files, comments: [okProtected(), notOk(`orca_session_id:${uuid("3")}`)] }, /says NOT OK/);
+  });
+
+  it("records the reviewer that checked the protected paths when several sessions said OK", () => {
+    const third = `orca_session_id:${uuid("3")}`;
+    const r = merge({ files: [{ now: "scripts/pr-merge.mjs", before: null }], comments: [ok(), okProtected(third)] });
+    expect(r.code).toBe(0);
+    expect(r.merged!.join("\n")).toContain(`Reviewed-By-Session: ${third}`);
+  });
+
+  it("does not ask for Protected-Paths when no protected path changed", () => {
+    const r = merge({ files: [{ now: "src/claude_mcp_plugin/code.js", before: null }] });
+    expect(r.code).toBe(0);
+    expect(r.merged!.join("\n")).not.toContain("Protected-Paths");
+  });
 
   it("sees a protected file that was renamed, and refuses an incomplete file list", () => {
     refuses({ files: [{ now: "src/relay.ts", before: "src/socket.ts" }] }, /src\/socket\.ts/);
@@ -130,11 +165,11 @@ describe("pr-merge", () => {
     refuses({ compare: [{ behind: 13 }] }, /13 commit\(s\) behind main/);
   });
 
-  it("ties franco-ok to one commit and to the owner's account", () => {
+  it("still takes Franco's franco-ok on the head in place of Protected-Paths: checked, tied to one commit and the owner's account", () => {
     const files = [{ now: "src/socket.ts", before: null }];
-    refuses({ files, comments: [ok(), note(`franco-ok ${OLD}`)] }, /paths that need Franco/);
-    refuses({ files, comments: [ok(), note(`franco-ok ${HEAD}`, "stranger")] }, /paths that need Franco/);
-    refuses({ files, pr: { labels: [{ name: "franco-ok" }] } }, /paths that need Franco/);
+    refuses({ files, comments: [ok(), note(`franco-ok ${OLD}`)] }, /"Protected-Paths: checked"/);
+    refuses({ files, comments: [ok(), note(`franco-ok ${HEAD}`, "stranger")] }, /"Protected-Paths: checked"/);
+    refuses({ files, pr: { labels: [{ name: "franco-ok" }] } }, /"Protected-Paths: checked"/);
     const r = merge({ files, comments: [ok(), note(`franco-ok ${HEAD}`)] });
     expect(r.code).toBe(0);
     expect(r.merged!.join("\n")).toMatch(/Franco-OK: https:\/\/x\/c\//);
@@ -150,7 +185,7 @@ describe("pr-merge", () => {
     ["before text on the next line", `franco-ok ${HEAD}\nNot yet.`],
     ["with a short sha", `franco-ok ${HEAD.slice(0, 12)}`],
   ])("does not take a franco-ok %s as Franco's permission", (_name, body) => {
-    refuses({ files: [{ now: "src/socket.ts", before: null }], comments: [ok(), note(body)] }, /paths that need Franco/);
+    refuses({ files: [{ now: "src/socket.ts", before: null }], comments: [ok(), note(body)] }, /"Protected-Paths: checked"/);
   });
 
   it("ignores spaces and line breaks around franco-ok", () => {

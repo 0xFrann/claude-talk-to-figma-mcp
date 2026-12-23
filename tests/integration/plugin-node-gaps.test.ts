@@ -106,3 +106,133 @@ describe("plugin: node gaps", () => {
     expect([node.layoutMode, node.gridRowCount, node.gridColumnCount]).toEqual(["GRID", 2, 3]);
   });
 });
+
+describe("plugin: text sizing on an existing text node", () => {
+  it("sets textAutoResize and reads it back, without other params", async () => {
+    const h = createHarness();
+    const node = textNode(h);
+    node.textAutoResize = "WIDTH_AND_HEIGHT";
+    const result = await h.run("set_text_properties", { nodeId: "1:1", textAutoResize: "HEIGHT" });
+    expect(node.textAutoResize).toBe("HEIGHT");
+    expect(result.textAutoResize).toBe("HEIGHT");
+    expect(result.applied.textAutoResize).toBe("HEIGHT");
+  });
+
+  it("rejects an unknown value and an empty call", async () => {
+    const h = createHarness();
+    textNode(h);
+    await expect(h.run("set_text_properties", { nodeId: "1:1", textAutoResize: "FILL" })).rejects.toThrow(/Invalid textAutoResize/);
+    await expect(h.run("set_text_properties", { nodeId: "1:1" })).rejects.toThrow(/Nothing to set: pass textAutoResize/);
+  });
+});
+
+describe("plugin: delete_node answers what happened", () => {
+  it("succeeds when looking the removed node up throws", async () => {
+    const h = createHarness();
+    h.mk("1:1", "FRAME", { name: "Gone" });
+    const lookup = h.figma.getNodeByIdAsync;
+    let removed = false;
+    h.figma.getNodeByIdAsync = async (id: string) => {
+      if (removed) throw new Error("The node with id " + id + " does not exist");
+      return lookup(id);
+    };
+    h.registry.get("1:1")!.remove = function () { removed = true; };
+    const result = await h.run("delete_node", { nodeId: "1:1" });
+    expect(result).toMatchObject({ id: "1:1", name: "Gone", applied: { deleted: true } });
+  });
+
+  it("succeeds when the removed node is still returned and throws on read", async () => {
+    const h = createHarness();
+    const node = h.mk("1:1", "FRAME", { name: "Gone" });
+    node.remove = function () {
+      Object.defineProperty(node, "removed", { get() { throw new Error(""); } });
+    };
+    const result = await h.run("delete_node", { nodeId: "1:1" });
+    expect(result.applied.deleted).toBe(true);
+  });
+});
+
+describe("plugin: set_instance_variant with a variant and other properties", () => {
+  function nestedInstance(h: ReturnType<typeof createHarness>) {
+    const props: Record<string, any> = {
+      state: { type: "VARIANT", value: "idle" },
+      "label#1:0": { type: "TEXT", value: "a" },
+      "number#1:1": { type: "TEXT", value: "1" },
+    };
+    const calls: Record<string, unknown>[] = [];
+    const node = h.mk("I1:2;3:4", "INSTANCE", {
+      componentProperties: props,
+      setProperties(values: Record<string, unknown>) {
+        calls.push(values);
+        const keys = Object.keys(values);
+        // like Figma: the swap renames the text property ids, and ids that no longer exist fail
+        const unknown = keys.filter((k) => !(k in props));
+        if (unknown.length) throw new Error("Could not find property " + unknown[0]);
+        if ("state" in values && keys.length > 1) throw new Error("variant swap mixed with other properties");
+        keys.forEach((k) => { props[k].value = values[k]; });
+        if ("state" in values) {
+          props["label#9:0"] = props["label#1:0"];
+          props["number#9:1"] = props["number#1:1"];
+          delete props["label#1:0"];
+          delete props["number#1:1"];
+        }
+      },
+    });
+    return { node, calls };
+  }
+
+  it("applies the variant first, reads the instance again, then the texts", async () => {
+    const h = createHarness();
+    const { calls } = nestedInstance(h);
+    const result = await h.run("set_instance_variant", {
+      nodeId: "I1:2;3:4",
+      properties: { state: "done", label: "Paso", number: "2" },
+    });
+    expect(calls).toEqual([{ state: "done" }, { "label#9:0": "Paso", "number#9:1": "2" }]);
+    expect(result.properties["label#9:0"].value).toBe("Paso");
+    expect(result.applied).toMatchObject({ state: "done", label: "Paso", number: "2" });
+  });
+
+  it("falls back to the base name when a full id from before the swap is passed", async () => {
+    const h = createHarness();
+    const { calls } = nestedInstance(h);
+    await h.run("set_instance_variant", { nodeId: "I1:2;3:4", properties: { state: "done", "label#1:0": "Paso" } });
+    expect(calls[1]).toEqual({ "label#9:0": "Paso" });
+  });
+});
+
+describe("plugin: node lookups always answer", () => {
+  it("answers not found at once for an id the plugin deleted, without asking Figma again", async () => {
+    const h = createHarness();
+    const parent = h.mk("1:1", "FRAME");
+    const child = h.mk("1:2", "RECTANGLE");
+    parent.appendChild(child);
+    await h.run("delete_node", { nodeId: "1:1" });
+    const lookup = jest.fn(async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); });
+    h.figma.getNodeByIdAsync = lookup;
+    await expect(h.run("get_node_info", { nodeId: "1:1" })).rejects.toThrow(/Node not found with ID: 1:1/);
+    await expect(h.run("get_node_info", { nodeId: "1:2" })).rejects.toThrow(/Node not found with ID: 1:2/);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("does not remember an id when the removal fails", async () => {
+    const h = createHarness();
+    const node = h.mk("1:1", "FRAME");
+    node.remove = () => { throw new Error("locked"); };
+    await expect(h.run("delete_node", { nodeId: "1:1" })).rejects.toThrow("locked");
+    const message = await h.run("get_node_info", { nodeId: "1:1" }).then(() => "", (e: Error) => e.message);
+    expect(message).not.toMatch(/Node not found/);
+  });
+
+  it("explains Figma's connection error for an id it cannot load", async () => {
+    const h = createHarness();
+    h.figma.getNodeByIdAsync = async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); };
+    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/could not be loaded.*connection to Figma is fine/);
+  });
+
+  it("gives up with a clear error when a lookup never finishes", async () => {
+    const h = createHarness({ setTimeout: ((fn: () => void) => globalThis.setTimeout(fn, 0)) as any });
+    h.figma.getNodeByIdAsync = () => new Promise(() => {});
+    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/Figma did not load node I1:2;3:4/);
+  });
+});

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const USAGE = `figma-restart: load a change into the running relay, plugin or live checkout without cutting off other agents.
 
   node scripts/figma-restart.mjs status    who is connected and whether anything is in flight
+  node scripts/figma-restart.mjs sessions  which version of the MCP server each open session runs (reads only)
   node scripts/figma-restart.mjs relay     build, restart the relay, check the plugin answers
   node scripts/figma-restart.mjs plugin    build, reopen the Figma plugin, check it answers
   node scripts/figma-restart.mjs all       relay and plugin
@@ -25,14 +26,18 @@ Options:
   --retry <tag>    deploy again a commit that was rolled back, when the cause was not the commit
                    (repeat it for each rollback that deploy lists)
   --ping-timeout <s>  seconds a plugin has to answer after a restart (default 45)
+  --reload-wait <s>   seconds to wait for a plugin to reload by itself after code.js changed (default 15)
+  --rollback-wait <s> seconds a rollback waits for an agent's command before it postpones itself (default 60)
+  --drop-unverified <channel>  stop checking a plugin left unchecked by a failed rollback, because its file was closed on purpose
+                   (repeat it for each channel; it goes in the output and in the tag)
   --no-build       skip bun run build (relay, plugin, all)
   --no-record      do not tag the deploy or restart
   --here           allow moving the relay to --repo when it runs from another checkout
-  --force          restart even with commands in flight (only with Franco's go)
+  --force          restart even with commands in flight (only with Franco's go: it cuts other agents' commands)
   --dry-run        say what would happen, change nothing
   --port <n>       relay port (default FIGMA_SOCKET_PORT or 3055)
 
-Exit codes: 0 done, 2 refused or deferred (nothing changed), 1 failed. See docs/restarting.md and docs/ops.md.`;
+Exit codes: 0 done, 2 refused (usually nothing was restarted; the output says if plugins were reloaded and put back), 1 failed (a rollback, or one postponed: the output says which). See docs/restarting.md and docs/ops.md.`;
 
 const WebSocketClient = globalThis.WebSocket ?? (await import("ws")).default;
 const SCRIPT_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,7 +46,7 @@ const LOCK = path.join(STATE_DIR, "restart.lock");
 const LOG = path.join(os.tmpdir(), "claude-talk-to-figma-socket.log");
 
 const argv = process.argv.slice(2);
-const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout"];
+const VALUE_OPTS = ["--wait", "--idle", "--channel", "--port", "--repo", "--ref", "--retry", "--ping-timeout", "--reload-wait", "--rollback-wait", "--drop-unverified"];
 const flag = (name) => argv.includes(`--${name}`);
 const opt = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
@@ -49,7 +54,7 @@ const opt = (name, fallback) => {
 };
 const positional = argv.filter((a, i) => !a.startsWith("--") && !VALUE_OPTS.includes(argv[i - 1]));
 const target = positional[0] || "status";
-const TARGETS = ["relay", "plugin", "all", "status", "deploy", "help"];
+const TARGETS = ["relay", "plugin", "all", "status", "sessions", "deploy", "help"];
 if (flag("help") || target === "help") {
   console.log(USAGE);
   process.exit(0);
@@ -67,7 +72,11 @@ const WAIT_S = Math.max(Number(opt("wait", IDLE_S)), IDLE_S);
 const ONLY_CHANNEL = opt("channel", null);
 const REF = opt("ref", "origin/main");
 const RETRY = argv.filter((_, i) => argv[i - 1] === "--retry");
+const DROP_UNVERIFIED = argv.filter((_, i) => argv[i - 1] === "--drop-unverified");
 const PING_TIMEOUT_S = Number(opt("ping-timeout", 45));
+const RELOAD_WAIT_S = Number(opt("reload-wait", 15));
+const ROLLBACK_WAIT_S = Number(opt("rollback-wait", 60));
+const SESSIONS_WAIT_S = 20;
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const RECORD = !flag("no-record");
@@ -124,6 +133,11 @@ function describe(s) {
 
 const inFlight = (s) => s.pending > 0 || s.queued > 0 || s.processing;
 
+const agentInFlight = (status, s) =>
+  status && status.queue && Array.isArray(status.queue.channels)
+    ? status.queue.channels.some((c) => agentWorkOn(status, c.channel))
+    : inFlight(s);
+
 function listening() {
   return new Promise((resolve) => {
     const socket = net.connect({ host: "127.0.0.1", port: PORT });
@@ -153,7 +167,7 @@ class QuietWatch {
   last = null;
 
   async poll({ ownCommands = 0 } = {}) {
-    const { state, s } = await relayState();
+    const { state, status, s } = await relayState();
     const now = Date.now();
     this.last = s;
     this.down = state === "down";
@@ -165,7 +179,7 @@ class QuietWatch {
     }
     this.agents = s.agents;
     const expected = this.lastSeen === null ? null : this.lastSeen + ownCommands;
-    if (inFlight(s)) {
+    if (agentInFlight(status, s)) {
       this.quietSince = null;
       this.reason = "commands are in flight";
     } else {
@@ -278,7 +292,38 @@ async function restartRelay(proc) {
   throw new Error(`relay did not answer ${STATUS_URL} within 10 s; see ${LOG}`);
 }
 
-function pingPlugin(channel, timeoutMs = 4000) {
+const COMMAND_TIMEOUT_MS = (() => {
+  const value = Number(process.env.FIGMA_SOCKET_COMMAND_TIMEOUT_MS);
+  return Number.isInteger(value) && value >= 90_000 ? value : 120_000;
+})();
+const ownBusy = new Map();
+const mutePlugins = new Set();
+
+function channelLoad(status, channel) {
+  const entry = ((status && status.queue && status.queue.channels) || []).find((c) => c.channel === channel);
+  return entry ? { queued: entry.queueDepth, processing: entry.isProcessing } : { queued: 0, processing: false };
+}
+
+function agentWorkOn(status, channel) {
+  const { queued, processing } = channelLoad(status, channel);
+  const own = ownBusy.get(channel);
+  const ours = processing && own !== undefined && Date.now() < own ? 1 : 0;
+  return queued + (processing ? 1 : 0) - ours > 0;
+}
+
+async function pingPlugin(channel, timeoutMs = 4000) {
+  const before = await getStatus();
+  const idle = !before || (() => {
+    const load = channelLoad(before, channel);
+    return !load.processing && load.queued === 0;
+  })();
+  const out = await sendPing(channel, timeoutMs);
+  if (out.result) ownBusy.delete(channel);
+  else if (idle && out.sent) ownBusy.set(channel, Date.now() + COMMAND_TIMEOUT_MS + 3000);
+  return out;
+}
+
+function sendPing(channel, timeoutMs) {
   return new Promise((resolve) => {
     let ws;
     let sent = 0;
@@ -297,7 +342,7 @@ function pingPlugin(channel, timeoutMs = 4000) {
     }
     ws.onerror = () => done(null);
     ws.onopen = () =>
-      ws.send(JSON.stringify({ id: joinId, type: "join", channel, sessionId: `figma-restart_${process.pid}` }));
+      ws.send(JSON.stringify({ id: joinId, type: "join", channel, sessionId: `figma-restart_${process.pid}_${randomUUID()}` }));
     ws.onmessage = (e) => {
       let m;
       try { m = JSON.parse(e.data).message; } catch { return; }
@@ -312,23 +357,37 @@ function pingPlugin(channel, timeoutMs = 4000) {
   });
 }
 
-async function waitForPlugin(channel, notStartedAt) {
+function startedAfter(startedAt, notBefore) {
+  const time = Date.parse(String(startedAt ?? ""));
+  return Number.isFinite(time) && time >= notBefore;
+}
+
+async function waitForPlugin(channel, notStartedAt, notBefore = null) {
   const until = Date.now() + PING_TIMEOUT_S * 1000;
+  let old = null;
   while (Date.now() < until) {
     const { result } = await pingPlugin(channel);
-    if (result && (!notStartedAt || result.startedAt !== notStartedAt)) return result;
+    if (result) {
+      if (notStartedAt) {
+        if (result.startedAt !== notStartedAt) return { answer: result, old: null };
+      } else if (notBefore === null || startedAfter(result.startedAt, notBefore)) {
+        return { answer: result, old: null };
+      }
+      old = result;
+    }
     await sleep(1000);
   }
-  return null;
+  return { answer: null, old };
 }
 
 function checkMcpStarts() {
   const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
   return new Promise((resolve, reject) => {
+    // WHY: without FIGMA_KEEPER=0 it would start the published version instead of the one just built.
     const child = spawn(process.execPath, [serverJs, "--port=1"], {
       cwd: REPO,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, FIGMA_SOCKET_AUTOSTART: "0", FIGMA_PLUGIN_AUTOLAUNCH: "0" },
+      env: { ...process.env, FIGMA_SOCKET_AUTOSTART: "0", FIGMA_PLUGIN_AUTOLAUNCH: "0", FIGMA_KEEPER: "0" },
     });
     let out = "";
     let err = "";
@@ -373,6 +432,40 @@ function checkMcpStarts() {
   });
 }
 
+function screenState() {
+  const forced = process.env.FIGMA_RESTART_SCREEN_LOCKED;
+  if (forced) {
+    const value = forced.startsWith("file:") ? fs.readFileSync(forced.slice(5), "utf8").trim() : forced;
+    return value === "1" ? "locked" : value === "0" ? "unlocked" : "unknown";
+  }
+  if (process.platform !== "darwin") return "unlocked";
+  try {
+    const out = execFileSync("ioreg", ["-n", "Root", "-d1", "-a"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+    if (/<key>CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(out)) return "locked";
+    return out.includes("<plist") ? "unlocked" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function menuBlocked() {
+  const state = screenState();
+  if (state === "unlocked") return null;
+  return state === "locked"
+    ? "the screen is locked and the Figma menu cannot be used"
+    : "could not read whether the screen is locked (ioreg failed or gave no answer), and the Figma menu needs it unlocked";
+}
+
+async function waitForReload(channel, since) {
+  const until = Date.now() + RELOAD_WAIT_S * 1000;
+  for (;;) {
+    const { result } = await pingPlugin(channel);
+    if (result && startedAfter(result.startedAt, since)) return result;
+    if (Date.now() >= until) return null;
+    await sleep(500);
+  }
+}
+
 function relaunchPlugin(channel) {
   const cli = path.join(REPO, "dist", "talk_to_figma_mcp", "relaunch-plugin.js");
   if (!fs.existsSync(cli)) throw new Error(`${cli} missing; run bun run build`);
@@ -387,16 +480,88 @@ function rememberedChannels() {
   }
 }
 
-function staleMcpServers() {
+const LIVE_DIR = path.join(REPO, ".figma-live");
+const readJson = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+};
+const publishedVersion = () => readJson(path.join(LIVE_DIR, "current.json"));
+
+const SESSIONS_DIR = path.join(LIVE_DIR, "sessions");
+
+function openSessions() {
   const serverJs = path.join(REPO, "dist", "talk_to_figma_mcp", "server.js");
-  let built;
-  try { built = fs.statSync(serverJs).mtimeMs; } catch { return null; }
-  const rows = sh("ps", ["-axo", "pid=,lstart=,command="]).split("\n").filter((l) => l.includes(serverJs));
-  const stale = rows.filter((l) => {
-    const m = l.trim().match(/^(\d+)\s+(\w{3} \w{3}\s+\d+ [\d:]+ \d{4})/);
-    return m && new Date(m[2]).getTime() < built;
+  const current = publishedVersion();
+  const servers = sh("ps", ["-axo", "pid=,command="]).split("\n")
+    .map((l) => l.trim().match(/^(\d+)\s+(.*server\.js.*)$/)).filter(Boolean);
+  const open = servers.flatMap(([, pid, command]) => {
+    const s = readJson(path.join(SESSIONS_DIR, `${pid}.json`));
+    if (s) return [{ ...s, state: s.id === current?.id ? "current" : "behind" }];
+    return command.includes(` ${serverJs}`) ? [{ pid: Number(pid), state: "manual" }] : [];
   });
-  return { total: rows.length, stale: stale.length };
+  const files = fs.existsSync(SESSIONS_DIR) ? fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json")) : [];
+  const ended = files.map((f) => readJson(path.join(SESSIONS_DIR, f))).filter((s) => s?.ended).map((s) => ({ ...s, state: "ended" }));
+  return [...open.filter((s) => !s.ended), ...ended];
+}
+
+function describeSessions(list) {
+  const current = publishedVersion();
+  const count = (state) => list.filter((s) => s.state === state).length;
+  const ended = count("ended");
+  const label = { current: "", behind: " (behind)", ended: " (ENDED: its server failed)" };
+  const rows = list.map((s) => s.state === "manual"
+    ? `  pid ${s.pid}: opened before sessions updated by themselves; it keeps the build it started with until it is restarted`
+    : `  pid ${s.pid}: ${s.sha.slice(0, 12)}${label[s.state]}, channel ${s.channel ?? "none"}, ${s.cwd}${s.session ? `, session ${s.session}` : ""}${s.note ? `. ${s.note}` : ""}`);
+  return [
+    `Published version: ${current ? `${current.sha.slice(0, 12)} (${current.at})` : "none"}.`,
+    `Open sessions: ${list.length - ended}. On it: ${count("current")}, behind: ${count("behind")}, need one restart by hand: ${count("manual")}.${ended ? ` Ended by a failure since the last publish: ${ended}.` : ""}`,
+    ...rows,
+  ].join("\n");
+}
+
+function publishMcp(sha) {
+  const built = fs.readFileSync(path.join(REPO, "dist", "talk_to_figma_mcp", "tools-server.js"));
+  const lock = path.join(REPO, "bun.lock");
+  // WHY: the id is the content, so a deploy that does not change the server does not restart it in every session.
+  const hash = createHash("sha256").update(built);
+  if (fs.existsSync(lock)) hash.update(fs.readFileSync(lock));
+  const id = hash.digest("hex").slice(0, 16);
+  const versions = path.join(LIVE_DIR, "versions");
+  const server = path.join("versions", id, "server.js");
+  fs.mkdirSync(path.join(versions, id), { recursive: true });
+  // WHY: it ignores itself, so the checkout stays clean even on a commit whose .gitignore does not know it.
+  fs.writeFileSync(path.join(LIVE_DIR, ".gitignore"), "*\n");
+  const writeWhole = (file, data) => {
+    fs.writeFileSync(`${file}.tmp`, data);
+    fs.renameSync(`${file}.tmp`, file);
+  };
+  writeWhole(path.join(LIVE_DIR, server), built);
+  const previous = publishedVersion();
+  writeWhole(path.join(LIVE_DIR, "current.json"), `${JSON.stringify({ id, sha, at: new Date().toISOString(), server }, null, 2)}\n`);
+  const open = openSessions().filter((s) => s.state !== "ended");
+  const used = new Set([id, previous?.id, ...open.flatMap((s) => [s.id, s.previous])]);
+  for (const old of fs.readdirSync(versions)) {
+    if (!used.has(old)) fs.rmSync(path.join(versions, old), { recursive: true, force: true });
+  }
+  if (!fs.existsSync(SESSIONS_DIR)) return;
+  for (const file of fs.readdirSync(SESSIONS_DIR)) {
+    if (!open.some((s) => file === `${s.pid}.json`)) fs.rmSync(path.join(SESSIONS_DIR, file), { force: true });
+  }
+}
+
+async function updateSessions(sha) {
+  try {
+    publishMcp(sha);
+  } catch (e) {
+    log(`The deploy is done, but the MCP server was not published to the open sessions: ${e.message}. Run deploy again to publish it.`);
+    return;
+  }
+  const until = Date.now() + SESSIONS_WAIT_S * 1000;
+  let list = openSessions();
+  while (list.some((s) => s.state === "behind") && Date.now() < until) {
+    await sleep(500);
+    list = openSessions();
+  }
+  log(describeSessions(list));
 }
 
 function takeLock() {
@@ -439,6 +604,12 @@ async function ensureQuiet(watch) {
   throw new Refused(`${watch.reason} (waited ${watch.waited} s).${watch.last ? ` ${describe(watch.last)}` : ""} Nothing was restarted; try again later or pass --wait <s>.`);
 }
 
+async function settleQuiet(watch, sent) {
+  if (watch.forced) return;
+  await watch.poll({ ownCommands: sent });
+  if (!watch.quiet) await ensureQuiet(watch);
+}
+
 async function quietBaseline(watch) {
   await ensureQuiet(watch);
   const { status, s } = await relayState();
@@ -456,14 +627,11 @@ async function quietBaseline(watch) {
     answering.push(ch);
     startedAt[ch] = ping.result.startedAt;
   }
-  if (!watch.forced) {
-    await watch.poll({ ownCommands: sent });
-    if (!watch.quiet) await ensureQuiet(watch);
-  }
+  await settleQuiet(watch, sent);
   return { connected, answering, startedAt };
 }
 
-async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart = () => {} }) {
+async function restartPieces({ relay, reopen, expect, startedAt = {}, since = null, onRestart = () => {} }) {
   if (relay) {
     const proc = relayProcess();
     if (!proc && (await listening())) throw new Error(`something listens on port ${PORT} but its process could not be found`);
@@ -471,28 +639,53 @@ async function restartPieces({ relay, reopen, expect, startedAt = {}, onRestart 
     await restartRelay(proc);
   }
   const failed = new Set();
+  const reasons = [];
+  const reloaded = new Set();
+  const reopenedAt = {};
+  const fail = (ch, message) => {
+    failed.add(ch);
+    reasons.push(message);
+    log(`Plugin ${ch}: ${message}`);
+  };
+  for (const ch of reopen) onRestart({ plugin: ch });
+  if (since !== null && reopen.length) {
+    const waited = await Promise.all(reopen.map((ch) => waitForReload(ch, since)));
+    reopen.forEach((ch, i) => {
+      if (!waited[i]) return;
+      reloaded.add(ch);
+      log(`Plugin ${ch}: reloaded by itself after the files changed (started ${waited[i].startedAt}); the menu and the screen were not used.`);
+    });
+  }
   for (const ch of reopen) {
-    onRestart({ plugin: ch });
+    if (reloaded.has(ch)) continue;
+    const blocked = menuBlocked();
+    if (blocked) {
+      fail(ch, since !== null ? `did not reload by itself within ${RELOAD_WAIT_S} s after code.js changed, and ${blocked}.` : `${blocked}.`);
+      continue;
+    }
+    reopenedAt[ch] = Date.now();
     try {
       log(`Plugin ${ch}: ${relaunchPlugin(ch)}`);
     } catch (e) {
-      failed.add(ch);
-      log(`Plugin ${ch}: reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
+      fail(ch, `reopen failed: ${(e.stderr || e.message || String(e)).toString().trim()}`);
     }
   }
   for (const ch of expect) {
-    if (failed.has(ch)) continue;
-    const r = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null);
+    if (failed.has(ch) || reloaded.has(ch)) continue;
+    const { answer: r, old } = await waitForPlugin(ch, reopen.includes(ch) ? startedAt[ch] : null, reopen.includes(ch) ? reopenedAt[ch] : null);
     if (r) log(`Plugin ${ch}: answers ping (file "${r.fileName}", started ${r.startedAt ?? "unknown"}).`);
     else {
-      failed.add(ch);
-      log(`Plugin ${ch}: no answer within ${PING_TIMEOUT_S} s.`);
+      mutePlugins.add(ch);
+      fail(ch, old
+        ? `only the copy from before the reopen answered within ${PING_TIMEOUT_S} s (started ${old.startedAt ?? "unknown"}); the new one never showed up.`
+        : `no answer within ${PING_TIMEOUT_S} s.`);
     }
   }
   const checked = [...new Set([...reopen, ...expect])];
   if (!checked.length) log("No plugin was answering before: nothing to check. Agents' first command autolaunches the plugin.");
   const ok = failed.size === 0;
-  return { ok, ping: checked.length ? (ok ? "ok" : "fail") : "skipped" };
+  const answered = checked.filter((ch) => !failed.has(ch));
+  return { ok, answered, ping: checked.length ? (ok ? "ok" : "fail") : "skipped", reason: reasons[0] };
 }
 
 function nextTag(prefix) {
@@ -535,7 +728,11 @@ function readDeployState() {
 
 function writeDeployState(state) {
   const file = deployStatePath();
-  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ ...state, at: new Date().toISOString() }, null, 2)}\n`);
+  const unverified = "unverified" in state ? state.unverified : readDeployState().unverified;
+  const next = { ...state, at: new Date().toISOString() };
+  delete next.unverified;
+  if (unverified && unverified.length) next.unverified = unverified;
+  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(next, null, 2)}\n`);
   fs.renameSync(`${file}.tmp`, file);
 }
 
@@ -553,6 +750,8 @@ async function restartTarget(state, proc) {
   const doPlugin = target === "plugin" || target === "all";
   const built = !flag("no-build");
   if (doRelay) checkRelayOrigin(proc);
+  const blocked = doPlugin && !DRY ? menuBlocked() : null;
+  if (blocked) throw new Refused(`${blocked}. Reopening the plugin needs it. Nothing was changed; unlock the screen and try again.`);
   if (DRY) {
     log(`Dry run. Would: wait for ${IDLE_S} s of quiet; ${built ? "bun run build; check the MCP server starts; " : ""}` +
       `${doRelay ? `restart the relay from ${REPO}/dist/socket.js; ` : ""}` +
@@ -566,14 +765,24 @@ async function restartTarget(state, proc) {
     await checkMcpStarts();
   }
   const before = await quietBaseline(watch);
+  const stored = readDeployState();
+  const droppedNow = (stored.unverified || []).filter((ch) => DROP_UNVERIFIED.includes(ch));
+  const unverifiedNow = (stored.unverified || []).filter((ch) => !droppedNow.includes(ch));
+  if (droppedNow.length) {
+    log(`--drop-unverified: ${droppedNow.join(", ")} removed from the unverified list at the request of ${WHO}; they will not be reopened or checked.`);
+    writeDeployState({ ...stored, unverified: unverifiedNow });
+  }
   const wanted = ONLY_CHANNEL ? [ONLY_CHANNEL] : before.connected.length ? before.connected : rememberedChannels();
-  const reopen = doPlugin ? wanted : [];
+  const reopen = doPlugin ? [...new Set([...wanted, ...unverifiedNow.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL)])] : [];
   const result = await restartPieces({
     relay: doRelay,
     reopen,
     expect: doPlugin ? [...new Set([...reopen, ...before.answering])] : before.answering,
     startedAt: before.startedAt,
   });
+  if (doPlugin && stored.unverified) {
+    writeDeployState({ ...readDeployState(), unverified: unverifiedNow.filter((ch) => !result.answered.includes(ch)) });
+  }
   const head = checkoutOnMain();
   if (!head) {
     log(`Not recorded: ${REPO} is not a clean main on ${REF}.`);
@@ -586,17 +795,21 @@ async function restartTarget(state, proc) {
     agents_at_restart: watch.agents,
     forced: Boolean(watch.forced),
     ping: result.ping,
+    ...(droppedNow.length ? { dropped_unverified: droppedNow.join(", ") } : {}),
   });
   if (target === "all" && built && result.ok) {
     writeDeployState({ deployed: head, pending: null });
     log(`${head.slice(0, 12)} is now the last completed deploy of ${REPO}.`);
+    await updateSessions(head);
   }
   return result.ok ? 0 : 1;
 }
 
 function changedPieces(from, to) {
   const files = git("diff", "--name-only", from, to).split("\n").filter(Boolean);
+  const pluginFiles = files.filter((f) => f.startsWith("src/claude_mcp_plugin/"));
   return {
+    reloadsByItself: pluginFiles.length > 0 && pluginFiles.every((f) => f === "src/claude_mcp_plugin/code.js"),
     relay: files.includes("src/socket.ts"),
     plugin: files.some((f) => f.startsWith("src/claude_mcp_plugin/")),
     mcp: files.some((f) => f.startsWith("src/talk_to_figma_mcp/")),
@@ -632,39 +845,106 @@ function moveTo(sha, install, how) {
   build();
 }
 
-async function settle(seconds) {
-  const until = Date.now() + seconds * 1000;
-  for (;;) {
-    const { state, s } = await relayState();
-    if (state !== "up" || !inFlight(s)) return;
-    if (Date.now() >= until) {
-      log(`Commands were still in flight after ${seconds} s; rolling back anyway.`);
-      return;
-    }
-    await sleep(500);
-  }
+class RollbackWaiting extends Error {}
+
+function movingBackTouchesLivePieces(pending) {
+  return changedPieces(pending.from, pending.to).plugin || pending.restarted.relay;
 }
 
-async function rollback(pending) {
+async function calmBeforeMove(pending) {
+  if (!movingBackTouchesLivePieces(pending)) return;
+  const photo = Object.keys(pending.snapshot || {});
+  const protectedChannels = async () => {
+    const { status, s } = await relayState();
+    if (!status) return [];
+    return photo.filter((ch) => s.pluginChannels.includes(ch) && !mutePlugins.has(ch) && agentWorkOn(status, ch));
+  };
+  let busy = await protectedChannels();
+  if (!busy.length) return;
+  log(`A command from an agent is in flight on ${busy.join(", ")}. Moving the files back reloads the plugin and would cut it; waiting up to ${ROLLBACK_WAIT_S} s for it to finish.`);
+  const until = Date.now() + ROLLBACK_WAIT_S * 1000;
+  while (busy.length && Date.now() < until) {
+    await sleep(500);
+    busy = await protectedChannels();
+  }
+  if (!busy.length) return;
+  pending.deferred = (pending.deferred || 0) + 1;
   pending.step = "rollback";
   writeDeployState({ deployed: pending.from, pending });
-  log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
+  throw new RollbackWaiting(
+    `A command from an agent was still in flight on ${busy.join(", ")} after ${ROLLBACK_WAIT_S} s. Putting ${pending.from.slice(0, 12)} back moves the plugin files and reloads the plugin, which would cut it, so nothing was moved: ` +
+    `${REPO} stays on ${pending.to.slice(0, 12)}. Run deploy again: it finishes this rollback first, before deploying anything.`
+  );
+}
+
+async function putBack(pending) {
+  await calmBeforeMove(pending);
+  const since = Date.now();
   try {
     moveTo(pending.from, pending.install, "back");
   } catch (e) {
     throw new Error(`the rollback to ${pending.from.slice(0, 12)} did not finish: ${(e.stderr || e.message).toString().trim()}. Run deploy again to finish it`);
   }
-  let rollbackPing = "skipped";
-  if (pending.restarted.relay || pending.restarted.plugins.length) {
-    await settle(60);
-    try {
-      const back = await restartPieces({ relay: pending.restarted.relay, reopen: pending.restarted.plugins, expect: pending.expect });
-      rollbackPing = back.ping;
-    } catch (e) {
-      rollbackPing = `error: ${(e.message || String(e)).split("\n")[0]}`;
-    }
-  } else {
+  if (!pending.restarted.relay && !pending.restarted.plugins.length) {
     log("Nothing had been restarted, so nothing is restarted now.");
+    return { ping: "skipped", answered: [] };
+  }
+  try {
+    const back = await restartPieces({
+      relay: pending.restarted.relay,
+      reopen: pending.restarted.plugins,
+      expect: pending.expect,
+      startedAt: pending.mid || {},
+      since: pending.autoReload ? since : null,
+    });
+    return { ping: back.ping, answered: back.answered };
+  } catch (e) {
+    return { ping: `error: ${(e.message || String(e)).split("\n")[0]}`, answered: [] };
+  }
+}
+
+function fileChangeMoment(head, to) {
+  const code = "src/claude_mcp_plugin/code.js";
+  if (git("diff", "--name-only", head, to).split("\n").includes(code)) return Date.now();
+  try {
+    return Math.floor(fs.statSync(path.join(REPO, code)).mtimeMs);
+  } catch {
+    return Date.now();
+  }
+}
+
+async function reloadedPlugins(pending, prior, waitForChange) {
+  const changed = [];
+  const mid = {};
+  for (const ch of Object.keys(pending.snapshot || {})) {
+    const answerBy = Date.now() + Math.min(PING_TIMEOUT_S, 10) * 1000;
+    const changeBy = Date.now() + (waitForChange ? RELOAD_WAIT_S * 1000 : 0);
+    let result = null;
+    for (;;) {
+      ({ result } = await pingPlugin(ch));
+      if (result && result.startedAt !== pending.snapshot[ch]) break;
+      if (result && Date.now() >= changeBy) break;
+      if (!result && Date.now() >= answerBy) break;
+      await sleep(500);
+    }
+    if (result && result.startedAt === pending.snapshot[ch]) continue;
+    changed.push(ch);
+    if (result) mid[ch] = result.startedAt;
+  }
+  pending.mid = mid;
+  pending.restarted.plugins = [...new Set([...prior, ...changed])];
+}
+
+async function rollback(pending) {
+  pending.step = "rollback";
+  writeDeployState({ deployed: pending.from, pending });
+  if (pending.undoOnly) log(`Putting ${pending.from.slice(0, 12)} back.`);
+  else log(`Deploy failed: ${pending.reason}. Rolling back to ${pending.from.slice(0, 12)}.`);
+  const outcome = await putBack(pending);
+  const unverified = pending.restarted.plugins.filter((ch) => !outcome.answered.includes(ch));
+  if (pending.undoOnly) {
+    writeDeployState({ deployed: pending.from, pending: null, unverified });
+    throw new Refused(`${pending.reason.replace("Nothing was restarted; try again", "The deploy was undone; try again")} Plugin(s) ${pending.restarted.plugins.join(", ")} had reloaded with the new code while the deploy waited; they were put back (ping after that: ${outcome.ping}).`);
   }
   record("rollback", pending.to, `rollback of ${pending.to.slice(0, 12)}`, {
     ...pending.fields,
@@ -672,9 +952,11 @@ async function rollback(pending) {
     rollback: true,
     restarted: [pending.restarted.relay && "relay", ...pending.restarted.plugins.map((ch) => `plugin ${ch}`)].filter(Boolean),
     reason: JSON.stringify(pending.reason.split("\n")[0]),
-    rollback_ping: rollbackPing,
+    rollback_ping: outcome.ping,
+    ...(pending.deferred ? { rollback_deferred: pending.deferred } : {}),
+    ...(pending.dropped ? { dropped_unverified: pending.dropped } : {}),
   });
-  writeDeployState({ deployed: pending.from, pending: null });
+  writeDeployState({ deployed: pending.from, pending: null, unverified });
   return 1;
 }
 
@@ -683,19 +965,34 @@ async function deploy(state, proc) {
   if (branch !== "main") throw new Refused(`${REPO} is on "${branch}"; deploy only moves a checkout on main.`);
   if (git("status", "--porcelain")) throw new Refused(`${REPO} has uncommitted changes; commit them through a PR or remove them first.`);
   git("fetch", "-q", "origin", "--tags");
-  const { deployed: from, pending: left } = readDeployState();
+  const stored = readDeployState();
+  const { deployed: from, pending: left } = stored;
+  const dropped = (stored.unverified || []).filter((ch) => DROP_UNVERIFIED.includes(ch));
+  const unverified = (stored.unverified || []).filter((ch) => !dropped.includes(ch));
+  if (dropped.length) {
+    log(`--drop-unverified: ${dropped.join(", ")} removed from the unverified list at the request of ${WHO}; they will not be reopened or checked.`);
+    if (!DRY) writeDeployState({ ...stored, unverified });
+  }
   if (!from) {
     throw new Refused(`${REPO} has no completed deploy to start from. The first time is by hand: bun install, then figma-restart.mjs all (docs/ops.md).`);
   }
   if (left?.step === "rollback") {
-    log(`The rollback of ${left.to.slice(0, 12)} was interrupted; finishing it.`);
+    log(left.deferred
+      ? `A rollback of ${left.to.slice(0, 12)} was postponed; finishing the postponed rollback before deploying anything.`
+      : `The rollback of ${left.to.slice(0, 12)} was interrupted; finishing it.`);
+    if (dropped.length) left.dropped = dropped.join(", ");
     if (DRY) return 0;
     return rollback(left);
   }
   const head = git("rev-parse", "HEAD");
   const to = git("rev-parse", `${REF}^{commit}`);
-  if (from === to && head === to && !left) {
+  if (from === to && head === to && !left && !unverified.length) {
     log(`Nothing to deploy: ${to.slice(0, 12)} is the last completed deploy.`);
+    if (!DRY && publishedVersion()?.sha !== to) {
+      build();
+      await checkMcpStarts();
+      await updateSessions(to);
+    }
     return 0;
   }
   if (left) log(`The deploy of ${left.to.slice(0, 12)} was interrupted; deploying again from ${from.slice(0, 12)}.`);
@@ -716,32 +1013,55 @@ async function deploy(state, proc) {
   const pieces = changedPieces(from, to);
   const restarted = left?.restarted ?? { relay: false, plugins: [] };
   pieces.relay ||= restarted.relay;
-  pieces.plugin ||= restarted.plugins.length > 0;
+  pieces.plugin ||= restarted.plugins.length > 0 || unverified.length > 0;
   pieces.install ||= Boolean(left?.install);
   const prs = prsBetween(from, to);
   const restarts = { relay: pieces.relay && state !== "down", plugin: pieces.plugin && state !== "down" };
   const needsQuiet = restarts.relay || restarts.plugin;
+  const autoReload = restarts.plugin && pieces.reloadsByItself && !left && !unverified.length;
   const what = [pieces.relay && "relay", pieces.plugin && "plugin", pieces.mcp && "mcp"].filter(Boolean);
-  log(`Deploy ${from.slice(0, 12)} → ${to.slice(0, 12)} (PRs ${prs.map((n) => `#${n}`).join(", ") || "none"}). Changes: ${what.join(", ") || "no running piece"}.`);
+  const changes = pieces.install && !pieces.mcp ? [...what, "dependencies"] : what;
+  log(`Deploy ${from.slice(0, 12)} → ${to.slice(0, 12)} (PRs ${prs.map((n) => `#${n}`).join(", ") || "none"}). Changes: ${changes.join(", ") || "no running piece"}.`);
   if (restarts.relay) checkRelayOrigin(proc);
   if (DRY) {
     log(`Dry run. Would: fast-forward to ${to.slice(0, 12)}; ${pieces.install ? "bun install; " : ""}bun run build; check the MCP server starts; ` +
-      `${needsQuiet ? `wait for ${IDLE_S} s of quiet; ` : ""}${restarts.relay ? "restart the relay; " : ""}${restarts.plugin ? "reopen the connected plugins; " : ""}tag live-*.`);
+      `${needsQuiet ? `wait for ${IDLE_S} s of quiet; ` : ""}${restarts.relay ? "restart the relay; " : ""}${restarts.plugin ? (autoReload ? `wait up to ${RELOAD_WAIT_S} s for the connected plugins to reload by themselves, then reopen the ones that did not; ` : "reopen the connected plugins; ") : ""}tag live-*.`);
     return 0;
   }
 
   const watch = new QuietWatch();
-  if (needsQuiet) await ensureQuiet(watch);
+  const menuNeeded = async () => {
+    if (!restarts.plugin || autoReload) return false;
+    const now = await relayState();
+    return Boolean(unverified.length || (now.s && now.s.pluginChannels.filter((ch) => !ONLY_CHANNEL || ch === ONLY_CHANNEL).length));
+  };
+  const requireMenu = async () => {
+    const blocked = (await menuNeeded()) ? menuBlocked() : null;
+    if (blocked) throw new Refused(`${blocked}, and this deploy needs the menu to reload the plugin. Nothing was moved; unlock the screen and try again.`);
+  };
+  await requireMenu();
+  let before = { connected: [], answering: [], startedAt: {} };
+  if (needsQuiet) {
+    before = await quietBaseline(watch);
+    await requireMenu();
+  }
+  const priorPlugins = [...new Set([...restarted.plugins, ...unverified])];
+  const toCheck = restarts.plugin ? [...new Set([...before.answering, ...unverified])] : before.answering;
+  if (restarts.plugin) restarted.plugins = [...new Set([...priorPlugins, ...toCheck])];
   const pending = {
+    autoReload,
     step: "deploy",
     from,
     to,
     install: pieces.install,
     restarted,
-    expect: [],
+    expect: toCheck,
+    snapshot: before.startedAt,
+    mid: {},
     ping: "skipped",
     reason: null,
     fields: {},
+    dropped: dropped.length ? dropped.join(", ") : null,
   };
   const describeDeploy = () => ({
     what: what.length ? what.join("+") : "none",
@@ -754,48 +1074,61 @@ async function deploy(state, proc) {
   });
   writeDeployState({ deployed: from, pending });
 
+  let waitedForReload = false;
+  let answered = [];
   try {
+    const since = fileChangeMoment(head, to);
     moveTo(to, pieces.install, "forward");
     await checkMcpStarts();
     if (needsQuiet) {
-      const before = await quietBaseline(watch);
-      pending.expect = before.answering;
+      await settleQuiet(watch, 0);
+      waitedForReload = autoReload;
       const result = await restartPieces({
         relay: restarts.relay,
-        reopen: restarts.plugin ? before.answering : [],
-        expect: before.answering,
+        reopen: restarts.plugin ? toCheck : [],
+        expect: toCheck,
         startedAt: before.startedAt,
-        onRestart: ({ relay, plugin }) => {
+        since: autoReload ? since : null,
+        onRestart: ({ relay }) => {
           if (relay) pending.restarted.relay = true;
-          if (plugin) pending.restarted.plugins.push(plugin);
           writeDeployState({ deployed: from, pending });
         },
       });
       pending.ping = result.ping;
-      if (!result.ok) throw new Error("the plugin did not answer ping after the restart");
+      answered = result.answered;
+      if (!result.ok) throw new Error(`the plugin did not answer ping after the restart${result.reason ? `: ${result.reason}` : ""}`);
     }
   } catch (e) {
+    if (restarts.plugin) await reloadedPlugins(pending, priorPlugins, autoReload && !waitedForReload);
     if (e instanceof Refused) {
-      log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back without restarting anything.`);
-      moveTo(from, pieces.install, "back");
-      writeDeployState({ deployed: from, pending: restarted.relay || restarted.plugins.length ? pending : null });
-      throw e;
+      if (!pending.restarted.relay && !pending.restarted.plugins.length) {
+        log(`The relay did not go quiet after the build. Putting ${from.slice(0, 12)} back; no plugin or relay had restarted.`);
+        moveTo(from, pieces.install, "back");
+        writeDeployState({ deployed: from, pending: null });
+        throw e;
+      }
+      log(`The relay did not go quiet after the build, but plugin(s) ${pending.restarted.plugins.join(", ") || "-"} had already reloaded with the new code. Putting ${from.slice(0, 12)} back and restoring them.`);
+      pending.undoOnly = true;
+      pending.reason = e.message;
+      pending.fields = describeDeploy();
+      return rollback(pending);
     }
     pending.reason = (e.stderr || e.message || String(e)).toString().trim();
     pending.fields = describeDeploy();
     return rollback(pending);
   }
 
-  record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false });
-  writeDeployState({ deployed: to, pending: null });
-  if (pieces.mcp) {
-    const mcp = staleMcpServers();
-    log(`MCP changes reach each session after /mcp → Reconnect or a new session${mcp ? ` (${mcp.stale} of ${mcp.total} MCP servers run the old build)` : ""}.`);
-  }
+  record("live", to, `deploy ${to.slice(0, 12)}`, { ...describeDeploy(), mcp_start: "ok", ping: pending.ping, rollback: false, ...(dropped.length ? { dropped_unverified: dropped.join(", ") } : {}) });
+  writeDeployState({ deployed: to, pending: null, unverified: unverified.filter((ch) => !answered.includes(ch)) });
+  await updateSessions(to);
   return 0;
 }
 
 async function main() {
+  if (target === "sessions") {
+    log(describeSessions(openSessions()));
+    return 0;
+  }
   const { state, s } = await relayState();
   const proc = relayProcess();
   log(`Relay ${STATUS_URL}: ${state === "down" ? "down" : `${state} (pid ${proc?.pid ?? "?"}, ${proc?.script ?? proc?.command ?? "?"})`}`);

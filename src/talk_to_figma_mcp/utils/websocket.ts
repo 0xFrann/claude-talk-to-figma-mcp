@@ -4,11 +4,12 @@ import { logger } from "./logger";
 import { serverUrl, defaultPort, WS_URL, reconnectInterval } from "../config/config";
 import { FigmaCommand, FigmaResponse, CommandProgressUpdate, PendingRequest, ProgressMessage } from "../types";
 import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } from "./plugin-autolaunch";
+import { inheritedChannel, tellKeeper } from "./keeper-link";
 
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
-let lastJoinedChannel: string | null = null;
+let lastJoinedChannel: string | null = inheritedChannel;
 
 // Stable session ID for this MCP process — survives reconnections.
 // Sent in join messages so the server can deduplicate reconnecting agents
@@ -61,6 +62,7 @@ export function connectToFigma(port: number = defaultPort) {
       // Reset channel on new connection
       currentChannel = null;
       if (lastJoinedChannel) rejoinChannel(lastJoinedChannel);
+      else tellKeeper({ ready: true });
     });
 
     ws.on("message", (data: any) => {
@@ -209,9 +211,11 @@ export async function joinChannel(channelName: string): Promise<void> {
     try {
       await sendCommandToFigma("ping", {}, 12000);
       lastJoinedChannel = channelName;
+      tellKeeper({ channel: channelName });
       logger.info(`Joined channel: ${channelName}`);
     } catch (verificationError) {
       currentChannel = null;
+      tellKeeper({ channel: null });
       const errorMsg = verificationError instanceof Error
         ? verificationError.message
         : String(verificationError);
@@ -232,7 +236,8 @@ function rejoinChannel(channelName: string): void {
     })
     .catch((error) => {
       logger.warn(`Could not rejoin channel ${channelName}: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    })
+    .finally(() => tellKeeper({ ready: true }));
 }
 
 /**

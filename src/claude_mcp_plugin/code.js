@@ -176,9 +176,10 @@ function describeRejection(command, error) {
       const text = JSON.stringify(error);
       if (text && text !== "{}") return text;
     } catch (e) {
-      const fallback = String(error);
-      if (fallback && fallback !== "[object Object]") return fallback;
+      // circular: fall through to String()
     }
+    const fallback = String(error);
+    if (fallback && fallback !== "[object Object]" && fallback !== "Error") return fallback;
   } else if (error !== undefined && error !== null) {
     return String(error);
   }
@@ -196,13 +197,76 @@ function updateSettings(settings) {
   });
 }
 
-// Helper: safe node lookup using figma.getNodeByIdAsync.
-// The original getNodeByIdAsync works fine — the bug was in ui.html's
-// sendErrorResponse which dropped error messages (no type/channel fields).
-// With that fixed, errors propagate correctly and timeouts are eliminated.
+// Helper: node lookup used by every handler (never call figma.getNodeByIdAsync directly).
+// - An id this plugin removed itself answers null at once. Figma would spend 10 s trying to
+//   load it and then fail with "Unable to establish connection to Figma after 10 seconds",
+//   which says the network is down when the node is just gone.
+// - That Figma error, and a lookup that does not finish in NODE_LOOKUP_TIMEOUT_MS, become an
+//   error that says what happened, so a command always answers instead of going silent.
+const NODE_LOOKUP_TIMEOUT_MS = 15000;
+const REMOVED_IDS_TTL_MS = 2 * 60 * 1000;
+const REMOVED_IDS_MAX = 5000;
+const removedIds = new Map();
+
+function rememberRemoved(node) {
+  const now = Date.now();
+  if (removedIds.size > REMOVED_IDS_MAX) removedIds.clear();
+  const ids = [];
+  const walk = function (n, budget) {
+    ids.push(n.id);
+    if (n.type === "INSTANCE" || !("children" in n)) return;
+    const kids = n.children || [];
+    for (let i = 0; i < kids.length && budget.left > 0; i++) {
+      budget.left--;
+      walk(kids[i], budget);
+    }
+  };
+  try {
+    walk(node, { left: 500 });
+  } catch (error) {
+    if (ids.indexOf(node.id) === -1) ids.push(node.id);
+  }
+  ids.forEach(function (id) { removedIds.set(id, now); });
+  return ids;
+}
+
+function forgetRemoved(ids) {
+  ids.forEach(function (id) { removedIds.delete(id); });
+}
+
+function isRemovedId(nodeId) {
+  const at = removedIds.get(nodeId);
+  if (at === undefined) return false;
+  if (Date.now() - at > REMOVED_IDS_TTL_MS) {
+    removedIds.delete(nodeId);
+    return false;
+  }
+  return true;
+}
+
 async function getNodeByIdSafe(nodeId) {
   if (!nodeId) return null;
-  return await figma.getNodeByIdAsync(nodeId);
+  if (isRemovedId(nodeId)) return null;
+  // Figma fails a lookup it cannot load after 10 s by itself; the extra bound is for nested
+  // ids (I<instance>;<child>), whose lookup can hang while a clone is still loading.
+  const nested = /^I[^;]*;/.test(String(nodeId)) && typeof setTimeout === "function";
+  let timer;
+  try {
+    if (!nested) return await figma.getNodeByIdAsync(nodeId);
+    const timeout = new Promise(function (resolve, reject) {
+      timer = setTimeout(function () {
+        reject(new Error(`Figma did not load node ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. The node may have been deleted, or it is a nested instance of a clone that is not ready yet; read its parent and try again.`));
+      }, NODE_LOOKUP_TIMEOUT_MS);
+    });
+    return await Promise.race([figma.getNodeByIdAsync(nodeId), timeout]);
+  } catch (error) {
+    if (error && /Unable to establish connection to Figma/.test(String(error.message))) {
+      throw new Error(`Node ${nodeId} could not be loaded: it does not exist (deleted), or it is a nested instance of a clone that Figma has not finished loading. The connection to Figma is fine. If the node should exist, read its parent and try again. Figma said: ${error.message}`);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer);
+  }
 }
 
 const BATCH_MAX_OPERATIONS = 200;
@@ -344,7 +408,7 @@ async function snapshotGeometry(node) {
 }
 
 async function restoreAncestor(saved, errors) {
-  const node = await figma.getNodeByIdAsync(saved.id);
+  const node = await getNodeByIdSafe(saved.id);
   if (!node) return;
   ANCESTOR_PROPS.forEach(function (key) {
     if (!(key in saved.props) || !differs(node, key, saved.props[key])) return;
@@ -398,7 +462,7 @@ async function restoreBindings(node, saved, attempt) {
 }
 
 async function restoreNode(saved, errors) {
-  const node = await figma.getNodeByIdAsync(saved.id);
+  const node = await getNodeByIdSafe(saved.id);
   if (!node) {
     errors.push(saved.id + ": node no longer exists");
     return;
@@ -642,7 +706,7 @@ async function removeNodes(ids, errors, allowed) {
       continue;
     }
     try {
-      const node = await figma.getNodeByIdAsync(id);
+      const node = await getNodeByIdSafe(id);
       if (node && !node.removed) node.remove();
     } catch (e) {
       errors.push(id + ": " + e.message);
@@ -694,7 +758,7 @@ async function captureStructure(parent, structure) {
 async function verifyStructure(structure, errors) {
   for (const id of Object.keys(structure.nodes)) {
     const before = structure.nodes[id];
-    const node = await figma.getNodeByIdAsync(id);
+    const node = await getNodeByIdSafe(id);
     if (!node) {
       errors.push(id + ": no longer exists");
       continue;
@@ -1590,7 +1654,7 @@ const WRITE_CHECKS = {
     return [["characters", p.text, node.characters]];
   },
   set_text_properties: function (node, p, result) {
-    const checks = requestedProps(node, p, ["textTruncation", "maxLines"]);
+    const checks = requestedProps(node, p, ["textAutoResize", "textTruncation", "maxLines"]);
     (p.ranges || []).forEach(function (range, i) {
       const fills = node.getRangeFills(range.start, range.end);
       const paint = Array.isArray(fills) ? fills[0] : null;
@@ -1691,7 +1755,7 @@ const WRITE_CHECKS = {
   set_instance_variant: function (node, p) {
     const existing = node.componentProperties || {};
     return Object.keys(p.properties).map(function (key) {
-      const resolved = resolvePropertyName(existing, key);
+      const resolved = resolvePropertyAfterSwap(existing, key);
       const actual = existing[resolved] ? existing[resolved].value : undefined;
       return [key, String(p.properties[key]), String(actual)];
     });
@@ -1735,16 +1799,20 @@ const WRITE_CHECKS = {
     const checks = [];
     for (const item of result.results || []) {
       if (!item.success) continue;
-      const text = await figma.getNodeByIdAsync(item.nodeId);
+      const text = await getNodeByIdSafe(item.nodeId);
       checks.push([item.nodeId + ".characters", item.translatedText, text ? text.characters : undefined]);
     }
     return checks;
   },
-  set_annotation: function (node, p) {
-    const found = (node.annotations || []).some(function (a) {
-      return a.label === p.label || a.labelMarkdown === p.label;
+  set_annotation: function (node, p, result) {
+    const actual = node.annotations || [];
+    const checks = [["annotations.length", result.annotationCount, actual.length]];
+    result.labels.forEach(function (label, i) {
+      // compare by the field that was written: Figma may add the other one when reading
+      const field = result.fields[i];
+      checks.push(["annotations." + i + "." + field, label, actual[i] ? actual[i][field] : undefined]);
     });
-    return [["annotation", true, found]];
+    return checks;
   },
   set_reactions: function (node, p) {
     const actual = node.reactions || [];
@@ -1818,13 +1886,13 @@ const WRITE_CHECKS = {
     return [["imageFill", true, Boolean(firstFill(node, "IMAGE").imageHash)]];
   },
   delete_node: function (node) {
-    return [["deleted", true, !node || Boolean(node.removed)]];
+    return [["deleted", true, isGone(node)]];
   },
   delete_page: function (page) {
     return [["deleted", true, !page]];
   },
   ungroup_nodes: function (node) {
-    return [["removed", true, !node || Boolean(node.removed)]];
+    return [["removed", true, isGone(node)]];
   },
   group_nodes: function (group, p) {
     const inside = childIdList(group);
@@ -1922,6 +1990,16 @@ const WRITE_TARGETS = {
 };
 const TARGET_MAY_BE_GONE = ["delete_node", "delete_page", "ungroup_nodes"];
 
+// A removed node may throw on any read, or still be returned with removed = true.
+function isGone(node) {
+  if (!node) return true;
+  try {
+    return Boolean(node.removed);
+  } catch (error) {
+    return true;
+  }
+}
+
 function pageById(id) {
   return figma.root.children.filter(function (page) { return page.id === id; })[0];
 }
@@ -1971,10 +2049,19 @@ async function verifyWrite(command, params, result) {
   const has = Object.prototype.hasOwnProperty;
   if (has.call(CREATE_CHECKS, command)) return await verifyCreation(command, params, result);
   if (!has.call(WRITE_CHECKS, command)) return result;
-  const target = has.call(WRITE_TARGETS, command)
-    ? await WRITE_TARGETS[command](params, result)
-    : await figma.getNodeByIdAsync(params.nodeId);
-  if (!target && TARGET_MAY_BE_GONE.indexOf(command) === -1) {
+  const mayBeGone = TARGET_MAY_BE_GONE.indexOf(command) !== -1;
+  let target;
+  try {
+    target = has.call(WRITE_TARGETS, command)
+      ? await WRITE_TARGETS[command](params, result)
+      : await figma.getNodeByIdAsync(params.nodeId);
+  } catch (error) {
+    // Looking up a node that was just removed may throw instead of returning null: for a
+    // delete that is the proof it is gone. For any other write it is a real failure.
+    if (!mayBeGone) throw error;
+    target = null;
+  }
+  if (!target && !mayBeGone) {
     throw new Error("NOT_APPLIED: " + command + ": the target no longer exists after writing");
   }
   const outcome = splitChecks(await WRITE_CHECKS[command](target, params, result));
@@ -3255,7 +3342,14 @@ async function deleteNode(params) {
     type: node.type,
   };
 
-  node.remove();
+  // Remember the ids first (the children cannot be read once removed); forget them if the removal fails.
+  const removedNow = rememberRemoved(node);
+  try {
+    node.remove();
+  } catch (error) {
+    forgetRemoved(removedNow);
+    throw error;
+  }
 
   return nodeInfo;
 }
@@ -4865,10 +4959,13 @@ async function setStrokeStyle(params) {
 // Nuevas funciones para propiedades de texto
 
 async function setTextProperties(params) {
-  const { nodeId, textTruncation, maxLines, ranges } = params || {};
+  const { nodeId, textTruncation, maxLines, ranges, textAutoResize } = params || {};
   if (!nodeId) throw new Error("Missing nodeId parameter");
-  if (textTruncation === undefined && maxLines === undefined && !(ranges && ranges.length)) {
-    throw new Error("Nothing to set: pass textTruncation, maxLines or ranges");
+  if (textTruncation === undefined && maxLines === undefined && textAutoResize === undefined && !(ranges && ranges.length)) {
+    throw new Error("Nothing to set: pass textAutoResize, textTruncation, maxLines or ranges");
+  }
+  if (textAutoResize !== undefined && ["WIDTH_AND_HEIGHT", "HEIGHT", "NONE", "TRUNCATE"].indexOf(textAutoResize) === -1) {
+    throw new Error("Invalid textAutoResize: use WIDTH_AND_HEIGHT, HEIGHT, NONE or TRUNCATE");
   }
   const node = await getNodeByIdSafe(nodeId);
   if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
@@ -4911,6 +5008,7 @@ async function setTextProperties(params) {
     await figma.loadFontAsync(node.fontName);
   }
 
+  if (textAutoResize !== undefined) node.textAutoResize = textAutoResize;
   if (textTruncation !== undefined) node.textTruncation = textTruncation;
   if (maxLines !== undefined) {
     if (maxLines !== null && textTruncation === undefined) node.textTruncation = "ENDING";
@@ -4925,6 +5023,7 @@ async function setTextProperties(params) {
     name: node.name,
     textTruncation: node.textTruncation,
     maxLines: node.maxLines,
+    textAutoResize: node.textAutoResize,
     ranges: paints.length,
     rangeVariableIds: rangeVariableIds
   };
@@ -6690,6 +6789,14 @@ function resolvePropertyName(map, name) {
   throw new Error(`Component property not found: "${name}". Available: ${Object.keys(map || {}).join(", ") || "(none)"}`);
 }
 
+// After a variant swap the property ids of TEXT, BOOLEAN and INSTANCE_SWAP properties
+// ("label#1:0") can change, so a full id read before the swap may not exist any more:
+// fall back to its base name ("label").
+function resolvePropertyAfterSwap(map, name) {
+  if (map && Object.prototype.hasOwnProperty.call(map, name)) return name;
+  return resolvePropertyName(map, name.split("#")[0]);
+}
+
 async function getPropertyOwner(nodeId) {
   if (!nodeId) throw new Error("Missing nodeId parameter");
   const node = await getNodeByIdSafe(nodeId);
@@ -6810,17 +6917,46 @@ async function setInstanceVariant(params) {
 
   // Accept base names for BOOLEAN/TEXT/INSTANCE_SWAP props ("Label" -> "Label#12:0")
   const existing = node.componentProperties || {};
-  const resolved = {};
+  const variantKeys = [];
+  const otherKeys = [];
   for (const key of Object.keys(properties)) {
-    resolved[resolvePropertyName(existing, key)] = properties[key];
+    const resolvedKey = resolvePropertyName(existing, key);
+    (existing[resolvedKey] && existing[resolvedKey].type === "VARIANT" ? variantKeys : otherKeys).push(key);
   }
-  node.setProperties(resolved);
 
-  return {
-    id: node.id,
-    name: node.name,
-    properties: node.componentProperties
-  };
+  if (variantKeys.length === 0 || otherKeys.length === 0) {
+    const resolved = {};
+    for (const key of Object.keys(properties)) {
+      resolved[resolvePropertyName(existing, key)] = properties[key];
+    }
+    node.setProperties(resolved);
+    return { id: node.id, name: node.name, properties: node.componentProperties };
+  }
+
+  // A variant swap replaces the instance's children and can change the ids of its other
+  // properties ("label#1:0"), so apply the variant first, read the instance again, then the rest.
+  const variantValues = {};
+  for (const key of variantKeys) variantValues[resolvePropertyName(existing, key)] = properties[key];
+  node.setProperties(variantValues);
+
+  const swapped = await getNodeByIdSafe(nodeId);
+  if (!swapped || swapped.type !== "INSTANCE" || !("setProperties" in swapped)) {
+    throw new Error(`The variant of ${nodeId} was applied, but the instance could not be read again to set ${otherKeys.join(", ")}. Read it and call set_instance_variant again with those properties.`);
+  }
+  const fresh = swapped.componentProperties || {};
+  const otherValues = {};
+  for (const key of otherKeys) {
+    let resolvedKey;
+    try {
+      resolvedKey = resolvePropertyAfterSwap(fresh, key);
+    } catch (error) {
+      throw new Error(`The variant of ${nodeId} was applied, but the new variant has no property "${key}" (${error.message}). Properties not applied: ${otherKeys.join(", ")}.`);
+    }
+    otherValues[resolvedKey] = properties[key];
+  }
+  swapped.setProperties(otherValues);
+
+  return { id: swapped.id, name: swapped.name, properties: swapped.componentProperties };
 }
 
 // Create a new page
@@ -6973,15 +7109,53 @@ function base64ToUint8Array(base64) {
 
 // Image manipulation commands
 
+// Put an image that already exists in the file back on a node by its hash (full resolution, no re-upload).
+async function applyImageByHash(nodeId, imageHash, scaleMode) {
+  const node = await getNodeByIdSafe(nodeId);
+  if (!node) {
+    throw new Error(`Node not found with ID: ${nodeId}`);
+  }
+  if (!("fills" in node)) {
+    throw new Error(`Node type ${node.type} does not support fills`);
+  }
+  if (typeof imageHash !== "string") {
+    throw new Error("imageHash must be a string");
+  }
+  if (!figma.getImageByHash(imageHash)) {
+    throw new Error(`No image found in this file with imageHash: ${imageHash}`);
+  }
+  node.fills = [{
+    type: "IMAGE",
+    imageHash: imageHash,
+    scaleMode: scaleMode || "FILL"
+  }];
+  return {
+    id: node.id,
+    name: node.name,
+    imageHash: imageHash,
+    scaleMode: scaleMode || "FILL"
+  };
+}
+
 async function setImageFill(params) {
   try {
-    const { nodeId, imageSource, sourceType, scaleMode } = params || {};
+    const { nodeId, imageSource, sourceType, scaleMode, imageHash } = params || {};
 
-    if (!nodeId || !imageSource || !sourceType) {
-      throw new Error("Missing required parameters: nodeId, imageSource, sourceType");
+    if (imageHash) {
+      if (imageSource || sourceType) {
+        throw new Error("Pass either imageHash or imageSource + sourceType, not both");
+      }
+      if (!nodeId) {
+        throw new Error("Missing nodeId parameter");
+      }
+      return await applyImageByHash(nodeId, imageHash, scaleMode);
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    if (!nodeId || !imageSource || !sourceType) {
+      throw new Error("Missing required parameters: nodeId, imageSource, sourceType (or imageHash)");
+    }
+
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7030,7 +7204,7 @@ async function getImageFromNode(params) {
     if (!nodeId) {
       throw new Error("Missing nodeId parameter");
     }
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7075,7 +7249,7 @@ async function replaceImageFill(params) {
       throw new Error("Missing required parameters: nodeId, newImageSource, sourceType");
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7150,7 +7324,7 @@ async function getImageBytes(params) {
         throw new Error(`Image not found with hash: ${imageHash}`);
       }
     } else {
-      const node = await figma.getNodeByIdAsync(nodeId);
+      const node = await getNodeByIdSafe(nodeId);
       if (!node) {
         throw new Error(`Node not found with ID: ${nodeId}`);
       }
@@ -7194,7 +7368,7 @@ async function applyImageTransform(params) {
     if (!nodeId) {
       throw new Error("Missing nodeId parameter");
     }
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error(`Node not found with ID: ${nodeId}`);
     }
@@ -7275,7 +7449,7 @@ async function setImageFilters(params) {
       throw new Error("Missing required parameters: nodeId, filters");
     }
 
-    const node = await figma.getNodeByIdAsync(nodeId);
+    const node = await getNodeByIdSafe(nodeId);
     if (!node) {
       throw new Error("Node not found with ID: " + nodeId);
     }
@@ -7790,13 +7964,19 @@ async function getSvg(params) {
 
 // Set image fill on a node from base64-encoded image data
 async function setImage(params) {
-  const { nodeId, imageData, scaleMode } = params || {};
+  const { nodeId, imageData, scaleMode, imageHash } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
   }
+  if (imageHash) {
+    if (imageData) {
+      throw new Error("Pass either imageHash or imageData, not both");
+    }
+    return await applyImageByHash(nodeId, imageHash, scaleMode);
+  }
   if (!imageData) {
-    throw new Error("Missing imageData parameter");
+    throw new Error("Missing imageData parameter (or imageHash)");
   }
 
   const node = await getNodeByIdSafe(nodeId);
@@ -7989,15 +8169,88 @@ async function getGuide(params) {
   };
 }
 
-// Set annotation on a node (proposed API)
+// Copy an annotation for rewriting: Figma rejects label + labelMarkdown together.
+// When a read returns both, keep labelMarkdown (it loses no formatting).
+function copyAnnotation(a) {
+  const copy = JSON.parse(JSON.stringify(a));
+  if (copy.labelMarkdown !== undefined && copy.labelMarkdown !== null) {
+    delete copy.label;
+  }
+  return copy;
+}
+
+// The field an annotation is written with
+function annotationField(a) {
+  return a.labelMarkdown !== undefined && a.labelMarkdown !== null ? "labelMarkdown" : "label";
+}
+
+function annotationText(a) {
+  return a ? a[annotationField(a)] : undefined;
+}
+
+// Labels given as strings or { label } objects
+function annotationInputs(list) {
+  if (!Array.isArray(list)) {
+    throw new Error("annotations must be an array of labels");
+  }
+  return list.map(function (item, i) {
+    const label = typeof item === "string" ? item : item && item.label;
+    if (typeof label !== "string" || label === "") {
+      throw new Error("annotations[" + i + "] needs a non-empty label");
+    }
+    return { label: label, properties: [] };
+  });
+}
+
+// Set annotation on a node (proposed API). mode: append (default), replace, delete.
 async function setAnnotation(params) {
-  const { nodeId, label } = params || {};
+  const { nodeId, label, annotations } = params || {};
+  const mode = params && params.mode !== undefined ? params.mode : "append";
+  const index = params && params.index !== undefined && params.index !== null ? params.index : undefined;
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
   }
-  if (!label) {
-    throw new Error("Missing label parameter");
+  if (mode !== "append" && mode !== "replace" && mode !== "delete") {
+    throw new Error("Invalid mode: " + mode + ". Use append, replace or delete");
+  }
+  if (index !== undefined && (!Number.isInteger(index) || index < 0)) {
+    throw new Error("Invalid index: " + index + ". Use an integer 0 or more");
+  }
+  if (index !== undefined && mode === "append") {
+    throw new Error("index only works with mode replace or delete");
+  }
+  if (mode === "delete" && (label !== undefined || annotations !== undefined)) {
+    throw new Error("mode delete takes no label or annotations");
+  }
+
+  // Validate the input before touching the node
+  let given = [];
+  if (mode === "append") {
+    if (annotations !== undefined && label) {
+      throw new Error("Pass label or annotations, not both");
+    }
+    given = annotations !== undefined ? annotationInputs(annotations) : [];
+    if (annotations === undefined) {
+      if (!label) throw new Error("Missing label parameter");
+      given = [{ label: label, properties: [] }];
+    } else if (given.length === 0) {
+      throw new Error("annotations is empty: nothing to append");
+    }
+  } else if (mode === "replace") {
+    if (annotations !== undefined && label) {
+      throw new Error("Pass label or annotations, not both");
+    }
+    if (annotations !== undefined) {
+      given = annotationInputs(annotations);
+    } else if (label) {
+      given = [{ label: label, properties: [] }];
+    } else {
+      throw new Error("mode replace needs label or annotations (annotations: [] clears them all)");
+    }
+    if (index !== undefined && given.length !== 1) {
+      throw new Error("mode replace with index needs exactly one label");
+    }
   }
 
   const node = await getNodeByIdSafe(nodeId);
@@ -8014,24 +8267,40 @@ async function setAnnotation(params) {
   }
 
   // node.annotations is ReadonlyArray — must create a new array with deep copies
-  // Strip labelMarkdown from copies since Figma auto-generates it from label
-  // and rejects annotations that have both label + labelMarkdown
-  const existing = node.annotations
-    ? node.annotations.map(a => {
-        const copy = JSON.parse(JSON.stringify(a));
-        if (copy.label && copy.labelMarkdown) {
-          delete copy.labelMarkdown;
-        }
-        return copy;
-      })
-    : [];
-  existing.push({ label: label, properties: [] });
-  node.annotations = existing;
+  const existing = (node.annotations || []).map(copyAnnotation);
+  if (index !== undefined && index >= existing.length) {
+    throw new Error(
+      "Index " + index + " is out of range: the node has " + existing.length + " annotation(s)" +
+      (existing.length > 0 ? " (valid index 0 to " + (existing.length - 1) + ")" : "")
+    );
+  }
+
+  let next;
+  if (mode === "append") {
+    next = existing.concat(given);
+  } else if (mode === "replace") {
+    if (index !== undefined) {
+      next = existing.slice();
+      next[index] = given[0];
+    } else {
+      next = given;
+    }
+  } else if (index !== undefined) {
+    next = existing.filter(function (a, i) { return i !== index; });
+  } else {
+    next = [];
+  }
+  node.annotations = next;
 
   return {
     id: node.id,
     name: node.name,
-    annotationCount: existing.length
+    mode: mode,
+    previousCount: existing.length,
+    annotationCount: next.length,
+    added: mode === "append" ? given.length : 0,
+    labels: next.map(annotationText),
+    fields: next.map(annotationField)
   };
 }
 
@@ -9399,7 +9668,7 @@ async function setReactions(params) {
       for (const a of r.actions) {
         if (a.type === "NODE" && a.navigation === "OVERLAY" && a.destinationId) {
           try {
-            const destNode = await figma.getNodeByIdAsync(a.destinationId);
+            const destNode = await getNodeByIdSafe(a.destinationId);
             const info = { destId: a.destinationId, type: destNode ? destNode.type : "not found" };
             if (destNode) {
               // For instances, set overlay properties on the main component

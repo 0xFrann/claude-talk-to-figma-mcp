@@ -8,7 +8,7 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
-| `get_document_info` | Document analysis | Get project overview |
+| `get_document_info` | Document analysis; also `fileKey` and `fileName` of the file the plugin is attached to (from a `ping`; says so when `fileKey` is null) | Get project overview, confirm which file you are in |
 | `get_selection` | Current selection | What is currently selected |
 | `get_node_info` | Element details (incl. `boundVariables` with variable names, `explicitVariableModes`, `styles`) | Inspect a specific component, verify token bindings |
 | `get_node_children` | Lightweight paged list of a node's direct children (`id`, `name`, `type`, local `x`/`y`, size, `visible`, `childCount`). `nodeId` any node incl. a page; omit for the current page, `0:0` lists pages; `offset`, `limit` (default 200, max 1000). No export, no recursion | Navigate big pages/sections before reading them |
@@ -31,7 +31,8 @@ Complete reference of the tools Claude can use to interact with Figma.
 
 | Command | Purpose | Usage example |
 |---------|---------|---------------|
-| `set_image_fill` | Apply image to node | Set product photos, avatars |
+| `set_image_fill` | Apply image to node from URL or base64 (`imageSource` + `sourceType`), or re-apply an image already in the file by `imageHash` (exactly one of the two; full resolution, no upload) | Set product photos, avatars; put a replaced picture back |
+| `set_image` | Set an image fill from base64 `imageData`, or by `imageHash` of an image already in the file (exactly one of the two) | Same, from raw bytes |
 | `get_image_from_node` | Extract image metadata | Audit images in design |
 | `replace_image_fill` | Swap images | Update assets, placeholders |
 | `apply_image_transform` | Adjust image position/scale/rotation | Pan, zoom, rotate image inside node |
@@ -89,6 +90,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_fill_color` | Element colors | Apply brand colors |
 | `set_stroke_color` | Border colors | Outline styles |
 | `set_selection_colors` | Bulk recolor | Recolor icons and child groups |
+| `set_annotation` | Add, replace or delete annotations. `mode`: `append` (default, adds `label`, or several at once with `annotations: [...]`), `replace` (`annotations: [...]` replaces all, `[]` clears; with `index` and `label` replaces one), `delete` (`index` removes one, none removes all). Index out of range is an error; the answer has the count and labels read back. Not available inside `apply_operations` | Fix an annotation that was added twice |
 | `move_node` | Positioning | Layout adjustments |
 | `resize_node` | Size changes | Responsive scaling |
 | `rename_node` | Rename node | Organize layers and components |
@@ -119,9 +121,9 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_text_decoration` | Text styles | Underline/strikethrough |
 | `get_styled_text_segments` | Text analysis | Rich text inspection |
 | `load_font_async` | Font loading | Custom font access |
-| `set_text_properties` | Truncation and per-range colors | Ellipsis after N lines, color one word |
+| `set_text_properties` | Sizing, truncation and per-range colors | Fixed width that grows down, ellipsis after N lines, color one word |
 
-`set_text_properties` takes `textTruncation` (`DISABLED`/`ENDING`), `maxLines` (null removes it) and `ranges` (`{start, end, color | variableId}`, end excluded, no overlaps).
+`set_text_properties` takes `textAutoResize` (`WIDTH_AND_HEIGHT`/`HEIGHT`/`NONE`/`TRUNCATE`, on an existing text), `textTruncation` (`DISABLED`/`ENDING`), `maxLines` (null removes it) and `ranges` (`{start, end, color | variableId}`, end excluded, no overlaps).
 
 ## Component tools
 
@@ -130,7 +132,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `get_local_components` | Project components | Design system audit |
 | `get_remote_components` | Team libraries | Access shared components |
 | `create_component_instance` | Use components | Consistent UI elements |
-| `set_instance_variant` | Change variant, boolean, text and instance-swap property values of an instance (base names resolved) | Switch button states, toggle an icon |
+| `set_instance_variant` | Change variant, boolean, text and instance-swap property values of an instance (base names resolved) | Switch button states, toggle an icon. A variant plus TEXT/BOOLEAN values works in one call, also on nested `I<instance>;<child>` ids (variant first, then the rest; use base names) |
 | `get_component_properties` | List `componentPropertyDefinitions` of a component set/component | Audit variant/boolean/text props |
 | `add_component_property` | Add BOOLEAN / TEXT / INSTANCE_SWAP / VARIANT property | Expose a label or icon toggle |
 | `edit_component_property` | Rename, change default / preferred values | Rename a prop |

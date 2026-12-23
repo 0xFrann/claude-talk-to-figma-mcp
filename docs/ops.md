@@ -1,6 +1,6 @@
 # Operating the fork: merge, deploy, record
 
-How a change gets from a PR to the agents without Franco merging by hand, and where every merge, deploy and restart is recorded. Restart mechanics and recovery are in [restarting.md](restarting.md).
+How a change gets from a PR to the agents without waiting for Franco, and where every merge, deploy and restart is recorded. Restart mechanics and recovery are in [restarting.md](restarting.md).
 
 ## The live checkout
 
@@ -11,7 +11,7 @@ Agents run what is built in one checkout on Franco's Mac: **`~/dev/tools/claude-
 
 ### The first step onto `main`, by hand
 
-`deploy` compares `origin/main` with the **last completed deploy**, which it keeps in the checkout's `.git/figma-deploy.json`. A checkout that has none is refused, because nobody knows what is running from it. So the first time is by hand, **with Franco present** and no agent working in Figma (it restarts the relay and reopens the plugin):
+`deploy` compares `origin/main` with the **last completed deploy**, which it keeps in the checkout's `.git/figma-deploy.json`. A checkout that has none is refused, because nobody knows what is running from it. So the first time is by hand. An agent does it; `all` waits for the relay to be quiet like any restart (it restarts the relay and reopens the plugin):
 
 ```sh
 cd ~/dev/tools/claude-talk-to-figma-mcp
@@ -22,9 +22,16 @@ bun run build
 node scripts/figma-restart.mjs all --wait 900
 ```
 
-`all` builds again, checks that the MCP server starts, restarts the relay, reopens the plugin and waits for its `ping`. If that works it tags `restart-*` and writes that commit down as the last completed deploy. If it exits 1, fix the cause and run `all` again: until it succeeds, `deploy` refuses. The relay running at that moment may be older than `status.channels`, and then the script learns the plugin's channel from `~/.claude-talk-to-figma/files.json`; `--channel <id>` names it explicitly. Open sessions pick up the new MCP server with `/mcp` → Reconnect.
+`all` builds again, checks that the MCP server starts, restarts the relay, reopens the plugin and waits for its `ping`. If that works it tags `restart-*` and writes that commit down as the last completed deploy. If it exits 1, fix the cause and run `all` again: until it succeeds, `deploy` refuses. The relay running at that moment may be older than `status.channels`, and then the script learns the plugin's channel from `~/.claude-talk-to-figma/files.json`; `--channel <id>` names it explicitly. Open sessions move to the new MCP server by themselves ([one-version.md](one-version.md)).
 
-Use `all` the same way if someone ever moves the checkout by hand and `deploy` refuses.
+Use `all` the same way if someone ever moves the checkout by hand and `deploy` refuses. One case is Franco's: if `git status` shows changes or files that no PR explains, they are his work in progress. Leave them and ask him; don't stash, move or delete them.
+
+### Putting the self-updating sessions into service, once
+
+Sessions opened before 2026-12-21's change keep their build until they are restarted. After merging it:
+
+1. Run `deploy` with the script of a checkout that already has the change (`node <worktree on main>/scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`). If it was run with the live checkout's own older script, run `deploy` once more: it says "Nothing to deploy" and publishes the version.
+2. `node scripts/figma-restart.mjs sessions` lists the sessions that need one restart by hand. Restart them (or `/mcp` → Reconnect in the terminal) and join the channel again. The Claude configuration does not change.
 
 ## Flow
 
@@ -43,25 +50,32 @@ Use `all` the same way if someone ever moves the checkout by hand and `deploy` r
 5. **Merge**: the author runs `node scripts/pr-merge.mjs <n>`. It refuses (exit 2) unless the rules below hold, then squash-merges with `--match-head-commit` and writes the trailers.
 6. **Deploy**: `node scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`. Run it **in the background**: waiting for quiet can take longer than an agent's foreground command is allowed to run. If it exits 2, nothing was restarted and the checkout is where it was: read why, and run it again later. The next merge's deploy also carries this one.
 
-## What an agent may merge without Franco
+## What an agent may merge
 
 `pr-merge.mjs` refuses unless all of this holds:
 
 - base `main`, not a draft, mergeable, and with every commit of `main` (it compares the branches itself, because GitHub only reports "behind" when a ruleset asks for it);
 - the last run of `Build & Test (20.x)`, `Build & Test (22.x)` and `names` on the head commit succeeded, and no other check is red or running. A required check that was skipped or never ran doesn't count;
 - `Author-Session:` in the body, a `Review OK <head sha>` from a different session, and no session whose last word on that head is NOT OK. Sessions must be written in full (`orca_session_id:<uuid>`), and only comments and reviews from the repo owner's account count;
-- no commits from upstream (arinspunk), and none of these paths, under their new or old name: `src/socket.ts`, `src/claude_mcp_plugin/ui.html`, `src/talk_to_figma_mcp/utils/websocket.ts`, `src/talk_to_figma_mcp/utils/socket-autostart.ts`, `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`, `src/talk_to_figma_mcp/relaunch-plugin.ts`, `.github/**`, `package.json`, `scripts/check-plugin.mjs`, `scripts/pr-merge.mjs`, `scripts/figma-restart.mjs`, `docs/ops.md`.
+- if it touches a **protected path** (under its new or old name: `src/socket.ts`, `src/claude_mcp_plugin/ui.html`, `src/talk_to_figma_mcp/utils/websocket.ts`, `src/talk_to_figma_mcp/utils/socket-autostart.ts`, `src/talk_to_figma_mcp/utils/plugin-autolaunch.ts`, `src/talk_to_figma_mcp/session-keeper.ts`, `src/talk_to_figma_mcp/utils/keeper-link.ts`, `src/talk_to_figma_mcp/relaunch-plugin.ts`, `.github/**`, `package.json`, `scripts/check-plugin.mjs`, `scripts/pr-merge.mjs`, `scripts/figma-restart.mjs`, `docs/ops.md`), the `Review OK <head sha>` of another session also has a line `Protected-Paths: checked`. The reviewer writes it only after reading those files whole, not only the diff's context, and running what they affect (for the relay or the protocol: the relay tests and a second relay on another port, as in [restarting.md](restarting.md); for the scripts: their tests). The merge commit lists the paths in a `Protected-Paths:` trailer;
+- no commits from upstream (arinspunk).
 
-The last point needs Franco: he writes a comment on the PR that says exactly `franco-ok <full head sha>` (or merges himself). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. Using `--force` on a restart also needs him.
+The author decides the merge; nobody waits for Franco for a protected path. Those paths reach every agent at once, so they get the stricter review above, and a deploy that breaks them goes back by itself (see Rollback).
 
-By convention, not checked by any script: a PR that changes `code.js` says in its body whether it was checked live in Figma, and if it was not, its deploy waits until Franco is around.
+**What stays with Franco, and why:**
+
+- **Merges from upstream.** That code was written outside the fork, by someone no session reviewed with, and taking it or not is a choice about which project the fork follows, not a question a review can answer. He writes a comment on the PR that says exactly `franco-ok <full head sha>` (or merges himself). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. A `franco-ok` on the head also stands in for `Protected-Paths: checked`.
+- **`--force` on a restart.** It cuts the commands other agents have in flight, and a rollback can't give those back; the agents belong to other repos and tasks, so whether their work may be cut is decided by the person they work for. The normal path, waiting for quiet with `--wait`, never needs him.
+- **His account, credentials and machine**: GitHub settings and rulesets, tokens, Figma's login, and opening the Figma app with his session or unlocking his screen when a deploy needs the Figma menu. No agent has those.
+
+**`code.js` and live checks.** A PR that changes `code.js` says in its body whether it was checked live in Figma. If it was not, the deploy still goes: the plugin answers `ping` after the reload or the deploy rolls back. Once it is live, the author (or another agent) checks it with a read, or with writes only where its task allows, and reports what it saw. Nobody waits for Franco for that.
 
 ### What the script can't prevent
 
 Every agent uses Franco's GitHub account, so GitHub and the script see one person. The script can't tell apart:
 
 - a `franco-ok` written by Franco from one written by an agent. **An agent never writes `franco-ok`, not even when Franco says yes in a chat: he comments it himself.** The merge commit records the link to the comment (`Franco-OK: <url>`), not a claim that Franco wrote it;
-- a review by another session from one the author wrote with an invented session id;
+- a review by another session from one the author wrote with an invented session id, and a `Protected-Paths: checked` written without reading the files;
 - a merge through `pr-merge.mjs` from one with `gh pr merge` or the web. Those lack the `Merged-By-Session` trailer, and `ops-log.mjs` lists them as merged by hand.
 
 Those three are rules for agents, and the record is there so that breaking them shows. What GitHub can enforce on its own is the ruleset on `main` (required checks, squash only, no force push), **once Franco turns it on**; until then, nothing on GitHub's side stops a merge with red checks.
@@ -75,14 +89,14 @@ Those three are rules for agents, and the record is there so that breaking them 
 | Changed | Deploy does |
 |---|---|
 | `src/socket.ts` | build, restart the relay, check the plugin answers `ping` |
-| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file, check `ping` with a new `startedAt` |
-| `src/talk_to_figma_mcp/**` | build. Sessions pick it up on `/mcp` → Reconnect or a new session |
+| `src/claude_mcp_plugin/**` | build, reopen the plugin in its Figma file (if only `code.js` changed, wait up to 15 s for every plugin that answered before the move to reload by itself and report a `startedAt` later than the file change; then no menu or screen is needed), check `ping` with a new `startedAt` |
+| `src/talk_to_figma_mcp/**` | build, then publish it: open sessions change to it by themselves, each when it has no call in flight |
 | anything else | fast-forward and build |
 | `package.json`, `bun.lock` | also `bun install --frozen-lockfile` |
 
-After every build it starts the MCP server and asks it for its tools, so a build that leaves new sessions without tools is not recorded as `live-*`. It requires a `ping` only from the plugins that answered one right before the restart: with Figma closed there is nothing to check, and the tag says `ping: skipped`.
+After every build it starts the MCP server and asks it for its tools, so a build that leaves new sessions without tools is not recorded as `live-*`. When everything worked, the last step publishes the MCP server to the open sessions, waits up to 20 s and prints which version each one runs; `figma-restart.mjs sessions` prints the same at any time. Run it again a few minutes after a deploy: it also says which sessions went back because the new version failed later, or ended, and why. A deploy that fails publishes nothing. It requires a `ping` only from the plugins that answered one right before the restart: with Figma closed there is nothing to check, and the tag says `ping: skipped`.
 
-**Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. Before that second restart it gives commands in flight up to 60 s to finish, not the full quiet wait, because what is running is the broken version. Then it records a `rollback-*` tag and exits 1.
+**Rollback.** If the build fails, the MCP server doesn't start, or a plugin that answered doesn't answer within 45 s, it puts the live checkout back on the last completed deploy, rebuilds, and restarts again **only what it had restarted**. What it does and when is in the decision table in [restarting.md](restarting.md): in short, it goes back in the same run, and only postpones (moves nothing, exits 1, the next `deploy` finishes the rollback first) when an agent's command is in flight on a plugin that answers and does not finish within 60 s (`--rollback-wait`). Its own `ping`s never count as work, and a change that is only the MCP server or the dependencies goes back at once. Then it records a `rollback-*` tag and exits 1.
 
 **The commit stays on `main`**, so `deploy` refuses from then on, also for later merges, until a later commit says `Fixes-Rollback: rollback-YYYYMMDD-N`. Put that line in the body of the PR that fixes or reverts it: `pr-merge.mjs` copies it to the merge commit. If Franco merges by hand, it has to be in a commit message, on a line of its own, anywhere in the message.
 
@@ -90,7 +104,11 @@ If the cause was not the commit (Figma was being closed, the disk was full), `--
 
 **An interrupted deploy** (the process was killed) stays written down as pending. The next `deploy` starts it over from the last completed one, and restarts again what the interrupted one had restarted, even if `main` reverted that change since. If it was in the middle of a rollback, it finishes the rollback.
 
-**Exit codes.** 2: refused, nothing was restarted. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
+**Screen.** When a deploy needs the Figma menu (a plugin file other than `code.js` changed, the deploy continues an interrupted one, or the last rollback left plugins unchecked) and a plugin is connected (or one is still unchecked), a locked or unreadable screen makes `deploy` refuse with exit 2 before moving anything; it looks again right before moving. With only `code.js` changed it goes on, and if a plugin does not reload by itself it rolls back and says so. The plugins that answer are written down before the move, and a rollback restores only the ones that changed.
+
+**Plugins left unchecked.** `deploy`, `plugin` and `all` reopen them and remove from the list only the ones that answered. If a plugin's file was closed on purpose, the person running the script removes it with `--drop-unverified <channel>`; it is written in the output and in the tag.
+
+**Exit codes.** 2: refused. Usually nothing was restarted; if the relay stopped being quiet after the build, plugins may have reloaded with the new code and been put back, and the output says so. 1: something failed, and the output says what. Usually it is a rollback with its `rollback-*` tag; without a tag, either it failed before touching anything (no network for `git fetch`) or the rollback itself didn't finish, and running `deploy` again finishes it.
 
 ## The record
 
@@ -104,12 +122,13 @@ Everything is in git: there is no log file to conflict over.
   Author-Session: orca_session_id:…
   Reviewed-By-Session: orca_session_id:…
   Merged-By-Session: orca_session_id:…
+  Protected-Paths: src/socket.ts, package.json
   Franco-OK: https://github.com/…#issuecomment-…
   Fixes-Rollback: rollback-20261216-1
   Checks: https://github.com/…/actions/runs/…
   ```
 
-  `Franco-OK` and `Fixes-Rollback` are only there when they apply. A commit without `Merged-By-Session` was merged by hand. Title a hand-made merge `<title> (#N)`: the record takes the PR number from there, or from GitHub's `Merge pull request #N`.
+  `Protected-Paths`, `Franco-OK` and `Fixes-Rollback` are only there when they apply. A commit without `Merged-By-Session` was merged by hand. Title a hand-made merge `<title> (#N)`: the record takes the PR number from there, or from GitHub's `Merge pull request #N`.
 - **Deploys, restarts, rollbacks**: annotated tags pushed to origin, `live-YYYYMMDD-N`, `restart-YYYYMMDD-N` and `rollback-YYYYMMDD-N`. Each tag message is YAML:
 
   ```
