@@ -1,6 +1,6 @@
 # Outline and change subscription (proposal)
 
-Status: **proposal from a spike, not built**. The measurements and the recommendation are in [reviews/2026-12-23-figma-cache-spike.md](reviews/2026-12-23-figma-cache-spike.md). The prototype is on the branch `spike/figma-cache`.
+Status: **proposal from a spike, not built**. The measurements and the recommendation are in [reviews/2026-12-23-figma-cache-spike.md](reviews/2026-12-23-figma-cache-spike.md). The prototype is on the branch [`spike/figma-outline`](https://github.com/0xFrann/claude-talk-to-figma-mcp/tree/spike/figma-outline/spike/figma-outline).
 
 The plugin is a product of its own. It offers a general contract about a Figma file and knows nothing about who reads it: no consumer's files, names, statuses or repos. What a consumer does with the data lives in the consumer's repo.
 
@@ -66,8 +66,8 @@ The plugin keeps the log in memory only. Figma's plugin API offers no way to ask
 
 ## Rules for building it
 
-- **Listen with `documentchange`, not with the page's `nodechange`.** Measured on 2026-12-23: `nodechange` never reported a change to a component, nor a page created, renamed or deleted; `documentchange` reported all of them. It needs every page loaded first (`loadAllPagesAsync`).
-- **An event only means "something changed, scan again".** Resizing a main component also resizes its instances, on any page, and Figma sends no event for them. So one event makes every page due for a scan, and the changes come from comparing two scans, never from the event itself.
+- **Listen with `documentchange`, not with the page's `nodechange`.** Measured on 2026-12-23: a page's `nodechange` never reported a change to a component on it, and said nothing when other pages were created, renamed or deleted; `documentchange` reported all of them. It needs every page loaded first (`loadAllPagesAsync`).
+- **An event only means "something changed, scan again".** Resizing a main component also resized its instances on the same page, and Figma sent no event for them. Instances on other pages were not measured; assume the same. So one event makes every page due for a scan, and the changes come from comparing two scans, never from the event itself.
 - **Read-only by construction.** Only `GET`, and the relay turns each route into one fixed read command. No parameter can name a command. The subscriber never joins the channel.
 - **Only this Mac, and not web pages.** These routes don't send `Access-Control-Allow-Origin` and check the `Host` header; `/status` sends `*` today, and copying that would let any open web page read the file's outline. This does not separate programs on the same Mac: any of them can already join a channel on the WebSocket and write.
 - **Asking for changes must not count as work.** `figma-restart.mjs` waits until no command has run for 2 minutes, so a consumer that polls through the command queue would block every deploy. The plugin sends its changes to the relay, the relay keeps the recent ones in memory and answers from there. Only the outline goes through the queue. If the relay restarts, the consumer gets a `resync`.
