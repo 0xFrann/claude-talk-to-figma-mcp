@@ -1,12 +1,16 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/applied";
-import { joinChannel } from "../utils/websocket";
+import { joinChannel, leaveChannel } from "../utils/websocket";
+import { ensurePluginInFile, findChannel, openWhenUnlocked, parseFileKey } from "../utils/connect-file";
+import { FileInfo, ScreenLockedError } from "../utils/plugin-autolaunch";
 import { filterFigmaNode } from "../utils/figma-helpers";
 import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
 
 // WHY: the default command timeout is 300000 ms; a stuck plugin must not hold get_document_info for 5 minutes (same 12 s as joinChannel's ping).
 const PING_TIMEOUT_MS = 12000;
+
+const describeFile = (file: FileInfo) => `file "${file.fileName}", fileKey ${file.fileKey || "not given by Figma"}`;
 
 /**
  * Register document-related tools to the MCP server
@@ -434,13 +438,13 @@ export function registerDocumentTools(server: McpServer): void {
         }
 
         // Use joinChannel instead of sendCommandToFigma to ensure currentChannel is updated
-        await joinChannel(channel);
+        const file = await joinChannel(channel);
 
         return {
           content: [
             {
               type: "text",
-              text: `Successfully joined channel: ${channel}`,
+              text: `Successfully joined channel: ${channel} (${describeFile(file)})`,
             },
           ],
         };
@@ -452,6 +456,42 @@ export function registerDocumentTools(server: McpServer): void {
               text: `Error joining channel: ${error instanceof Error ? error.message : String(error)}`,
             },
           ],
+        };
+      }
+    }
+  );
+
+  server.tool(
+    "connect_file",
+    "Connect to a Figma file from its link or fileKey, also one never used before; no channel needed. Finds the plugin already running in that file, or opens the file and starts the plugin (macOS), checks that the plugin's fileKey is the one asked for and joins its channel. Returns channel, fileKey and fileName. From then on every command is refused with WRONG_FILE if the plugin is in another file. With the Mac's screen locked it connects only to a file whose plugin is already running; otherwise it answers NOT CONNECTED: call it again when the screen is unlocked (this session also tries to open the plugin by itself then).",
+    {
+      file: z.string().describe("Link to the Figma file (https://www.figma.com/design/<fileKey>/...) or its fileKey"),
+    },
+    async ({ file }) => {
+      leaveChannel();
+      try {
+        const fileKey = parseFileKey(file);
+        try {
+          const channel = (await findChannel(fileKey)) || (await ensurePluginInFile(fileKey));
+          const joined = await joinChannel(channel, fileKey);
+          return {
+            content: [{ type: "text", text: JSON.stringify({ connected: true, channel, fileKey, fileName: joined.fileName }) }],
+          };
+        } catch (error) {
+          if (!(error instanceof ScreenLockedError)) throw error;
+          openWhenUnlocked(fileKey);
+          return {
+            isError: true,
+            content: [{
+              type: "text",
+              text: `NOT CONNECTED to ${fileKey}: ${error.message}. Call connect_file again when the screen is unlocked; until this server is closed or updated, it also opens the plugin in that file by itself then.`,
+            }],
+          };
+        }
+      } catch (error) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Error connecting to the file: ${error instanceof Error ? error.message : String(error)}` }],
         };
       }
     }

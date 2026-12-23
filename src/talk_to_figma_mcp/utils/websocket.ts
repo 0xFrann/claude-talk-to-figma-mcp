@@ -3,13 +3,18 @@ import { v4 as uuidv4 } from "uuid";
 import { logger } from "./logger";
 import { serverUrl, defaultPort, WS_URL, reconnectInterval } from "../config/config";
 import { FigmaCommand, FigmaResponse, CommandProgressUpdate, PendingRequest, ProgressMessage } from "../types";
-import { launchPlugin, rememberFile, isPluginMissingError, autolaunchEnabled } from "./plugin-autolaunch";
+import { FileInfo, ScreenLockedError, getRememberedFile, rememberFile, isPluginMissingError, autolaunchEnabled } from "./plugin-autolaunch";
+import { ensurePluginInFile, openWhenUnlocked } from "./connect-file";
 import { inheritedChannel, tellKeeper } from "./keeper-link";
 
 // WebSocket connection and request tracking
 let ws: WebSocket | null = null;
 let currentChannel: string | null = null;
 let lastJoinedChannel: string | null = inheritedChannel;
+
+// The file this session joined. It goes with every command, and the plugin refuses a command meant for
+// another file. Null when Figma gave no key.
+let joinedFileKey: string | null = (inheritedChannel && getRememberedFile(inheritedChannel)?.fileKey) || null;
 
 // Stable session ID for this MCP process — survives reconnections.
 // Sent in join messages so the server can deduplicate reconnecting agents
@@ -195,11 +200,12 @@ export function connectToFigma(port: number = defaultPort) {
 }
 
 /**
- * Join a specific channel in Figma.
+ * Join a specific channel in Figma. From then on every command is for the file the plugin reports here.
  * @param channelName - Name of the channel to join
- * @returns Promise that resolves when successfully joined the channel
+ * @param fileKey - The file that must be on that channel; with another one there the join fails
+ * @returns The file on that channel, as the plugin reports it
  */
-export async function joinChannel(channelName: string): Promise<void> {
+export async function joinChannel(channelName: string, fileKey?: string): Promise<FileInfo> {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     throw new Error("Not connected to Figma");
   }
@@ -207,20 +213,26 @@ export async function joinChannel(channelName: string): Promise<void> {
   try {
     await sendRaw("join", { channel: channelName });
     currentChannel = channelName;
+    joinedFileKey = fileKey || null;
 
     try {
-      await sendCommandToFigma("ping", {}, 12000);
+      const file = ((await sendCommandToFigma("ping", {}, 12000)) || {}) as FileInfo;
+      if (currentChannel !== channelName) throw new Error("this session joined another channel meanwhile");
+      if (fileKey && file.fileKey !== fileKey) {
+        throw new Error(`the plugin there is in file ${file.fileKey || "without a key"}, not ${fileKey}`);
+      }
+      joinedFileKey = file.fileKey || null;
       lastJoinedChannel = channelName;
       tellKeeper({ channel: channelName });
       logger.info(`Joined channel: ${channelName}`);
+      return file;
     } catch (verificationError) {
-      currentChannel = null;
-      tellKeeper({ channel: null });
+      if (currentChannel === channelName) leaveChannel();
       const errorMsg = verificationError instanceof Error
         ? verificationError.message
         : String(verificationError);
       logger.error(`Failed to verify channel ${channelName}: ${errorMsg}`);
-      throw new Error(`Failed to verify connection to channel "${channelName}". The Figma plugin may not be connected to this channel.`);
+      throw new Error(`Failed to verify connection to channel "${channelName}": ${errorMsg}`);
     }
   } catch (error) {
     logger.error(`Failed to join channel: ${error instanceof Error ? error.message : String(error)}`);
@@ -228,10 +240,18 @@ export async function joinChannel(channelName: string): Promise<void> {
   }
 }
 
+/** Stop sending commands anywhere until the next join. */
+export function leaveChannel(): void {
+  currentChannel = null;
+  lastJoinedChannel = null;
+  joinedFileKey = null;
+  tellKeeper({ channel: null });
+}
+
 function rejoinChannel(channelName: string): void {
   sendRaw("join", { channel: channelName }, 10000)
     .then(() => {
-      if (!currentChannel) currentChannel = channelName;
+      if (!currentChannel && lastJoinedChannel === channelName) currentChannel = channelName;
       logger.info(`Rejoined channel ${channelName} after reconnecting`);
     })
     .catch((error) => {
@@ -260,59 +280,66 @@ export async function sendCommandToFigma(
   params: unknown = {},
   timeoutMs: number = 300000
 ): Promise<unknown> {
-  try {
+  // The file this command is for. The session may join another one while the plugin is being opened.
+  const channel = currentChannel;
+  const fileKey = joinedFileKey;
+  const send = async () => {
     const result = await sendRaw(command, params, timeoutMs);
-    if (command === "ping" && currentChannel) rememberFile(currentChannel, result);
+    if (command === "ping" && channel) rememberFile(channel, result);
     return result;
+  };
+  try {
+    return await send();
   } catch (error) {
-    if (command === "join" || !currentChannel || !isPluginMissingError(error) || !autolaunchEnabled()) {
+    if (command === "join" || !channel || !isPluginMissingError(error) || !autolaunchEnabled()) {
       throw error;
     }
-    await ensurePlugin(currentChannel, error as Error);
-    const result = await sendRaw(command, params, timeoutMs);
-    if (command === "ping") rememberFile(currentChannel, result);
-    return result;
+    await ensurePlugin(channel, fileKey, error as Error);
+    if (currentChannel !== channel || joinedFileKey !== fileKey) {
+      throw new Error(`${command} was not run: this session moved from channel "${channel}" to another one while its plugin was being opened`);
+    }
+    return send();
   }
 }
 
-// One relaunch at a time; concurrent commands wait on the same attempt.
-let pluginLaunch: Promise<void> | null = null;
+// Concurrent commands for a channel wait on the same attempt.
+const pluginLaunches = new Map<string, Promise<void>>();
 
 /**
- * The plugin isn't on the channel (e.g. Figma restarted overnight): open it in
- * the right file and wait until it answers a ping on this channel.
+ * The plugin isn't on the channel (e.g. Figma restarted overnight): open it in the channel's file.
+ * With the screen locked that can't be done, so it is left to happen on the unlock.
  */
-function ensurePlugin(channel: string, original: Error): Promise<void> {
-  if (!pluginLaunch) {
-    pluginLaunch = (async () => {
-      let summary: string;
+function ensurePlugin(channel: string, joinedKey: string | null, original: Error): Promise<void> {
+  let launch = pluginLaunches.get(channel);
+  if (!launch) {
+    launch = (async () => {
+      const fileKey = joinedKey || getRememberedFile(channel)?.fileKey;
+      if (!fileKey) {
+        throw new Error(`${original.message}. No Figma file is known for channel "${channel}": use connect_file with the file's link.`);
+      }
+      let opened: string;
       try {
-        summary = await launchPlugin(channel);
+        opened = await ensurePluginInFile(fileKey);
       } catch (e) {
+        if (e instanceof ScreenLockedError) {
+          openWhenUnlocked(fileKey);
+          throw new Error(`${original.message}, and ${e.message}. Try again when the screen is unlocked.`);
+        }
         throw new Error(
-          `${original.message}. Tried to reopen the Figma plugin automatically but failed: ` +
+          `${original.message}. Tried to open the Figma plugin in file ${fileKey} but failed: ` +
             `${e instanceof Error ? e.message : String(e)}. Open the plugin in Figma manually.`
         );
       }
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        try {
-          rememberFile(channel, await sendRaw("ping", {}, 5000));
-          logger.info(`Plugin autolaunch: plugin is back on channel ${channel}`);
-          return;
-        } catch {
-          // not yet
-        }
+      if (opened !== channel) {
+        throw new Error(`${original.message}. File ${fileKey} is on channel "${opened}" now: join it with connect_file or join_channel.`);
       }
-      throw new Error(
-        `${original.message}. Reopened the Figma plugin (${summary}) but it did not join channel ` +
-          `"${channel}" within 30s — it may be on a different channel or file. Check the plugin in Figma.`
-      );
+      logger.info(`Plugin autolaunch: plugin is back on channel ${channel}`);
     })().finally(() => {
-      pluginLaunch = null;
+      pluginLaunches.delete(channel);
     });
+    pluginLaunches.set(channel, launch);
   }
-  return pluginLaunch;
+  return launch;
 }
 
 function sendRaw(
@@ -348,6 +375,7 @@ function sendRaw(
         params: {
           ...(params as any),
           commandId: id, // Include the command ID in params
+          ...(command !== "join" && joinedFileKey ? { expectedFileKey: joinedFileKey } : {}),
         },
       },
     };

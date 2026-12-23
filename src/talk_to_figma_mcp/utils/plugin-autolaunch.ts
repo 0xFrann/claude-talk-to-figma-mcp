@@ -3,25 +3,25 @@ import os from "os";
 import path from "path";
 import { execFile } from "child_process";
 import { logger } from "./logger";
+import { sleep } from "./sleep";
 
 /**
- * Reopens the Figma plugin when it is not connected (macOS only).
+ * Opens the Figma plugin in a file, by the file's key (macOS only).
  *
- * Figma never reopens plugins after it restarts (e.g. a macOS update reboots the
- * Mac overnight), so an agent dispatched later finds nobody on the channel.
- * Plugins can't be started through any API, so this drives the Figma desktop UI:
+ * Figma never reopens plugins after it restarts, and no API starts them, so this drives the desktop app:
  *
- *   1. Start Figma if it isn't running.
- *   2. Focus the right file: `open figma://file/<fileKey>` (the plugin reports
- *      its fileKey/fileName on ping; we remember them per channel on disk).
- *      Then check the window title (= active tab name) matches the file name;
- *      if not (or no fileKey yet), cycle Window → Select Next Tab until it does.
- *   3. Click Plugins → Development → <plugin name> (fallback: Run last plugin).
+ *   1. `open figma://file/<fileKey>` opens the file's tab, or brings it to the front. The key is the only
+ *      thing that says which file: names repeat ("Untitled").
+ *   2. Click Plugins → Development → <plugin name>, only after seeing the front tab change: in any other
+ *      file the click would restart the plugin and cut another agent's command.
  *
- * The plugin keeps one channel per file, so once it opens it rejoins the same
- * channel by itself. Needs Accessibility permission for the app running the MCP
- * server (System Settings → Privacy & Security → Accessibility).
+ * Step 1 works with the screen locked; step 2 does not. macOS delivers the click, but Figma hands a plugin
+ * menu action to its focused window, and a locked Mac has none, so Figma drops it without an error.
+ * Nothing here gets around the lock: callers wait for the unlock (connect-file.ts).
  *
+ * Which file the plugin really opened in is checked by the caller, with the fileKey the plugin reports.
+ *
+ * Needs Accessibility permission for the app running the MCP server (System Settings → Privacy & Security).
  * Disable with FIGMA_PLUGIN_AUTOLAUNCH=0. Plugin menu name: FIGMA_PLUGIN_MENU_NAME.
  */
 
@@ -33,10 +33,15 @@ export interface FileInfo {
 
 const STATE_DIR = path.join(os.homedir(), ".claude-talk-to-figma");
 const STATE_FILE = path.join(STATE_DIR, "files.json");
+const LAUNCH_LOCK = path.join(STATE_DIR, "launch.lock");
 const PLUGIN_MENU_NAME = process.env.FIGMA_PLUGIN_MENU_NAME || "Claude Talk to Figma Plugin";
-const THROTTLE_MS = 60_000;
 
-let lastAttempt = 0;
+export class ScreenLockedError extends Error {
+  constructor() {
+    super("the Mac's screen is locked, and Figma only starts a plugin from its menu with the screen unlocked");
+    this.name = "ScreenLockedError";
+  }
+}
 
 export function autolaunchEnabled(): boolean {
   return process.platform === "darwin" && process.env.FIGMA_PLUGIN_AUTOLAUNCH !== "0";
@@ -57,12 +62,9 @@ export function rememberFile(channel: string, info: unknown): void {
   try {
     const state = readState();
     const prev = state[channel];
-    if (prev && prev.fileKey === i.fileKey && prev.fileName === i.fileName) return;
-    state[channel] = {
-      fileKey: i.fileKey || prev?.fileKey,
-      fileName: i.fileName || prev?.fileName,
-      updatedAt: new Date().toISOString(),
-    };
+    const fileKey = i.fileKey || undefined;
+    if (prev && prev.fileKey === fileKey && prev.fileName === i.fileName) return;
+    state[channel] = { fileKey, fileName: i.fileName, updatedAt: new Date().toISOString() };
     fs.mkdirSync(STATE_DIR, { recursive: true });
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
   } catch (e) {
@@ -84,101 +86,123 @@ function run(cmd: string, args: string[], timeoutMs = 15_000): Promise<string> {
 }
 
 const osa = (script: string) => run("osascript", ["-e", script]);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const inFigma = (what: string) => osa(`tell application "System Events" to tell process "Figma" to ${what}`);
 
-async function figmaRunning(): Promise<boolean> {
-  const out = await osa('application "Figma" is running').catch(() => "false");
-  return out === "true";
+export async function screenLocked(): Promise<boolean> {
+  const out = await run("ioreg", ["-n", "Root", "-d1", "-a"]);
+  return /<key>CGSSessionScreenIsLocked<\/key>\s*<true\/>/.test(out);
 }
 
-async function frontWindowTitle(): Promise<string | null> {
-  return osa(
-    'tell application "System Events" to tell process "Figma" to get name of front window'
-  ).catch(() => null);
+async function hasWindow(): Promise<boolean> {
+  return Number(await inFigma("get count of windows").catch(() => "0")) > 0;
 }
 
-/** "Untitled – Figma" / "Untitled" → compare loosely against the file name. */
-function titleMatches(title: string | null, fileName: string): boolean {
-  if (!title) return false;
-  const t = title.trim();
-  return t === fileName || t.startsWith(fileName + " ") || t.startsWith(fileName + " –");
+/** The title of the tab in front: the Window menu ends with the open windows, also with the screen locked. */
+async function frontTitle(): Promise<string | null> {
+  return inFigma('get name of last menu item of menu 1 of menu bar item "Window" of menu bar 1').catch(() => null);
 }
 
-async function waitForTitle(fileName: string, tries: number): Promise<boolean> {
+/** The title once it is no longer `title`, or null if it stays. */
+async function titleAfter(title: string | null, tries: number): Promise<string | null> {
   for (let i = 0; i < tries; i++) {
-    if (titleMatches(await frontWindowTitle(), fileName)) return true;
-    await sleep(500);
+    const now = await frontTitle();
+    if (now && now !== title) return now;
+    await sleep(250);
   }
-  return false;
+  return null;
 }
 
-const NEXT_TAB = `tell application "Figma" to activate
-tell application "System Events" to tell process "Figma" to click menu item "Select Next Tab" of menu 1 of menu bar item "Window" of menu bar 1`;
+/**
+ * Bring the file's tab to the front, and throw unless the front tab changed because of it.
+ * Figma tells outside which tab is in front only by its name, and two files can have the same one, so
+ * this goes through Figma's home: from there, opening any file changes the title.
+ */
+async function showFile(fileKey: string): Promise<string> {
+  const before = await frontTitle();
+  await run("open", ["figma://files/recents-and-sharing"]);
+  const home = (await titleAfter(before, 12)) || before; // unchanged when it already was at home
+  await run("open", [`figma://file/${fileKey}`]);
+  const title = await titleAfter(home, 40);
+  if (!title) throw new Error("Figma did not bring that file to the front, so its plugin menu was not touched");
+  return title;
+}
 
-async function focusFile(file: FileInfo | null): Promise<string> {
-  if (!file) return "file unknown for this channel; using the active Figma tab";
-  if (file.fileKey) {
-    await run("open", [`figma://file/${file.fileKey}`]);
-    if (!file.fileName) {
-      await sleep(3000);
-      return `opened figma://file/${file.fileKey}`;
-    }
-    if (await waitForTitle(file.fileName, 20)) return `focused tab "${file.fileName}" via fileKey`;
-  }
-  if (!file.fileName) throw new Error("no file name to look for");
-  if (await waitForTitle(file.fileName, 1)) return `tab "${file.fileName}" already active`;
-  // Cycle through the open tabs looking for the file by name.
-  const first = await frontWindowTitle();
-  for (let i = 0; i < 30; i++) {
-    await osa(NEXT_TAB);
-    await sleep(700);
-    const title = await frontWindowTitle();
-    if (titleMatches(title, file.fileName)) return `switched to tab "${file.fileName}"`;
-    if (title === first) break; // went all the way around
-  }
-  throw new Error(
-    `could not find an open Figma tab named "${file.fileName}" (front tab is "${await frontWindowTitle()}")`
+/**
+ * Open the file's tab and click the plugin's menu item once. Clicking it where the plugin already runs
+ * restarts it. Resolves with what was done; it does not know if the plugin started.
+ */
+export async function openPlugin(fileKey: string): Promise<string> {
+  if (!autolaunchEnabled()) throw new Error("plugin autolaunch is disabled or this is not macOS");
+  if (await screenLocked()) throw new ScreenLockedError();
+
+  await run("open", ["-a", "Figma"]);
+  for (let i = 0; i < 60 && !(await hasWindow()); i++) await sleep(500);
+  const title = await showFile(fileKey);
+  await sleep(1000);
+
+  if (await screenLocked()) throw new ScreenLockedError();
+  if (!(await hasWindow())) throw new Error("Figma has no open window");
+  if ((await frontTitle()) !== title) throw new Error("another tab came to the front in Figma, so its plugin menu was not touched");
+  await inFigma(
+    `click menu item "${PLUGIN_MENU_NAME}" of menu 1 of menu item "Development" of menu 1 of menu bar item "Plugins" of menu bar 1`
   );
+  const summary = `opened figma://file/${fileKey} and ran "${PLUGIN_MENU_NAME}"`;
+  logger.info(`Plugin autolaunch: ${summary}`);
+  return summary;
 }
 
-async function clickPluginMenu(): Promise<string> {
-  const dev = `menu item "${PLUGIN_MENU_NAME}" of menu 1 of menu item "Development" of menu 1 of menu bar item "Plugins" of menu bar 1`;
-  const last = `menu item "Run last plugin" of menu 1 of menu bar item "Plugins" of menu bar 1`;
+function lockHolder(file: string): { pid: number; alive: boolean } | null {
+  let pid: number;
   try {
-    await osa(`tell application "Figma" to activate
-tell application "System Events" to tell process "Figma" to click ${dev}`);
-    return `ran "${PLUGIN_MENU_NAME}"`;
+    pid = Number(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  try {
+    process.kill(pid, 0); // pid 0 (a lock still being written) counts as alive
+    return { pid, alive: true };
   } catch (e) {
-    logger.warn(`Plugin autolaunch: development menu item failed (${e}); trying "Run last plugin"`);
-    await osa(`tell application "Figma" to activate
-tell application "System Events" to tell process "Figma" to click ${last}`);
-    return `ran "Run last plugin"`;
+    return { pid, alive: (e as NodeJS.ErrnoException).code === "EPERM" };
+  }
+}
+
+/** Remove the lock a dead process left. If another process replaced it meanwhile, put that one back. */
+function clearDeadLock(pid: number): void {
+  const taken = `${LAUNCH_LOCK}.${process.pid}`;
+  try {
+    fs.renameSync(LAUNCH_LOCK, taken);
+    if (lockHolder(taken)?.pid !== pid) fs.linkSync(taken, LAUNCH_LOCK);
+  } catch {
+    // another process cleared it first
+  } finally {
+    fs.rmSync(taken, { force: true });
   }
 }
 
 /**
- * Try to bring the plugin up in the file for `channel`. Resolves with a short
- * description of what was done; throws if it couldn't. Throttled to once a minute.
+ * Only one process at a time may drive Figma's window: with two, one opens its tab between the other's
+ * tab and click, and the plugin starts in the wrong file. Every session has its own MCP server.
  */
-export async function launchPlugin(channel: string | null): Promise<string> {
-  if (!autolaunchEnabled()) throw new Error("plugin autolaunch disabled or not on macOS");
-  const now = Date.now();
-  if (now - lastAttempt < THROTTLE_MS) throw new Error("plugin autolaunch already attempted in the last minute");
-  lastAttempt = now;
-
-  const steps: string[] = [];
-  if (!(await figmaRunning())) {
-    await run("open", ["-a", "Figma"]);
-    for (let i = 0; i < 60 && !(await frontWindowTitle()); i++) await sleep(500);
-    await sleep(3000); // let the restored tabs load
-    steps.push("started Figma");
+export async function withLaunchLock<T>(work: () => Promise<T>, waitMs = 120_000): Promise<T> {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const until = Date.now() + waitMs;
+  for (;;) {
+    try {
+      fs.writeFileSync(LAUNCH_LOCK, String(process.pid), { flag: "wx" });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const holder = lockHolder(LAUNCH_LOCK);
+    if (holder && !holder.alive) clearDeadLock(holder.pid);
+    else if (Date.now() >= until) throw new Error("another session is still opening a Figma file; try again in a minute");
+    else await sleep(500);
   }
-  steps.push(await focusFile(channel ? getRememberedFile(channel) : null));
-  await sleep(1000);
-  steps.push(await clickPluginMenu());
-  const summary = steps.join(", ");
-  logger.info(`Plugin autolaunch: ${summary}`);
-  return summary;
+  try {
+    return await work();
+  } finally {
+    fs.rmSync(LAUNCH_LOCK, { force: true });
+  }
 }
 
 /** Errors that mean "nobody is on the channel" (safe to relaunch and retry). */
