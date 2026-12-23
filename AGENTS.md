@@ -36,7 +36,7 @@ The **live checkout** is the one in the MCP config (path in [docs/ops.md](docs/o
 | `tests/integration/*-tools.test.ts` | MCP tools with `sendCommandToFigma` mocked: schema, payload, result text |
 | `COMMANDS.md` | the tool reference agents read |
 | `CAPABILITY-GAPS.md` | the backlog: what agents needed and could not do |
-| `docs/` | [ops.md](docs/ops.md), [one-version.md](docs/one-version.md), [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [token-architecture-notes.md](docs/token-architecture-notes.md) |
+| `docs/` | [ops.md](docs/ops.md), [one-version.md](docs/one-version.md), [adding-a-tool.md](docs/adding-a-tool.md), [restarting.md](docs/restarting.md), [outline-subscription.md](docs/outline-subscription.md) (proposal), [token-architecture-notes.md](docs/token-architecture-notes.md) |
 
 ## Build and test
 
