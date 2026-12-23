@@ -149,6 +149,7 @@ figma.ui.onmessage = async (msg) => {
     case "execute-command":
       // Execute commands received from UI (which gets them from WebSocket)
       try {
+        checkExpectedFile(msg.params);
         const result = await handleCommand(msg.command, msg.params);
         // Send result back to UI
         figma.ui.postMessage({
@@ -1499,6 +1500,14 @@ async function getDesignContext(params) {
     warnings: context.warnings,
     truncated: context.truncated
   };
+}
+
+// The agent says which file it means: nothing runs, not even a read, if the plugin is in another one.
+function checkExpectedFile(params) {
+  const expected = params && params.expectedFileKey;
+  if (!expected || expected === figma.fileKey) return;
+  throw new Error("WRONG_FILE: this command is for file " + expected + ", but the plugin on this channel is in " +
+    (figma.fileKey || "a file without a key") + " (" + figma.root.name + "). Nothing was done. Connect again with connect_file.");
 }
 
 async function handleCommand(command, params) {

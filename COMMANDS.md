@@ -15,13 +15,16 @@ Complete reference of the tools Claude can use to interact with Figma.
 | `get_nodes_info` | Multiple elements info (also depth-limited) | Batch inspection |
 | `scan_text_nodes` | Find all text nodes | Text audit and update |
 | `get_styles` | Document styles; text styles include `lineHeight`, `letterSpacing`, `paragraphSpacing`, `fontName` and named `boundVariables` | Color and text style audit |
-| `join_channel` | Connect to Figma | Establish communication |
+| `connect_file` | Connect to a file from its link or `fileKey` (`file`), new files included. Joins the plugin already running there or opens it (macOS), and checks the plugin's `fileKey`. With the screen locked it answers `NOT CONNECTED` unless the plugin is already running, and opens it on the unlock | Start working in a Figma link you were given |
+| `join_channel` | Connect to Figma by channel id; answers with the `fileKey` and name of the file there | Establish communication |
 | `export_node_as_image` | Export assets | Generate design assets |
 | `get_pages` | List pages | View all document pages |
 | `create_page` | Create page | Add a new page to the document |
 | `delete_page` | Delete page | Remove a specific page |
 | `rename_page` | Rename page | Change a page's name |
 | `set_current_page` | Switch page | Go to a specific page |
+
+After `connect_file` or `join_channel`, every command carries the `fileKey` of the file that was joined (`expectedFileKey`). If the plugin on that channel is in another file it answers `WRONG_FILE` and does nothing. Scripts that talk to the relay can send `expectedFileKey` in `params` too.
 
 `find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A page stops near 48 KB. A removed or moved last node fails with `CURSOR_STALE`; if only its siblings were reordered the pages can skip or repeat nodes.
 
