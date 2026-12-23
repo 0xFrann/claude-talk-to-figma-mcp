@@ -269,6 +269,26 @@ describe("get_node_info and get_nodes_info keep the prototype links", () => {
     expect(seen.skipped).toEqual({ VECTOR: 1 });
   });
 
+  it("keeps the links of the layers left as stubs when the node budget runs out", async () => {
+    const h = createHarness();
+    const filler = Array.from({ length: 1400 }, (_, i) => ({ id: `f${i}`, type: "RECTANGLE", name: "f" }));
+    const frame = (id: string, children: any[]) => {
+      const node = h.mk(id, "FRAME", {});
+      node.exportAsync = async () => ({ document: { id, type: "FRAME", name: id, children } });
+    };
+    frame("1:1", filler);
+    frame("2:1", [
+      ...filler,
+      { id: "2:2", type: "FRAME", name: "A", interactions: [click("9:2")] },
+      { id: "2:3", type: "VECTOR", name: "V", interactions: [click("9:3")] },
+    ]);
+    const answer = await h.run("get_nodes_info", { nodeIds: ["1:1", "2:1"] });
+    const second = answer[1].document;
+    expect(second.truncated).toBe(true);
+    expect(second.children.find((c: any) => c.id === "2:2").interactions).toEqual([click("9:2")]);
+    expect(second.children.find((c: any) => c.id === "2:3").interactions).toEqual([click("9:3")]);
+  });
+
   it("gives the same stubs beyond depth in both reads", async () => {
     const small = createHarness();
     const sroot = small.mk("1:1", "FRAME", {});

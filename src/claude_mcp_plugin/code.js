@@ -2498,7 +2498,7 @@ function pruneExportedDoc(doc, depth, level, ctx) {
     for (let i = 0; i < doc.children.length; i++) {
       const c = doc.children[i];
       if (ctx.budget.left <= 0) {
-        kept.push(childStub(c));
+        kept.push(exportedStub(c));
         ctx.truncated = true;
         continue;
       }
