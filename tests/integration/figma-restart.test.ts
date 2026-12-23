@@ -356,6 +356,39 @@ describe("figma-restart: a relay that outlives the session that started it", () 
     expect(f.relayInherited("ORCA_PROVIDER_TREE")).toBe(false);
   });
 
+  it.each(["launchctl hangs", "its bun is gone"])("start: does not hang with the lock when launchd cannot run the job (%s), and says how to repair it", async (why) => {
+    expect((await f.run("install-service", "--idle", "1").done).code).toBe(0);
+    f.pauseService();
+    process.kill(f.relayPid()!, "SIGKILL");
+    await until("the relay to stop", () => !f.relayPid());
+    if (why === "launchctl hangs") {
+      f.launchctlHangs();
+      f.env.FIGMA_RESTART_LAUNCHCTL_TIMEOUT_MS = "1000";
+    } else {
+      const plist = fs.readFileSync(f.servicePlist(), "utf8");
+      fs.writeFileSync(f.servicePlist(), plist.replace(/(<string>relay<\/string>\s*<string>).*(<\/string>)/, "$1/gone/bun$2"));
+    }
+    const r = await f.run("start").done;
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(why === "launchctl hangs" ? "launchctl kickstart did not finish in 1 s" : "/gone/bun, is gone");
+    expect(r.out).toContain("install-service --repo");
+    expect(f.relayPid()).not.toBeNull();
+    expect(fs.existsSync(path.join(f.env.HOME!, ".claude-talk-to-figma/restart.lock"))).toBe(false);
+  });
+
+  it("the file launchd writes stays under its limit while the relay cannot start", async () => {
+    expect((await f.run("install-service", "--idle", "1").done).code).toBe(0);
+    const file = path.join(f.dir, "claude-talk-to-figma-socket.log");
+    fs.appendFileSync(file, "failed try\n".repeat(100_000));
+    const pid = f.relayPid();
+    process.kill(pid!, "SIGKILL");
+    await until("the relay to come back", () => { const p = f.relayPid(); return p !== pid && p; });
+    expect(fs.readFileSync(`${file}.1`, "utf8")).toContain("failed try");
+    process.kill(f.relayPid()!, "SIGKILL");
+    await until("a new file", () => fs.existsSync(file) && fs.statSync(file).size > 0);
+    expect(fs.statSync(file).size).toBeLessThan(10_000);
+  });
+
   it("install-service: puts a detached relay back when launchd refuses the job", async () => {
     await f.startRelay();
     f.launchctlFails();

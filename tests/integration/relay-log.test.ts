@@ -185,7 +185,7 @@ describe("relay log: files", () => {
     expect(readLog().slice(before.length)).not.toMatch(/Ignoring|running on port|was killed/);
   }, 20000);
 
-  it.each(["SIGTERM", "SIGHUP"] as const)("writes one line for %s, and the next relay does not call it a kill", async (signal) => {
+  it.each(["SIGTERM", "SIGINT"] as const)("writes one line for %s, and the next relay does not call it a kill", async (signal) => {
     await startRelay(SOURCE);
     relay!.kill(signal);
     await new Promise((resolve) => relay!.once("exit", resolve));
@@ -194,12 +194,24 @@ describe("relay log: files", () => {
     expect(readLog()).not.toContain("was killed");
   }, 20000);
 
+  it("survives SIGHUP when it was started with nohup", async () => {
+    relay = spawn("nohup", ["bun", "run", SOURCE], {
+      env: { ...process.env, FIGMA_SOCKET_PORT: String(port), FIGMA_SOCKET_LOG_DIR: workdir },
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    await waitFor(() => connect().then(() => true, () => false));
+    relay.kill("SIGHUP");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(relay.exitCode ?? relay.signalCode).toBeNull();
+    await connect();
+  }, 20000);
+
   it("says that the relay before it was killed", async () => {
     await startRelay(SOURCE);
     relay!.kill("SIGKILL");
     await new Promise((resolve) => relay!.once("exit", resolve));
     await startRelay(SOURCE);
-    expect(readLog()).toMatch(/\[WARN\] The relay before this one was killed \(SIGKILL\) or crashed: .* at \d{4}-\d\d-\d\dT[\d:.]+Z/);
+    expect(readLog()).toMatch(/\[WARN\] The relay before this one was killed \(SIGKILL, SIGHUP\) or crashed: .* at \d{4}-\d\d-\d\dT[\d:.]+Z/);
   }, 20000);
 
   it("keeps working when the log cannot be written, and says it once", async () => {

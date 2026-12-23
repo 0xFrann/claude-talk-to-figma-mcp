@@ -58,11 +58,11 @@ function lastLogText(bytes: number): string {
 function startLogFile(): void {
   const lines = linesBeforeStart ?? [];
   linesBeforeStart = null;
-  // WHY: SIGKILL cannot be caught, so only the next relay can report it.
+  // WHY: SIGKILL cannot be caught, and catching SIGHUP would undo nohup, so only the next relay can report them.
   const tail = lastLogText(64 * 1024).trimEnd();
   const lastRun = tail.slice(Math.max(0, tail.lastIndexOf("server running on port")));
   if (lastRun && !lastRun.includes(STOPPING)) {
-    logger.warn(`The relay before this one was killed (SIGKILL) or crashed: it left no stop line. Its last line was at ${tail.split("\n").pop()!.slice(0, 24)}`);
+    logger.warn(`The relay before this one was killed (SIGKILL, SIGHUP) or crashed: it left no stop line. Its last line was at ${tail.split("\n").pop()!.slice(0, 24)}`);
   }
   lines.forEach(appendToLogFile);
 }
@@ -999,7 +999,7 @@ logger.info(`Claude to Figma WebSocket server running on port ${server.port}, lo
 startLogFile();
 logger.info(`Status endpoint available at http://localhost:${server.port}/status`);
 
-for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
     logger.info(`${signal}: closing ${stats.activeConnections} ${STOPPING}`);
     channels.forEach((clients) => clients.forEach((client) => {

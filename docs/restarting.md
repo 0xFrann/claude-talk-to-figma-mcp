@@ -33,6 +33,9 @@ So on macOS launchd keeps it: `node scripts/figma-restart.mjs install-service --
 - Without the service (another system, or before installing it) the relay starts detached with only a few variables (`HOME`, `TMPDIR`, `FIGMA_SOCKET_*`…), so no session claims it. Nothing brings it back if it dies until the next session or script starts it.
 - `figma-restart.mjs status` says which of the two it is. `uninstall-service` goes back.
 - **A client's script must not run `dist/socket.js` itself.** It runs `node scripts/figma-restart.mjs start --repo <live checkout>`, which does nothing when a relay is up and otherwise starts it the right way.
+- What launchd captures goes to `claude-talk-to-figma-socket.log`, in the user's own temp folder (`getconf DARWIN_USER_TEMP_DIR`, whatever `TMPDIR` the installer had). Above 1 MB the next start renames it to `.1`, so a relay that cannot start does not fill the disk.
+- If launchd cannot run the job (bun was moved, for example), the script gives up on it after 15 s, starts the relay detached and says so. Repair it with `install-service` again, which writes the current bun.
+- Installing it for the first time, and reverting it: [ops.md](ops.md#putting-the-relay-under-launchd-once).
 - `FIGMA_SOCKET_*` variables are written in the plist when the service is installed. To change one, install it again.
 
 ### The relay log
@@ -41,7 +44,7 @@ The relay writes its own log: **`claude-talk-to-figma-relay-<port>.log`** in the
 
 - One line per message, with its time: client, channel, id, command or `result`/`error`, and size. Never the content. Connections, joins and closes (code and reason) are there too, which is what a disconnection needs.
 - **Two files at most, 5 MB each** (`LOG_MAX_BYTES` in `src/socket.ts`). When a line does not fit, the relay renames the file to `.log.1`, replacing the previous one, and starts a new one. It checks on every line, not only at the start. A restart continues the same file, so the lines of the relay before it are still there.
-- A stop signal (SIGTERM, SIGINT, SIGHUP) leaves a line. SIGKILL can't, so the next relay writes `The relay before this one was killed (SIGKILL) or crashed` with the time of its last line. The start line has the relay's pid and its parent's (1 is launchd, or a parent that ended).
+- SIGTERM and SIGINT leave a line. SIGKILL can't, and SIGHUP is not caught so that `nohup` keeps working, so the next relay writes `The relay before this one was killed (SIGKILL, SIGHUP) or crashed` with the time of its last line. The start line has the relay's pid and its parent's (1 is launchd, or a parent that ended).
 - If the log cannot be written, the relay says so once on stderr and keeps working.
 
 What a launcher redirects (`claude-talk-to-figma-socket.log` for the MCP server's autostart and `figma-restart.mjs`, another name for a client's own script) only gets the start line, which says where the log is, and what Bun prints in a crash. The relay never empties, renames or rewrites that file. **Look there when the relay does not start, or died; look in the relay's own log for everything else.**

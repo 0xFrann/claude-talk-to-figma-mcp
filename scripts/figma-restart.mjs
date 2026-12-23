@@ -273,9 +273,28 @@ function relayEnv() {
   return { ...Object.fromEntries(keep), FIGMA_SOCKET_PORT: String(PORT) };
 }
 
+const LAUNCHCTL_TIMEOUT_MS = Number(process.env.FIGMA_RESTART_LAUNCHCTL_TIMEOUT_MS) || 15_000;
+
+// EXTERNAL: kickstart blocks for up to 10 s when the job has just run, and forever when launchd cannot run it at all.
+function launchctl(...args) {
+  try {
+    execFileSync("launchctl", args, { stdio: ["ignore", "ignore", "pipe"], timeout: LAUNCHCTL_TIMEOUT_MS, killSignal: "SIGKILL" });
+  } catch (e) {
+    throw new Error(e.code === "ETIMEDOUT"
+      ? `launchctl ${args[0]} did not finish in ${LAUNCHCTL_TIMEOUT_MS / 1000} s`
+      : (e.stderr || e.message).toString().trim());
+  }
+}
+
+// WHY: launchd opens this file again on every try and never limits it; a relay that cannot start would fill it for weeks.
+const RUN_CAPPED = 'if [ "$(wc -c < "$3")" -gt 1000000 ]; then mv -f "$3" "$3.1"; fi; exec "$1" run "$2"';
+
 function servicePlist(bin) {
   const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const env = Object.entries({ ...relayEnv(), TMPDIR: os.tmpdir() });
+  // WHY: the service outlives its installer, whose TMPDIR may belong to a session.
+  const tmp = path.resolve(sh("getconf", ["DARWIN_USER_TEMP_DIR"]) || os.tmpdir());
+  const out = path.join(tmp, path.basename(LOG));
+  const env = Object.entries({ ...relayEnv(), TMPDIR: tmp });
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -283,9 +302,13 @@ function servicePlist(bin) {
   <key>Label</key><string>${SERVICE}</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>${xml(RUN_CAPPED)}</string>
+    <string>relay</string>
     <string>${xml(bin)}</string>
-    <string>run</string>
     <string>${xml(path.join(REPO, "dist", "socket.js"))}</string>
+    <string>${xml(out)}</string>
   </array>
   <key>WorkingDirectory</key><string>${xml(REPO)}</string>
   <key>EnvironmentVariables</key>
@@ -295,8 +318,8 @@ ${env.map(([k, v]) => `    <key>${xml(k)}</key><string>${xml(v)}</string>`).join
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Interactive</string>
-  <key>StandardOutPath</key><string>${xml(LOG)}</string>
-  <key>StandardErrorPath</key><string>${xml(LOG)}</string>
+  <key>StandardOutPath</key><string>${xml(out)}</string>
+  <key>StandardErrorPath</key><string>${xml(out)}</string>
 </dict>
 </plist>
 `;
@@ -310,15 +333,16 @@ function serviceState() {
 }
 
 function startService() {
-  const args = serviceState().loaded
-    ? ["kickstart", `${SERVICE_DOMAIN}/${SERVICE}`]
-    : ["bootstrap", SERVICE_DOMAIN, SERVICE_PLIST];
-  execFileSync("launchctl", args, { stdio: ["ignore", "ignore", "pipe"] });
+  const bin = /<string>relay<\/string>\s*<string>(.*)<\/string>/.exec(fs.readFileSync(SERVICE_PLIST, "utf8"))?.[1]
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  if (bin && !fs.existsSync(bin)) throw new Error(`the bun it runs, ${bin}, is gone`);
+  if (serviceState().loaded) launchctl("kickstart", `${SERVICE_DOMAIN}/${SERVICE}`);
+  else launchctl("bootstrap", SERVICE_DOMAIN, SERVICE_PLIST);
 }
 
 async function unloadService() {
   if (!serviceState().loaded) return;
-  execFileSync("launchctl", ["bootout", `${SERVICE_DOMAIN}/${SERVICE}`], { stdio: ["ignore", "ignore", "pipe"] });
+  launchctl("bootout", `${SERVICE_DOMAIN}/${SERVICE}`);
   for (let i = 0; i < 40 && serviceState().loaded; i++) await sleep(250);
 }
 
@@ -346,7 +370,7 @@ async function restartRelay(proc) {
       startService();
       how = `launchd ${SERVICE}`;
     } catch (e) {
-      log(`launchd could not start ${SERVICE} (${(e.stderr || e.message).toString().trim()}); starting the relay detached. Nothing restarts it if it dies: run install-service again.`);
+      log(`launchd could not start ${SERVICE} (${e.message}); starting the relay detached. Nothing restarts it if it dies. To repair it: node scripts/figma-restart.mjs install-service --repo ${REPO} --wait 900`);
     }
   }
   if (how === "detached") {

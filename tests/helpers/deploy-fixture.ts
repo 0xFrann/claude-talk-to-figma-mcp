@@ -46,13 +46,16 @@ echo "$*" >> "$FIXTURE_DIR/launchctl-calls"
 case "$1" in
   version) echo fake ;;
   print) [ -f "$S" ] || exit 113; echo "	pid = $(cat "$S.pid" 2>/dev/null)" ;;
-  kickstart) [ -f "$S" ] || exit 113; rm -f "$S.paused" ;;
+  kickstart) [ -f "$FIXTURE_DIR/launchctl-hangs" ] && exec sleep 300; [ -f "$S" ] || exit 113; rm -f "$S.paused" ;;
   bootstrap)
     [ -f "$FIXTURE_DIR/launchctl-fails" ] && { echo "Bootstrap failed: 5" >&2; exit 5; }
     touch "$S"
-    script=$(grep -o "<string>.*socket.js</string>" "$3" | sed "s/<[^>]*>//g")
+    shift 2
+    sed -n '/<array>/,/<\\/array>/s/.*<string>\\(.*\\)<\\/string>/\\1/p' "$1" | sed 's/&lt;/</g;s/&gt;/>/g;s/&amp;/\\&/g' > "$S.args"
+    shift
+    while IFS= read -r arg; do set -- "$@" "$arg"; done < "$S.args"
     env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" FIGMA_SOCKET_PORT="$FIGMA_SOCKET_PORT" sh -c '
-      while [ -f "$0" ]; do [ -f "$0.paused" ] && { sleep 0.1; continue; }; bun run "$1" & echo $! > "$0.pid"; wait $!; sleep 0.2; done' "$S" "$script" > /dev/null 2>&1 & ;;
+      while [ -f "$0" ]; do [ -f "$0.paused" ] && { sleep 0.1; continue; }; "$@" >> "$TMPDIR/claude-talk-to-figma-socket.log" 2>&1 & echo $! > "$0.pid"; wait $!; sleep 0.2; done' "$S" "$@" > /dev/null 2>&1 & ;;
   bootout) rm -f "$S"; kill "$(cat "$S.pid")"; sleep 0.5 ;;
 esac
 `;
@@ -101,6 +104,7 @@ export class DeployFixture {
     fs.mkdirSync(home);
     fs.mkdirSync(path.join(this.dir, "bin"));
     fs.writeFileSync(path.join(this.dir, "bin/launchctl"), LAUNCHCTL, { mode: 0o755 });
+    fs.writeFileSync(path.join(this.dir, "bin/getconf"), '#!/bin/sh\necho "$FIXTURE_DIR/"\n', { mode: 0o755 });
     this.env = {
       ...process.env,
       HOME: home,
@@ -181,6 +185,7 @@ export class DeployFixture {
   servicePlist = () => path.join(this.env.HOME!, `Library/LaunchAgents/dev.claude-talk-to-figma.relay-${this.port}.plist`);
   pauseService = () => fs.writeFileSync(path.join(this.dir, "service.paused"), "");
   launchctlCalls = () => this.lines("launchctl-calls");
+  launchctlHangs = () => fs.writeFileSync(path.join(this.dir, "launchctl-hangs"), "");
   launchctlFails = () => fs.writeFileSync(path.join(this.dir, "launchctl-fails"), "");
 
   async autostart() {

@@ -2,7 +2,8 @@ import net from "net";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { execFileSync, spawn } from "child_process";
+import { execFile, spawn } from "child_process";
+import { promisify } from "util";
 import { logger } from "./logger";
 import { serverUrl, defaultPort } from "../config/config";
 
@@ -21,7 +22,7 @@ export async function ensureSocketServer(port: number = defaultPort): Promise<vo
   if (await isListening(port)) return;
 
   // EXTERNAL: launchd waits 10 s before it starts again a job that ran for less than that.
-  if (startService(port) && (await waitUntilListening(port, 15_000))) return;
+  if ((await startService(port)) && (await waitUntilListening(port, 15_000))) return;
 
   const socketScript = findSocketScript();
   if (!socketScript) {
@@ -59,11 +60,11 @@ async function waitUntilListening(port: number, ms = 3000): Promise<boolean> {
 }
 
 // The label and the plist are written by scripts/figma-restart.mjs.
-function startService(port: number): boolean {
+async function startService(port: number): Promise<boolean> {
   const label = `dev.claude-talk-to-figma.relay${port === 3055 ? "" : `-${port}`}`;
   if (!fs.existsSync(path.join(os.homedir(), "Library", "LaunchAgents", `${label}.plist`))) return false;
   try {
-    execFileSync("launchctl", ["kickstart", `gui/${process.getuid?.()}/${label}`], { stdio: "ignore", timeout: 5000 });
+    await promisify(execFile)("launchctl", ["kickstart", `gui/${process.getuid?.()}/${label}`], { timeout: 15_000 });
     logger.info(`Socket autostart: asked launchd to start ${label}`);
     return true;
   } catch {

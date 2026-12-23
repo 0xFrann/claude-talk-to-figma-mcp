@@ -35,6 +35,26 @@ Sessions opened before 2026-12-21's change keep their build until they are resta
 1. Run `deploy` with the script of a checkout that already has the change (`node <worktree on main>/scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`). If it was run with the live checkout's own older script, run `deploy` once more: it says "Nothing to deploy" and publishes the version.
 2. `node scripts/figma-restart.mjs sessions` lists the sessions that need one restart by hand. Restart them (or `/mcp` → Reconnect in the terminal) and join the channel again. The Claude configuration does not change.
 
+### Putting the relay under launchd, once
+
+After merging the change that adds `install-service`. The live checkout's own script is still the old one, which starts the relay with the variables of the session that runs it, and the relay then dies when that session closes ([why](restarting.md#who-keeps-the-relay-running)). So run the new script, from a separate worktree on the merged `main`:
+
+```sh
+LIVE=~/dev/tools/claude-talk-to-figma-mcp
+git -C $LIVE fetch origin && git -C $LIVE worktree add --detach /tmp/figma-main origin/main
+cd /tmp/figma-main
+export TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)"                              # not the one of a session
+node scripts/figma-restart.mjs deploy --repo $LIVE --wait 900               # in the background
+node scripts/figma-restart.mjs install-service --repo $LIVE --dry-run       # read the plist: bun, dist/socket.js and TMPDIR
+node scripts/figma-restart.mjs install-service --repo $LIVE --wait 900      # waits for quiet and restarts the relay once more
+node scripts/figma-restart.mjs status --repo $LIVE                          # "keeps this relay running"
+git -C $LIVE worktree remove /tmp/figma-main
+```
+
+If `deploy` exits other than 0, stop there and don't install. If `install-service` exits 1, read what it says: when launchd refused the job it has already put a detached relay back.
+
+**Before reverting that change**, run `uninstall-service --repo $LIVE --wait 900`, and only then merge and deploy the revert. An older script doesn't know the service: launchd would bring the relay back while the script is replacing it, and nobody could remove it with the script.
+
 ## Flow
 
 1. **Branch** from the current `main`: `<type>/<slug>` (`feat`, `fix`, `docs`, `refactor`, `chore`, `ci`, `test`, `spike`). Commits and the PR title `<type>(<area>): <what changes>`, in English.
