@@ -1,3 +1,5 @@
+import * as fs from "fs";
+import * as path from "path";
 import { createHarness } from "../helpers/plugin-harness";
 
 function textNode(h: ReturnType<typeof createHarness>) {
@@ -178,6 +180,7 @@ describe("plugin: set_instance_variant with a variant and other properties", () 
         }
       },
     });
+    h.mk("1:2", "INSTANCE").appendChild(node);
     return { node, calls };
   }
 
@@ -208,7 +211,7 @@ describe("plugin: node lookups always answer", () => {
     const child = h.mk("1:2", "RECTANGLE");
     parent.appendChild(child);
     await h.run("delete_node", { nodeId: "1:1" });
-    const lookup = jest.fn(async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); });
+    const lookup = jest.fn(async () => { throw DISCONNECTED; });
     h.figma.getNodeByIdAsync = lookup;
     await expect(h.run("get_node_info", { nodeId: "1:1" })).rejects.toThrow(/Node not found with ID: 1:1/);
     await expect(h.run("get_node_info", { nodeId: "1:2" })).rejects.toThrow(/Node not found with ID: 1:2/);
@@ -224,15 +227,153 @@ describe("plugin: node lookups always answer", () => {
     expect(message).not.toMatch(/Node not found/);
   });
 
-  it("explains Figma's connection error for an id it cannot load", async () => {
+  it("says the tab is disconnected when Figma rejects with its plain string", async () => {
     const h = createHarness();
-    h.figma.getNodeByIdAsync = async () => { throw new Error("Unable to establish connection to Figma after 10 seconds. Please check your internet connection."); };
-    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/could not be loaded.*connection to Figma is fine/);
+    h.figma.getNodeByIdAsync = async () => { throw DISCONNECTED; };
+    const message = await h.run("get_node_info", { nodeId: "3:4" }).then(() => "", (e: Error) => e.message);
+    expect(message).toMatch(/Node 3:4 could not be loaded: its page is not loaded yet, or the id does not exist.*not connected to Figma's servers.*plugin and the relay do work/);
   });
 
   it("gives up with a clear error when a lookup never finishes", async () => {
     const h = createHarness({ setTimeout: ((fn: () => void) => globalThis.setTimeout(fn, 0)) as any });
     h.figma.getNodeByIdAsync = () => new Promise(() => {});
-    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/Figma did not load node I1:2;3:4/);
+    await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/Figma did not load the instance of I1:2;3:4/);
+  });
+});
+
+const DISCONNECTED = "Unable to establish connection to Figma after 10 seconds. Please check your internet connection.";
+
+describe("plugin: layers inside an instance", () => {
+  // Like the real Figma with the tab disconnected (2026-12-23): it rejects every sublayer id, also of a
+  // layer that is loaded, and answers the id of a loaded node.
+  function disconnectedInstance() {
+    const h = createHarness();
+    const instance = h.mk("1:2", "INSTANCE");
+    const group = h.mk("I1:2;3:1", "FRAME");
+    const title = h.mk("I1:2;3:4", "TEXT", { characters: "Title", fontName: { family: "Inter", style: "Regular" }, reactions: [] });
+    const other = h.mk("I1:2;5:1", "INSTANCE");
+    const nested = h.mk("I1:2;5:2", "INSTANCE");
+    const deep = h.mk("I1:2;5:2;6:1", "RECTANGLE", { reactions: [] });
+    instance.appendChild(group);
+    group.appendChild(title);
+    instance.appendChild(other);
+    instance.appendChild(nested);
+    nested.appendChild(deep);
+    const asked: string[] = [];
+    h.figma.loadFontAsync = async () => {};
+    h.figma.getNodeByIdAsync = async (id: string) => {
+      asked.push(id);
+      const node = h.registry.get(id);
+      if (id.startsWith("I") || !node) throw DISCONNECTED;
+      return node;
+    };
+    return { h, title, other, asked };
+  }
+
+  it("set_text_content writes and reads back without asking Figma for the sublayer id", async () => {
+    const { h, title, asked } = disconnectedInstance();
+    const result = await h.run("set_text_content", { nodeId: "I1:2;3:4", text: "Hello" });
+    expect(title.characters).toBe("Hello");
+    expect(result.applied).toEqual({ characters: "Hello" });
+    expect(new Set(asked)).toEqual(new Set(["1:2"]));
+  });
+
+  it("get_reactions reads a layer two instances deep and skips the instances off its path", async () => {
+    const { h, other } = disconnectedInstance();
+    Object.defineProperty(other, "children", { get: () => { throw new Error("entered an instance off the path"); } });
+    await expect(h.run("get_reactions", { nodeId: "I1:2;5:2;6:1" })).resolves.toMatchObject({ id: "I1:2;5:2;6:1", reactionsCount: 0 });
+  });
+
+  it("answers not found at once for a layer the instance does not have", async () => {
+    const { h } = disconnectedInstance();
+    await expect(h.run("set_text_content", { nodeId: "I1:2;9:9", text: "x" })).rejects.toThrow("Node not found with ID: I1:2;9:9");
+  });
+
+  it("finds a hidden layer while a search skips hidden ones, and leaves the flag as it was", async () => {
+    const { h } = disconnectedInstance();
+    const instance = h.registry.get("1:2")!;
+    const all = instance.kids;
+    Object.defineProperty(instance, "children", { get: () => (h.figma.skipInvisibleInstanceChildren ? [] : all) });
+    h.figma.skipInvisibleInstanceChildren = true;
+    await expect(h.run("get_reactions", { nodeId: "I1:2;3:4" })).resolves.toMatchObject({ id: "I1:2;3:4" });
+    expect(h.figma.skipInvisibleInstanceChildren).toBe(true);
+  });
+
+  it("set_text_content reports Figma's text when a font cannot be loaded", async () => {
+    const { h } = disconnectedInstance();
+    h.figma.loadFontAsync = async () => { throw 'The font "Inter Regular" could not be loaded'; };
+    await expect(h.run("set_text_content", { nodeId: "I1:2;3:4", text: "x" })).rejects.toThrow(/The font "Inter Regular" could not be loaded/);
+  });
+
+  it("no handler asks Figma for a node by id except the shared lookup", () => {
+    const code = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
+    expect(code.match(/figma\.getNodeByIdAsync\(/g)).toHaveLength(1);
+  });
+});
+
+describe("plugin: the disconnected tab is explained without losing the rest of the error", () => {
+  const NOTE = /not connected to Figma's servers/g;
+
+  async function answer(h: ReturnType<typeof createHarness>, command: string, params: any) {
+    const sent: any[] = [];
+    h.figma.ui.postMessage = (message: any) => sent.push(message);
+    await h.figma.ui.onmessage({ type: "execute-command", id: "c1", command, params });
+    return sent.find((m) => m.id === "c1");
+  }
+
+  function disconnectedFonts() {
+    const h = createHarness();
+    const box = h.mk("1:1", "FRAME", { name: "before" });
+    h.mk("1:2", "TEXT", { characters: "a", fontName: { family: "Inter", style: "Regular" } });
+    h.figma.loadFontAsync = async () => { throw DISCONNECTED; };
+    return { h, box };
+  }
+
+  it("keeps the whole report of a batch that fails half way", async () => {
+    const { h, box } = disconnectedFonts();
+    const { type, error } = await answer(h, "apply_operations", {
+      operations: [
+        { command: "rename_node", params: { nodeId: "1:1", name: "after" } },
+        { command: "set_text_content", params: { nodeId: "1:2", text: "b" } },
+      ],
+    });
+    expect(type).toBe("command-error");
+    expect(error).toMatch(/^OPERATIONS_FAILED: /);
+    const report = JSON.parse(error.slice("OPERATIONS_FAILED: ".length));
+    expect(report).toMatchObject({ failedAt: 1, command: "set_text_content", rolledBack: true, rollbackErrors: [], deletedNotRestorable: [] });
+    expect(report.error).toContain(DISCONNECTED);
+    expect(report.error.match(NOTE)).toHaveLength(1);
+    expect(box.name).toBe("before");
+  });
+
+  it("reports a rollback that failed for the same reason, with its text", async () => {
+    const { h, box } = disconnectedFonts();
+    let name = "before";
+    Object.defineProperty(box, "name", { get: () => name, set: (v) => { if (v === "before") throw DISCONNECTED; name = v; } });
+    const { error } = await answer(h, "apply_operations", {
+      operations: [
+        { command: "rename_node", params: { nodeId: "1:1", name: "after" } },
+        { command: "set_text_content", params: { nodeId: "1:2", text: "b" } },
+      ],
+    });
+    const report = JSON.parse(error.slice("OPERATIONS_FAILED: ".length));
+    expect(report).toMatchObject({ failedAt: 1, rolledBack: false });
+    expect(report.rollbackErrors.join()).toContain(DISCONNECTED);
+  });
+
+  it("keeps what failed in a single command and does not blame the page or the id for a font", async () => {
+    const { h } = disconnectedFonts();
+    const { error } = await answer(h, "set_text_content", { nodeId: "1:2", text: "b" });
+    expect(error).toContain("Error setting text content: " + DISCONNECTED);
+    expect(error).not.toMatch(/page is not loaded|id does not exist/);
+  });
+
+  it("adds the note once to a failed lookup", async () => {
+    const h = createHarness();
+    h.figma.getNodeByIdAsync = async () => { throw DISCONNECTED; };
+    const { error } = await answer(h, "get_node_info", { nodeId: "3:4" });
+    expect(error).toMatch(/^Node 3:4 could not be loaded: /);
+    expect(error).toContain(DISCONNECTED);
+    expect(error.match(NOTE)).toHaveLength(1);
   });
 });

@@ -161,7 +161,7 @@ figma.ui.onmessage = async (msg) => {
         figma.ui.postMessage({
           type: "command-error",
           id: msg.id,
-          error: describeRejection(msg.command, error),
+          error: explainDisconnected(describeRejection(msg.command, error)),
         });
       }
       break;
@@ -198,12 +198,8 @@ function updateSettings(settings) {
   });
 }
 
-// Helper: node lookup used by every handler (never call figma.getNodeByIdAsync directly).
-// - An id this plugin removed itself answers null at once. Figma would spend 10 s trying to
-//   load it and then fail with "Unable to establish connection to Figma after 10 seconds",
-//   which says the network is down when the node is just gone.
-// - That Figma error, and a lookup that does not finish in NODE_LOOKUP_TIMEOUT_MS, become an
-//   error that says what happened, so a command always answers instead of going silent.
+// INVARIANT: every handler looks nodes up with getNodeByIdSafe, never figma.getNodeByIdAsync.
+// An id this plugin removed itself answers null at once, without asking Figma.
 const NODE_LOOKUP_TIMEOUT_MS = 15000;
 const REMOVED_IDS_TTL_MS = 2 * 60 * 1000;
 const REMOVED_IDS_MAX = 5000;
@@ -245,29 +241,92 @@ function isRemovedId(nodeId) {
   return true;
 }
 
-async function getNodeByIdSafe(nodeId) {
-  if (!nodeId) return null;
-  if (isRemovedId(nodeId)) return null;
-  // Figma fails a lookup it cannot load after 10 s by itself; the extra bound is for nested
-  // ids (I<instance>;<child>), whose lookup can hang while a clone is still loading.
-  const nested = /^I[^;]*;/.test(String(nodeId)) && typeof setTimeout === "function";
-  let timer;
-  try {
-    if (!nested) return await figma.getNodeByIdAsync(nodeId);
-    const timeout = new Promise(function (resolve, reject) {
-      timer = setTimeout(function () {
-        reject(new Error(`Figma did not load node ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. The node may have been deleted, or it is a nested instance of a clone that is not ready yet; read its parent and try again.`));
-      }, NODE_LOOKUP_TIMEOUT_MS);
-    });
-    return await Promise.race([figma.getNodeByIdAsync(nodeId), timeout]);
-  } catch (error) {
-    if (error && /Unable to establish connection to Figma/.test(String(error.message))) {
-      throw new Error(`Node ${nodeId} could not be loaded: it does not exist (deleted), or it is a nested instance of a clone that Figma has not finished loading. The connection to Figma is fine. If the node should exist, read its parent and try again. Figma said: ${error.message}`);
-    }
-    throw error;
-  } finally {
-    if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer);
+// EXTERNAL: Figma rejects its own promises with a plain string, not an Error, so error.message is undefined.
+function errorText(error) {
+  return error && typeof error.message === "string" && error.message ? error.message : String(error);
+}
+
+// EXTERNAL: Figma raises this when the file's tab is not joined to Figma's servers and a call has to
+// ask them. The relay is a different connection.
+const DISCONNECTED_TEXT = /Unable to establish connection to Figma after \d+ seconds\.( Please check your internet connection\.)?/g;
+// INVARIANT: no quotes, backslashes or line breaks: it is inserted into errors that carry JSON.
+const DISCONNECTED_NOTE = " (The tab of this file in Figma is not connected to Figma's servers right now, and this call needs them. " +
+  "The plugin and the relay do work: nodes on pages already loaded can still be read and written. " +
+  "Someone has to look at the tab in Figma until it reconnects.)";
+
+// WHY: only adds the note after Figma's sentence, once: the rest of the error (a batch report, what failed) stays.
+function explainDisconnected(text) {
+  return text.split(DISCONNECTED_NOTE).join("").replace(DISCONNECTED_TEXT, function (sentence) {
+    return sentence + DISCONNECTED_NOTE;
+  });
+}
+
+function outerInstanceId(nodeId) {
+  const match = /^I([^;]+);/.exec(String(nodeId));
+  return match ? match[1] : null;
+}
+
+// PERF: a nested instance prefixes the ids of everything inside it, so only the one on the path is entered.
+function findSublayer(parent, nodeId) {
+  const kids = parent.children || [];
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (kid.id === nodeId) return kid;
+    if (!("children" in kid)) continue;
+    if (kid.type === "INSTANCE" && nodeId.indexOf(kid.id + ";") !== 0) continue;
+    const found = findSublayer(kid, nodeId);
+    if (found) return found;
   }
+  return null;
+}
+
+// EXTERNAL: getNodeByIdAsync on a sublayer id (I<instance>;<layer>) does not load the instance's page
+// (null for a layer that exists) and always needs Figma's servers, even with the layer loaded. The
+// instance's own id has neither problem, and its children are read without asking anyone.
+async function getSublayer(nodeId) {
+  const instance = await lookupNode(outerInstanceId(nodeId));
+  if (!instance) return null;
+  const skipped = figma.skipInvisibleInstanceChildren;
+  if (skipped) figma.skipInvisibleInstanceChildren = false;
+  try {
+    return findSublayer(instance, nodeId);
+  } finally {
+    if (skipped) figma.skipInvisibleInstanceChildren = skipped;
+  }
+}
+
+async function lookupNode(nodeId) {
+  try {
+    return await figma.getNodeByIdAsync(nodeId);
+  } catch (error) {
+    const text = errorText(error);
+    const explained = explainDisconnected(text);
+    if (explained === text) throw error;
+    throw new Error(`Node ${nodeId} could not be loaded: its page is not loaded yet, or the id does not exist. ${explained}`);
+  }
+}
+
+// WHY: asks Figma every time, also for an id this plugin removed: a write is checked against this one.
+async function findNode(nodeId) {
+  if (!nodeId) return null;
+  if (!outerInstanceId(nodeId)) return await lookupNode(nodeId);
+  if (typeof setTimeout !== "function") return await getSublayer(nodeId);
+  let timer;
+  const timeout = new Promise(function (resolve, reject) {
+    timer = setTimeout(function () {
+      reject(new Error(`Figma did not load the instance of ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. It is still loading its page or sending earlier changes; read the instance and then repeat the call.`));
+    }, NODE_LOOKUP_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([getSublayer(nodeId), timeout]);
+  } finally {
+    if (typeof clearTimeout === "function") clearTimeout(timer);
+  }
+}
+
+async function getNodeByIdSafe(nodeId) {
+  if (!nodeId || isRemovedId(nodeId) || isRemovedId(outerInstanceId(nodeId))) return null;
+  return await findNode(nodeId);
 }
 
 const BATCH_MAX_OPERATIONS = 200;
@@ -416,7 +475,7 @@ async function restoreAncestor(saved, errors) {
     try {
       writeProp(node, key, saved.props[key]);
     } catch (e) {
-      errors.push(saved.id + " " + key + ": " + e.message);
+      errors.push(saved.id + " " + key + ": " + errorText(e));
     }
   });
 }
@@ -472,7 +531,7 @@ async function restoreNode(saved, errors) {
     try {
       await fn();
     } catch (e) {
-      errors.push(saved.id + " " + label + ": " + e.message);
+      errors.push(saved.id + " " + label + ": " + errorText(e));
     }
   };
   if (saved.text) {
@@ -580,7 +639,7 @@ function variableUndo(id, before, after) {
       try {
         writeVariableField(v, field, before[field]);
       } catch (e) {
-        errors.push(id + " " + field + ": " + e.message);
+        errors.push(id + " " + field + ": " + errorText(e));
       }
     });
   };
@@ -710,7 +769,7 @@ async function removeNodes(ids, errors, allowed) {
       const node = await getNodeByIdSafe(id);
       if (node && !node.removed) node.remove();
     } catch (e) {
-      errors.push(id + ": " + e.message);
+      errors.push(id + ": " + errorText(e));
     }
   }
 }
@@ -859,7 +918,7 @@ async function rollback(journal, commandId, commandType) {
     try {
       await journal[i](errors);
     } catch (e) {
-      errors.push(e.message);
+      errors.push(errorText(e));
     }
   }
   return errors;
@@ -961,12 +1020,12 @@ async function applyOperations(params) {
     try {
       await verifyStructure(batch.structure, rollbackErrors);
     } catch (e) {
-      rollbackErrors.push("structure check: " + e.message);
+      rollbackErrors.push("structure check: " + errorText(e));
     }
     throw new Error("OPERATIONS_FAILED: " + JSON.stringify({
       failedAt: index,
       command: operations[index].command,
-      error: error.message,
+      error: errorText(error),
       rolledBack: rollbackErrors.length === 0 && deleted.length === 0,
       rollbackErrors: rollbackErrors,
       deletedNotRestorable: deleted
@@ -1990,12 +2049,12 @@ const WRITE_TARGETS = {
   delete_page: function (p) { return pageById(p.pageId); },
   create_page: function (p, result) { return pageById(result.id); },
   duplicate_page: function (p, result) { return pageById(result.id); },
-  group_nodes: function (p, result) { return figma.getNodeByIdAsync(result.id); },
-  flatten_node: function (p, result) { return figma.getNodeByIdAsync(result.id); },
-  convert_to_frame: function (p, result) { return figma.getNodeByIdAsync(result.id); },
-  boolean_operation: function (p, result) { return figma.getNodeByIdAsync(result.id); },
-  detach_instance: function (p, result) { return figma.getNodeByIdAsync(result.frameId); },
-  insert_child: function (p) { return figma.getNodeByIdAsync(p.childId); }
+  group_nodes: function (p, result) { return findNode(result.id); },
+  flatten_node: function (p, result) { return findNode(result.id); },
+  convert_to_frame: function (p, result) { return findNode(result.id); },
+  boolean_operation: function (p, result) { return findNode(result.id); },
+  detach_instance: function (p, result) { return findNode(result.frameId); },
+  insert_child: function (p) { return findNode(p.childId); }
 };
 const TARGET_MAY_BE_GONE = ["delete_node", "delete_page", "ungroup_nodes"];
 
@@ -2039,7 +2098,7 @@ function splitChecks(checks) {
 }
 
 async function verifyCreation(command, params, result) {
-  const node = await figma.getNodeByIdAsync(result.id);
+  const node = await findNode(result.id);
   if (!node) throw new Error("NOT_APPLIED: " + command + ": the new node " + result.id + " does not exist");
   if (params.parentId && node.parent && node.parent.id !== params.parentId) {
     throw notAppliedError(command, node.id, [["parentId", params.parentId, node.parent.id]]);
@@ -2063,7 +2122,7 @@ async function verifyWrite(command, params, result) {
   try {
     target = has.call(WRITE_TARGETS, command)
       ? await WRITE_TARGETS[command](params, result)
-      : await figma.getNodeByIdAsync(params.nodeId);
+      : await findNode(params.nodeId);
   } catch (error) {
     // Looking up a node that was just removed may throw instead of returning null: for a
     // delete that is the proof it is gone. For any other write it is a real failure.
@@ -3834,7 +3893,7 @@ async function setTextContent(params) {
       fontName: node.fontName,
     };
   } catch (error) {
-    throw new Error(`Error setting text content: ${error.message}`);
+    throw new Error(`Error setting text content: ${errorText(error)}`);
   }
 }
 
