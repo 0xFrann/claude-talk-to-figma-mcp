@@ -160,12 +160,31 @@ figma.ui.onmessage = async (msg) => {
         figma.ui.postMessage({
           type: "command-error",
           id: msg.id,
-          error: error.message || (error ? String(error) : "") || "Error executing command",
+          error: describeRejection(msg.command, error),
         });
       }
       break;
   }
 };
+
+function describeRejection(command, error) {
+  if (typeof error === "string") {
+    if (error) return error;
+  } else if (error && typeof error === "object") {
+    if (typeof error.message === "string" && error.message) return error.message;
+    try {
+      const text = JSON.stringify(error);
+      if (text && text !== "{}") return text;
+    } catch (e) {
+      // circular: fall through to String()
+    }
+    const fallback = String(error);
+    if (fallback && fallback !== "[object Object]" && fallback !== "Error") return fallback;
+  } else if (error !== undefined && error !== null) {
+    return String(error);
+  }
+  return "Command " + command + " failed without a message";
+}
 
 // Update plugin settings
 function updateSettings(settings) {
@@ -1064,14 +1083,45 @@ async function findNodes(params) {
   const types = p.types && p.types.length ? p.types : null;
   const needle = p.nameContains ? String(p.nameContains).toLowerCase() : null;
 
-  const previousSkip = figma.skipInvisibleInstanceChildren;
-  figma.skipInvisibleInstanceChildren = p.includeHidden !== true;
+  const wantSkip = p.includeHidden !== true;
+  let previousSkip = figma.skipInvisibleInstanceChildren;
+  let engaged = false;
+  const engage = function () {
+    if (engaged) return;
+    previousSkip = figma.skipInvisibleInstanceChildren;
+    figma.skipInvisibleInstanceChildren = wantSkip;
+    engaged = true;
+  };
+  const release = function () {
+    if (!engaged) return;
+    figma.skipInvisibleInstanceChildren = previousSkip;
+    engaged = false;
+  };
+  const whileReleased = async function (work) {
+    release();
+    try {
+      return await work();
+    } finally {
+      engage();
+    }
+  };
+  let pageToLoad = null;
+  const wantLoad = function (node) {
+    if (node.type === "PAGE" && typeof node.loadAsync === "function") pageToLoad = node;
+  };
+  const loadWanted = async function () {
+    if (!pageToLoad) return;
+    const node = pageToLoad;
+    pageToLoad = null;
+    await whileReleased(function () { return loadIfPage(node); });
+  };
   try {
     const chain = [root];
     const path = [];
     await loadIfPage(root);
+    engage();
 
-    const advance = async function () {
+    const advance = function () {
       const children = chain[chain.length - 1].children;
       if (children && children.length) {
         chain.push(children[0]);
@@ -1090,7 +1140,7 @@ async function findNodes(params) {
         }
         if (!moved) return false;
       }
-      await loadIfPage(chain[chain.length - 1]);
+      wantLoad(chain[chain.length - 1]);
       return true;
     };
 
@@ -1102,14 +1152,17 @@ async function findNodes(params) {
         if (!children || !children[index]) throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
         chain.push(children[index]);
         path.push(index);
-        await loadIfPage(children[index]);
+        wantLoad(children[index]);
+        if (pageToLoad) await loadWanted();
       }
       if (chain[chain.length - 1].id !== cursor.id) {
         throw new Error("CURSOR_STALE: the tree changed, start again without cursor");
       }
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
     } else if (root === figma.root) {
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
     }
 
     const nodes = [];
@@ -1130,18 +1183,19 @@ async function findNodes(params) {
       }
       const resumeAt = { path: path.slice(), id: node.id };
       const full = nodes.length >= limit || scanned >= FIND_SCAN_BUDGET || bytes >= FIND_BYTE_BUDGET;
-      more = await advance();
+      more = advance();
+      if (pageToLoad) await loadWanted();
       if (full && more) {
         nextCursor = JSON.stringify(resumeAt);
         break;
       }
       if (scanned % FIND_YIELD_EVERY === 0) {
-        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+        await whileReleased(function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); });
       }
     }
     return { nodes: nodes, scanned: scanned, nextCursor: nextCursor };
   } finally {
-    figma.skipInvisibleInstanceChildren = previousSkip;
+    release();
   }
 }
 
@@ -2387,6 +2441,16 @@ function normalizeDepth(depth) {
 
 // Count descendants, stopping as soon as the count exceeds `cap` (returns cap + 1).
 function countDescendantsCapped(node, cap) {
+  const previousSkip = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = false;
+  try {
+    return countDescendantsRaw(node, cap);
+  } finally {
+    figma.skipInvisibleInstanceChildren = previousSkip;
+  }
+}
+
+function countDescendantsRaw(node, cap) {
   let count = 0;
   const stack = [node];
   while (stack.length > 0) {
@@ -2409,18 +2473,32 @@ function childStub(child) {
 
 // Prune an exported REST doc to `depth` levels (same shape filterFigmaNode gives deeper levels).
 // `ctx` = { budget: {left}, truncated }: once the shared budget is spent, remaining children become stubs.
+function exportedStub(child) {
+  const stub = childStub(child);
+  if (Array.isArray(child.interactions) && child.interactions.length > 0) stub.interactions = child.interactions;
+  return stub;
+}
+
+function exportedSkipsVector(child) {
+  return child.type === "VECTOR" && !(Array.isArray(child.interactions) && child.interactions.length > 0);
+}
+
 function pruneExportedDoc(doc, depth, level, ctx) {
   if (!doc) return doc;
   if (level === 0) ctx.budget.left--;
   if (!doc.children) return doc;
   if (level >= depth) {
-    doc.children = doc.children.filter((c) => c.type !== "VECTOR").map(childStub);
+    doc.children = doc.children.filter(function (c) {
+      if (!exportedSkipsVector(c)) return true;
+      liteSkip(ctx, c);
+      return false;
+    }).map(exportedStub);
   } else {
     const kept = [];
     for (let i = 0; i < doc.children.length; i++) {
       const c = doc.children[i];
       if (ctx.budget.left <= 0) {
-        kept.push(childStub(c));
+        kept.push(exportedStub(c));
         ctx.truncated = true;
         continue;
       }
@@ -2501,9 +2579,48 @@ function liteTextStyle(node) {
   return style;
 }
 
+function liteInteractions(node) {
+  let reactions = null;
+  try {
+    reactions = "reactions" in node ? node.reactions : null;
+  } catch (e) {
+    return { error: e && e.message ? e.message : String(e) };
+  }
+  if (!Array.isArray(reactions) || reactions.length === 0) return {};
+  return {
+    list: reactions.map(function (r) {
+      const actions = Array.isArray(r.actions) ? r.actions : r.action ? [r.action] : [];
+      return { trigger: r.trigger, actions: actions };
+    })
+  };
+}
+
+function withInteractions(target, node) {
+  const found = liteInteractions(node);
+  if (found.list) target.interactions = found.list;
+  if (found.error) target.interactionsError = found.error;
+  return target;
+}
+
+function liteStub(child) {
+  return withInteractions(childStub(child), child);
+}
+
+function liteSkipsVector(child) {
+  if (child.type !== "VECTOR") return false;
+  const found = liteInteractions(child);
+  return !found.list && !found.error;
+}
+
+function liteSkip(ctx, child) {
+  ctx.skipped = ctx.skipped || {};
+  ctx.skipped[child.type] = (ctx.skipped[child.type] || 0) + 1;
+}
+
 // REST-like document built by hand, walking only `depth` levels. No exportAsync.
 async function liteSerialize(node, depth, level, ctx) {
   const doc = { id: node.id, name: node.name, type: node.type };
+  withInteractions(doc, node);
   if (node.visible === false) doc.visible = false;
   const fills = node.fills;
   if (Array.isArray(fills) && fills.length > 0) doc.fills = fills.map(litePaint);
@@ -2531,14 +2648,23 @@ async function liteSerialize(node, depth, level, ctx) {
   if (kids) {
     doc.childCount = kids.length;
     if (level >= depth) {
-      doc.children = kids.filter((c) => c.type !== "VECTOR").map(childStub);
+      doc.children = [];
+      for (let i = 0; i < kids.length; i++) {
+        if (liteSkipsVector(kids[i])) {
+          liteSkip(ctx, kids[i]);
+          continue;
+        }
+        doc.children.push(liteStub(kids[i]));
+      }
     } else {
       doc.children = [];
       for (let i = 0; i < kids.length; i++) {
-        if (kids[i].type === "VECTOR") continue;
+        if (liteSkipsVector(kids[i])) {
+          liteSkip(ctx, kids[i]);
+          continue;
+        }
         if (ctx.budget.left <= 0) {
-          // Budget spent: stub only (no serialization, no recursion)
-          const stub = childStub(kids[i]);
+          const stub = liteStub(kids[i]);
           try {
             if ("children" in kids[i] && kids[i].children) stub.childCount = kids[i].children.length;
           } catch (e) { /* unloaded page */ }
@@ -2569,6 +2695,8 @@ async function readNodeDoc(node, depth, budget) {
     ctx.budget.left--; // the root itself
     doc = await liteSerialize(node, d, 0, ctx);
     doc.serializedBy = "lite";
+    doc.interactionsSource = "reactions";
+    if (ctx.skipped) doc.skipped = ctx.skipped;
     if (exceeds) doc.descendantCountExceeds = READ_DESCENDANT_LIMIT;
     return markTruncated(doc, ctx); // liteSerialize already added localPosition and extras
   }
@@ -2576,6 +2704,7 @@ async function readNodeDoc(node, depth, budget) {
     format: "JSON_REST_V1",
   });
   doc = pruneExportedDoc(response.document, d, 0, ctx);
+  if (ctx.skipped) doc.skipped = ctx.skipped;
   // Add local coordinates if node supports positioning
   if ("x" in node && "y" in node) {
     doc.localPosition = {

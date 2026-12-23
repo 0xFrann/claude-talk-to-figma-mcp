@@ -24,9 +24,18 @@ export function rgbaToHex(color: any): string {
  * @param currentDepth - Profundidad actual de recursión
  * @returns El nodo filtrado o null si debe ser ignorado
  */
+function hasLinks(node: any): boolean {
+  return (Array.isArray(node.interactions) && node.interactions.length > 0) || node.interactionsError !== undefined;
+}
+
+function copyLinks(from: any, to: any) {
+  for (const key of ["interactions", "interactionsError"]) {
+    if (from[key] !== undefined) to[key] = from[key];
+  }
+}
+
 export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentDepth: number = 0) {
-  // Skip VECTOR type nodes
-  if (node.type === "VECTOR") {
+  if (node.type === "VECTOR" && !hasLinks(node)) {
     return null;
   }
 
@@ -93,6 +102,10 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
   if (node.truncated !== undefined) {
     filtered.truncated = node.truncated;
   }
+  copyLinks(node, filtered);
+  for (const key of ["interactionsSource", "skipped"]) {
+    if (node[key] !== undefined) filtered[key] = node[key];
+  }
 
   if (node.boundVariables && Object.keys(node.boundVariables).length > 0) {
     filtered.boundVariables = node.boundVariables;
@@ -149,15 +162,23 @@ export function filterFigmaNode(node: any, maxDepth: number = Infinity, currentD
     if (currentDepth >= maxDepth) {
       // Beyond depth: return only minimal child stubs so the model can request deeper info on demand
       filtered.children = node.children
-        .filter((child: any) => child.type !== "VECTOR")
-        .map((child: any) => ({ id: child.id, name: child.name, type: child.type }));
+        .filter((child: any) => child.type !== "VECTOR" || hasLinks(child))
+        .map((child: any) => {
+          const stub: any = { id: child.id, name: child.name, type: child.type };
+          copyLinks(child, stub);
+          return stub;
+        });
       if (filtered.children.length > 0) {
         filtered._childrenTruncated = true;
       }
     } else {
       filtered.children = node.children
         .map((child: any) => filterFigmaNode(child, maxDepth, currentDepth + 1))
-        .filter((child: any) => child !== null); // Remove null children (VECTOR nodes)
+        .filter((child: any) => child !== null);
+      const dropped = node.children.length - filtered.children.length;
+      if (dropped > 0) {
+        filtered.skipped = { ...(filtered.skipped || {}), VECTOR: ((filtered.skipped && filtered.skipped.VECTOR) || 0) + dropped };
+      }
     }
   }
 
