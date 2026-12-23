@@ -2,7 +2,8 @@ import net from "net";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
+import { promisify } from "util";
 import { logger } from "./logger";
 import { serverUrl, defaultPort } from "../config/config";
 
@@ -11,13 +12,17 @@ import { serverUrl, defaultPort } from "../config/config";
  *
  * The Figma plugin runs sandboxed and can't start processes, so after a reboot
  * nothing is listening on the port. The MCP server is started by Claude, so it
- * starts the relay itself (detached, outlives this process) when the port is free.
+ * starts the relay itself when the port is free: through launchd when
+ * `figma-restart.mjs install-service` was run, else detached.
  *
  * Disable with FIGMA_SOCKET_AUTOSTART=0. Only applies to --server=localhost.
  */
 export async function ensureSocketServer(port: number = defaultPort): Promise<void> {
   if (serverUrl !== "localhost" || process.env.FIGMA_SOCKET_AUTOSTART === "0") return;
   if (await isListening(port)) return;
+
+  // EXTERNAL: launchd waits 10 s before it starts again a job that ran for less than that.
+  if ((await startService(port)) && (await waitUntilListening(port, 15_000))) return;
 
   const socketScript = findSocketScript();
   if (!socketScript) {
@@ -36,17 +41,43 @@ export async function ensureSocketServer(port: number = defaultPort): Promise<vo
     detached: true,
     stdio: ["ignore", out, out],
     cwd: path.dirname(socketScript),
+    env: relayEnv(),
   });
   child.unref();
   logger.info(`Socket autostart: started relay (pid ${child.pid}) on port ${port}, log: ${logFile}`);
 
   // Give it a moment so the first connect attempt usually succeeds;
   // connectToFigma retries on its own anyway.
-  for (let i = 0; i < 20; i++) {
-    if (await isListening(port)) return;
+  if (!(await waitUntilListening(port))) logger.warn("Socket autostart: relay did not start listening in time");
+}
+
+async function waitUntilListening(port: number, ms = 3000): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
+    if (await isListening(port)) return true;
     await new Promise((r) => setTimeout(r, 150));
   }
-  logger.warn("Socket autostart: relay did not start listening in time");
+  return false;
+}
+
+// The label and the plist are written by scripts/figma-restart.mjs.
+async function startService(port: number): Promise<boolean> {
+  const label = `dev.claude-talk-to-figma.relay${port === 3055 ? "" : `-${port}`}`;
+  if (!fs.existsSync(path.join(os.homedir(), "Library", "LaunchAgents", `${label}.plist`))) return false;
+  try {
+    await promisify(execFile)("launchctl", ["kickstart", `gui/${process.getuid?.()}/${label}`], { timeout: 15_000 });
+    logger.info(`Socket autostart: asked launchd to start ${label}`);
+    return true;
+  } catch {
+    logger.warn(`Socket autostart: launchd could not start ${label}`);
+    return false;
+  }
+}
+
+// WHY: agent apps find what a session left running by the variables it inherited, and kill it when the session closes.
+function relayEnv(): NodeJS.ProcessEnv {
+  if (process.platform === "win32") return process.env;
+  return Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    ["HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "BUN_INSTALL"].includes(k) || k.startsWith("FIGMA_SOCKET_")));
 }
 
 function isListening(port: number): Promise<boolean> {

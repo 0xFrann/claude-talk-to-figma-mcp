@@ -16,6 +16,9 @@ const USAGE = `figma-restart: load a change into the running relay, plugin or li
   node scripts/figma-restart.mjs all       relay and plugin
   node scripts/figma-restart.mjs deploy    move the live checkout from its last completed deploy to origin/main, build,
                                            restart what changed, roll back if it doesn't work, tag live-*/rollback-*
+  node scripts/figma-restart.mjs start     start the relay if nothing listens on the port (no build, no wait)
+  node scripts/figma-restart.mjs install-service    hand the relay to launchd, which keeps one running (macOS, once per user)
+  node scripts/figma-restart.mjs uninstall-service  take it back from launchd and start it detached
 
 Options:
   --repo <dir>     checkout to act on (default FIGMA_LIVE_CHECKOUT, else this script's checkout)
@@ -54,7 +57,7 @@ const opt = (name, fallback) => {
 };
 const positional = argv.filter((a, i) => !a.startsWith("--") && !VALUE_OPTS.includes(argv[i - 1]));
 const target = positional[0] || "status";
-const TARGETS = ["relay", "plugin", "all", "status", "sessions", "deploy", "help"];
+const TARGETS = ["relay", "plugin", "all", "status", "sessions", "deploy", "start", "install-service", "uninstall-service", "help"];
 if (flag("help") || target === "help") {
   console.log(USAGE);
   process.exit(0);
@@ -80,6 +83,9 @@ const SESSIONS_WAIT_S = 20;
 const DRY = flag("dry-run");
 const FORCE = flag("force");
 const RECORD = !flag("no-record");
+const SERVICE = `dev.claude-talk-to-figma.relay${PORT === 3055 ? "" : `-${PORT}`}`;
+const SERVICE_PLIST = path.join(os.homedir(), "Library", "LaunchAgents", `${SERVICE}.plist`);
+const SERVICE_DOMAIN = `gui/${process.getuid?.()}`;
 const STATUS_URL = `http://127.0.0.1:${PORT}/status`;
 const WHO = process.env.ORCA_AGENT_SESSION_ID
   ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}`
@@ -259,6 +265,90 @@ function bun(args) {
 
 const portFree = async () => !(await listening());
 
+// WHY: agent apps find what a session left running by the variables it inherited, and kill it when the session closes.
+function relayEnv() {
+  if (process.platform === "win32") return { ...process.env, FIGMA_SOCKET_PORT: String(PORT) };
+  const keep = Object.entries(process.env).filter(([k]) =>
+    ["HOME", "TMPDIR", "USER", "LOGNAME", "LANG", "BUN_INSTALL"].includes(k) || k.startsWith("FIGMA_SOCKET_"));
+  return { ...Object.fromEntries(keep), FIGMA_SOCKET_PORT: String(PORT) };
+}
+
+const LAUNCHCTL_TIMEOUT_MS = Number(process.env.FIGMA_RESTART_LAUNCHCTL_TIMEOUT_MS) || 15_000;
+
+// EXTERNAL: kickstart blocks for up to 10 s when the job has just run, and forever when launchd cannot run it at all.
+function launchctl(...args) {
+  try {
+    execFileSync("launchctl", args, { stdio: ["ignore", "ignore", "pipe"], timeout: LAUNCHCTL_TIMEOUT_MS, killSignal: "SIGKILL" });
+  } catch (e) {
+    throw new Error(e.code === "ETIMEDOUT"
+      ? `launchctl ${args[0]} did not finish in ${LAUNCHCTL_TIMEOUT_MS / 1000} s`
+      : (e.stderr || e.message).toString().trim());
+  }
+}
+
+// WHY: launchd opens this file again on every try and never limits it; a relay that cannot start would fill it for weeks.
+const RUN_CAPPED = 'if [ "$(wc -c < "$3")" -gt 1000000 ]; then mv -f "$3" "$3.1"; fi; exec "$1" run "$2"';
+
+function servicePlist(bin) {
+  const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // WHY: the service outlives its installer, whose TMPDIR may belong to a session.
+  const tmp = path.resolve(sh("getconf", ["DARWIN_USER_TEMP_DIR"]) || os.tmpdir());
+  const out = path.join(tmp, path.basename(LOG));
+  const env = Object.entries({ ...relayEnv(), TMPDIR: tmp });
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${SERVICE}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>${xml(RUN_CAPPED)}</string>
+    <string>relay</string>
+    <string>${xml(bin)}</string>
+    <string>${xml(path.join(REPO, "dist", "socket.js"))}</string>
+    <string>${xml(out)}</string>
+  </array>
+  <key>WorkingDirectory</key><string>${xml(REPO)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+${env.map(([k, v]) => `    <key>${xml(k)}</key><string>${xml(v)}</string>`).join("\n")}
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>${xml(out)}</string>
+  <key>StandardErrorPath</key><string>${xml(out)}</string>
+</dict>
+</plist>
+`;
+}
+
+const serviceInstalled = () => fs.existsSync(SERVICE_PLIST);
+
+function serviceState() {
+  const out = sh("launchctl", ["print", `${SERVICE_DOMAIN}/${SERVICE}`]);
+  return { loaded: out !== "", pid: Number(/^\s*pid = (\d+)/m.exec(out)?.[1]) || null };
+}
+
+function startService() {
+  const bin = /<string>relay<\/string>\s*<string>(.*)<\/string>/.exec(fs.readFileSync(SERVICE_PLIST, "utf8"))?.[1]
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  if (bin && !fs.existsSync(bin)) throw new Error(`the bun it runs, ${bin}, is gone`);
+  if (serviceState().loaded) launchctl("kickstart", `${SERVICE_DOMAIN}/${SERVICE}`);
+  else launchctl("bootstrap", SERVICE_DOMAIN, SERVICE_PLIST);
+}
+
+async function unloadService() {
+  if (!serviceState().loaded) return;
+  launchctl("bootout", `${SERVICE_DOMAIN}/${SERVICE}`);
+  for (let i = 0; i < 40 && serviceState().loaded; i++) await sleep(250);
+}
+
+const relayGone = async (pid) => (await portFree()) || ![pid, undefined].includes(relayProcess()?.pid);
+
+
 async function restartRelay(proc) {
   const bin = findBun();
   if (!bin) throw new Error("bun not found (the relay needs Bun)");
@@ -267,29 +357,35 @@ async function restartRelay(proc) {
   if (proc) {
     log(`Stopping relay pid ${proc.pid} (${proc.command})`);
     process.kill(proc.pid, "SIGTERM");
-    for (let i = 0; i < 40 && !(await portFree()); i++) await sleep(250);
-    if (!(await portFree())) {
+    for (let i = 0; i < 40 && !(await relayGone(proc.pid)); i++) await sleep(250);
+    if (!(await relayGone(proc.pid))) {
       log("Relay did not stop in 10 s; sending SIGKILL");
       try { process.kill(proc.pid, "SIGKILL"); } catch {}
       await sleep(500);
     }
   }
-  const out = fs.openSync(LOG, "a");
-  const child = spawn(bin, ["run", socketJs], {
-    detached: true,
-    stdio: ["ignore", out, out],
-    cwd: REPO,
-    env: { ...process.env, FIGMA_SOCKET_PORT: String(PORT) },
-  });
-  child.unref();
-  for (let i = 0; i < 40; i++) {
+  let how = "detached";
+  if (serviceInstalled()) {
+    try {
+      startService();
+      how = `launchd ${SERVICE}`;
+    } catch (e) {
+      log(`launchd could not start ${SERVICE} (${e.message}); starting the relay detached. Nothing restarts it if it dies. To repair it: node scripts/figma-restart.mjs install-service --repo ${REPO} --wait 900`);
+    }
+  }
+  if (how === "detached") {
+    const out = fs.openSync(LOG, "a");
+    spawn(bin, ["run", socketJs], { detached: true, stdio: ["ignore", out, out], cwd: REPO, env: relayEnv() }).unref();
+  }
+  // EXTERNAL: launchd waits 10 s before it starts again a job that ran for less than that.
+  for (let i = 0; i < 80; i++) {
     await sleep(250);
     if (await getStatus()) {
-      log(`Relay started: pid ${child.pid}, port ${PORT}, log ${LOG}`);
+      log(`Relay started: pid ${relayProcess()?.pid ?? "?"}, port ${PORT}, ${how}, log ${LOG}`);
       return;
     }
   }
-  throw new Error(`relay did not answer ${STATUS_URL} within 10 s; see ${LOG}`);
+  throw new Error(`relay did not answer ${STATUS_URL} within 20 s; see ${LOG}`);
 }
 
 const COMMAND_TIMEOUT_MS = (() => {
@@ -586,6 +682,10 @@ function takeLock() {
 }
 
 function checkRelayOrigin(proc) {
+  const socketJs = path.join(REPO, "dist", "socket.js");
+  if (target !== "install-service" && serviceInstalled() && !fs.readFileSync(SERVICE_PLIST, "utf8").includes(`<string>${socketJs}</string>`)) {
+    throw new Refused(`launchd keeps the relay of another checkout (${SERVICE_PLIST}). Pass --repo <that checkout>, or run install-service from this one.`);
+  }
   if (proc?.script && proc.script !== path.join(REPO, "dist", "socket.js") && !flag("here")) {
     throw new Refused(
       `the running relay comes from ${proc.script}, not ${REPO}. ` +
@@ -802,6 +902,62 @@ async function restartTarget(state, proc) {
     log(`${head.slice(0, 12)} is now the last completed deploy of ${REPO}.`);
     await updateSessions(head);
   }
+  return result.ok ? 0 : 1;
+}
+
+async function startIfDown(state, holder) {
+  if (state !== "down" || holder) {
+    for (let i = 0; i < 120 && !(await getStatus()); i++) await sleep(250);
+    if (!(await getStatus())) throw new Error(`the relay does not answer ${STATUS_URL}${holder ? ` (another figma-restart, pid ${holder}, is running)` : ""}`);
+    log("The relay is running: nothing to start.");
+    return 0;
+  }
+  checkRelayOrigin(null);
+  if (DRY) log("Dry run. Would start the relay.");
+  else await restartRelay(null);
+  return 0;
+}
+
+async function changeService(proc) {
+  const install = target === "install-service";
+  if (sh("launchctl", ["version"]) === "") throw new Refused("there is no launchd here (macOS only).");
+  const bin = findBun();
+  if (!bin) throw new Error("bun not found (the relay needs Bun)");
+  if (!install && !serviceInstalled()) throw new Refused(`${SERVICE_PLIST} is not installed.`);
+  checkRelayOrigin(proc);
+  if (DRY) {
+    log(`Dry run. Would wait for ${IDLE_S} s of quiet, ${install ? `write ${SERVICE_PLIST} and restart the relay under launchd` : `remove ${SERVICE_PLIST} and restart the relay detached`}.${install ? `\n${servicePlist(bin)}` : ""}`);
+    return 0;
+  }
+  const watch = new QuietWatch();
+  const before = await quietBaseline(watch);
+  const remove = async () => {
+    await unloadService();
+    fs.rmSync(SERVICE_PLIST, { force: true });
+  };
+  const restart = () => restartPieces({ relay: true, reopen: [], expect: before.answering });
+  let result;
+  if (install) {
+    await unloadService();
+    fs.mkdirSync(path.dirname(SERVICE_PLIST), { recursive: true });
+    fs.writeFileSync(SERVICE_PLIST, servicePlist(bin));
+    try {
+      result = await restart();
+      if (serviceState().pid !== relayProcess()?.pid) throw new Error(`the relay on port ${PORT} is not the one launchd started`);
+    } catch (e) {
+      log(`install-service failed: ${e.message}. Removing the service and starting the relay detached.`);
+      await remove();
+      await restartRelay(relayProcess());
+      return 1;
+    }
+    log(`Installed ${SERVICE_PLIST}: launchd keeps the relay running, also after a reboot.`);
+  } else {
+    await remove();
+    result = await restart();
+    log(`Removed ${SERVICE_PLIST}. The relay runs detached: nothing restarts it if it dies.`);
+  }
+  const head = checkoutOnMain();
+  if (head) record("restart", head, target, { what: target, sha: head.slice(0, 12), waited_s: watch.waited, agents_at_restart: watch.agents, forced: Boolean(watch.forced), ping: result.ping });
   return result.ok ? 0 : 1;
 }
 
@@ -1134,10 +1290,16 @@ async function main() {
   log(`Relay ${STATUS_URL}: ${state === "down" ? "down" : `${state} (pid ${proc?.pid ?? "?"}, ${proc?.script ?? proc?.command ?? "?"})`}`);
   if (s) log(describe(s));
   log(`Checkout: ${REPO}`);
+  if (serviceInstalled()) {
+    const service = serviceState();
+    log(`Service ${SERVICE}: ${!service.loaded ? "installed but not loaded" : service.pid && service.pid === proc?.pid ? "keeps this relay running" : "loaded, but this relay is not its own"}`);
+  } else log(`Service ${SERVICE}: not installed; nothing restarts the relay if it dies.`);
   if (target === "status") return 0;
 
   const holder = takeLock();
+  if (target === "start") return startIfDown(state, holder);
   if (holder) throw new Refused(`another figma-restart (pid ${holder}) is running.`);
+  if (target.endsWith("-service")) return changeService(proc);
   return target === "deploy" ? deploy(state, proc) : restartTarget(state, proc);
 }
 
