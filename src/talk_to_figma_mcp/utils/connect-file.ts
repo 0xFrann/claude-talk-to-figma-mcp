@@ -107,12 +107,16 @@ function channelOf(found: FoundPlugin[], fileKey: string): string | null {
   return null;
 }
 
-/** The plugin that (re)started somewhere else since `before`: the click landed in its file. */
-function startedElsewhere(before: FoundPlugin[], now: FoundPlugin[]): FoundPlugin | undefined {
+/**
+ * The plugin that (re)started somewhere else since `before`: the click landed in its file. One that was
+ * busy then gave no startedAt to compare, so its start is compared with the time of the first click.
+ */
+function startedElsewhere(before: FoundPlugin[], now: FoundPlugin[], clickedAt: number): FoundPlugin | undefined {
   return now.find((plugin) => {
     if (!plugin.answered) return false;
     const old = before.find((b) => b.channel === plugin.channel);
-    return !old || (old.answered && old.startedAt !== plugin.startedAt);
+    if (!old) return true;
+    return old.answered ? old.startedAt !== plugin.startedAt : Date.parse(plugin.startedAt || "") >= clickedAt;
   });
 }
 
@@ -123,6 +127,7 @@ export function ensurePluginInFile(fileKey: string): Promise<string> {
     const before = await connectedPlugins();
     const running = channelOf(before, fileKey);
     if (running) return running;
+    const clickedAt = Date.now(); // a moment before, and the same clock as the plugin's startedAt
     for (let attempt = 0; attempt < LAUNCH_ATTEMPTS; attempt++) {
       try {
         await openPlugin(fileKey);
@@ -138,7 +143,7 @@ export function ensurePluginInFile(fileKey: string): Promise<string> {
         const now = await connectedPlugins().catch(() => []);
         const started = now.find((plugin) => plugin.answered && plugin.fileKey === fileKey);
         if (started) return started.channel;
-        const other = startedElsewhere(before, now);
+        const other = startedElsewhere(before, now, clickedAt);
         if (other) throw new Error(`the plugin started in file ${other.fileKey || "without a key"} (channel ${other.channel}) instead; it was not tried again`);
       }
     }

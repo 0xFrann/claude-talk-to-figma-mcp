@@ -17,7 +17,7 @@ type Plugin = { fileKey: string; busy?: boolean; startedAt?: string };
 async function setup() {
   const plugins: Record<string, Plugin> = {};
   // Every file is called "Untitled", like the two real ones this was written for.
-  const mac = { locked: false, tab: LANDING, opened: [] as string[], clicks: 0, startsIn: "", stuck: false, startsOn: "", onOpen: async () => {} };
+  const mac = { locked: false, tab: LANDING, opened: [] as string[], clicks: 0, startsIn: "", stuck: false, startsOn: "", ignoredClicks: 0, onOpen: async () => {} };
   const received: any[] = [];
 
   const http: Server = createServer((_req, res) => {
@@ -63,11 +63,11 @@ async function setup() {
       return cb(null, mac.locked ? "0" : "1", "");
     } else if (script.includes("click menu item")) {
       mac.clicks++;
-      if (mac.locked) return cb(null, "", "");
+      if (mac.locked || mac.clicks <= mac.ignoredClicks) return cb(null, "", "");
       const fileKey = mac.startsIn || mac.tab;
-      const startedAt = `click ${mac.clicks}`;
+      const startedAt = new Date().toISOString();
       const running = Object.values(plugins).find((p) => p.fileKey === fileKey);
-      if (running) running.startedAt = startedAt;
+      if (running) Object.assign(running, { startedAt, busy: false });
       else plugins[mac.startsOn || `new${mac.clicks}`] = { fileKey, startedAt };
     }
     cb(null, "", "");
@@ -196,15 +196,28 @@ describe("connect_file", () => {
     expect(t.websocket.getCurrentChannel()).toBe("pcgm5u5y");
   });
 
-  it("does not join, nor click again, when the plugin started in another file", async () => {
+  it.each([["idle", false], ["busy", true]])("does not join, nor click again, when the click restarted the %s plugin of another file", async (_, busy) => {
     const t = await setup();
-    t.plugins.pcgm5u5y = { fileKey: LANDING, startedAt: "before" };
+    fs.mkdirSync(path.join(t.home, ".claude-talk-to-figma"), { recursive: true });
+    fs.writeFileSync(path.join(t.home, ".claude-talk-to-figma/files.json"), JSON.stringify({ pcgm5u5y: { fileKey: LANDING } }));
+    t.plugins.pcgm5u5y = { fileKey: LANDING, startedAt: "2026-01-01T00:00:00.000Z", busy };
     t.mac.startsIn = LANDING;
     const result = await t.connect(CHEQO);
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/started in file 4uajtCixQ6Vj4apyhkvb4p \(channel pcgm5u5y\) instead/);
     expect(t.mac.clicks).toBe(1);
     expect(t.websocket.getCurrentChannel()).toBeNull();
+  });
+
+  it("does not take a plugin that was only busy before the click for one it restarted", async () => {
+    const t = await setup();
+    fs.mkdirSync(path.join(t.home, ".claude-talk-to-figma"), { recursive: true });
+    fs.writeFileSync(path.join(t.home, ".claude-talk-to-figma/files.json"), JSON.stringify({ pcgm5u5y: { fileKey: LANDING } }));
+    t.plugins.pcgm5u5y = { fileKey: LANDING, startedAt: "2026-01-01T00:00:00.000Z", busy: true };
+    t.mac.onOpen = async () => { t.plugins.pcgm5u5y.busy = false; };
+    t.mac.ignoredClicks = 1; // the file is still loading
+    expect(JSON.parse((await t.connect(CHEQO)).text)).toMatchObject({ connected: true, fileKey: CHEQO });
+    expect(t.mac.clicks).toBe(2);
   });
 
   it("takes over a launch lock left by a dead process, and waits for a live one", async () => {
