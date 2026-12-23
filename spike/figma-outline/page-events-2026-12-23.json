@@ -1,0 +1,1281 @@
+{
+ "reads": {
+  "deep": {
+   "nodes": 26047,
+   "texts": 8008,
+   "instances": 1001,
+   "annotated": 0,
+   "bytes": 382576,
+   "ms": 2225,
+   "loadMs": 0
+  },
+  "first": {
+   "ms": 296.9,
+   "tokens": 17198,
+   "rows": 1022,
+   "page": {
+    "id": "21:25",
+    "name": "cache-spike",
+    "source": "live",
+    "asOf": "2026-12-23T15:22:21.295Z",
+    "loadMs": 0,
+    "scanMs": 102
+   }
+  },
+  "liveMs": 121.9,
+  "scanMs": 97,
+  "cacheMs": 13.9,
+  "sections": {
+   "ms": 1.5,
+   "tokens": 378
+  },
+  "search": {
+   "ms": 1.4,
+   "tokens": 421,
+   "rows": 22
+  },
+  "searchToday": {
+   "ms": 1134.8,
+   "tokens": 34,
+   "scanned": 20000,
+   "more": true
+  },
+  "today": {
+   "calls": 22,
+   "ms": 206,
+   "tokens": 33571
+  },
+  "checks": {
+   "ms": 2,
+   "overlaps": 0,
+   "loose": 2,
+   "badNames": 2
+  }
+ },
+ "edits": {
+  "rows": [
+   {
+    "label": "rename",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 251,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 244,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 257,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 231,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "resize",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 250,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "resize",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "hide",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 235,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "hide",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 249,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 238,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 255,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "duplicate",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 449,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "duplicate",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 893,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "reparent to other section",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": 899,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "reparent to other section",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": 1043,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move out of section to page",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 819,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move out of section to page",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 1024,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move into a frame",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": 967,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "move into a frame",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": 870,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:1354",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "Seccion 1"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "group two frames",
+    "changed": 4,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 4,
+     "mcp": 4
+    },
+    "eventLagMs": 905,
+    "later": {
+     "changed": 4,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 4,
+     "patchError": null
+    }
+   },
+   {
+    "label": "group two frames",
+    "changed": 4,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 4,
+     "mcp": 4
+    },
+    "eventLagMs": 1041,
+    "later": {
+     "changed": 4,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 4,
+     "patchError": null
+    }
+   },
+   {
+    "label": "create inside a frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 823,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "create inside a frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 1029,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete inside a frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 863,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:2005",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "1.25 Pantalla"
+      }
+     ],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete inside a frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 1046,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 1,
+     "patchWhat": [
+      {
+       "id": "21:2005",
+       "change": "changed",
+       "fields": [
+        "kids"
+       ],
+       "name": "1.25 Pantalla"
+      }
+     ],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "text inside a frame",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "text inside a frame",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete a section",
+    "changed": 51,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 51,
+     "mcp": 51
+    },
+    "eventLagMs": 582,
+    "later": {
+     "changed": 51,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 51,
+     "patchError": null
+    }
+   },
+   {
+    "label": "delete a section",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "duplicate a section",
+    "changed": 53,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 53
+    },
+    "eventLagMs": 292,
+    "later": {
+     "changed": 53,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 53,
+     "patchError": null
+    }
+   },
+   {
+    "label": "duplicate a section",
+    "changed": 53,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 53
+    },
+    "eventLagMs": 176,
+    "later": {
+     "changed": 53,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 53,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename section",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 259,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename section",
+    "error": "probe: cannot set property 'name' of undefined",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "restore section name",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 246,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "restore section name",
+    "error": "probe: cannot set property 'name' of undefined",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "auto layout grows a frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 1005,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "auto layout grows a frame",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "child grows hug frame",
+    "changed": 1,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 1,
+     "mcp": 1
+    },
+    "eventLagMs": 920,
+    "later": {
+     "changed": 1,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 1,
+     "patchError": null
+    }
+   },
+   {
+    "label": "child grows hug frame",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "prepare top instance",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 789,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "prepare top instance",
+    "changed": 2,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 2,
+     "mcp": 2
+    },
+    "eventLagMs": 913,
+    "later": {
+     "changed": 2,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 2,
+     "patchError": null
+    }
+   },
+   {
+    "label": "resize main component",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": true,
+     "patch": 3,
+     "patchWhat": [
+      {
+       "id": "21:26",
+       "change": "changed",
+       "fields": [
+        "w"
+       ],
+       "name": "Btn"
+      },
+      {
+       "id": "21:28835",
+       "change": "changed",
+       "fields": [
+        "w"
+       ],
+       "name": "Btn"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "resize main component",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": true,
+     "patch": 3,
+     "patchWhat": [
+      {
+       "id": "21:26",
+       "change": "changed",
+       "fields": [
+        "w"
+       ],
+       "name": "Btn"
+      },
+      {
+       "id": "21:28835",
+       "change": "changed",
+       "fields": [
+        "w"
+       ],
+       "name": "Btn"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename main component",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": true,
+     "patch": 3,
+     "patchWhat": [
+      {
+       "id": "21:26",
+       "change": "changed",
+       "fields": [
+        "name"
+       ],
+       "name": "Btnx"
+      },
+      {
+       "id": "21:28835",
+       "change": "changed",
+       "fields": [
+        "name"
+       ],
+       "name": "Btnx"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename main component",
+    "error": "probe: cannot read property 'name' of undefined",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "restore main name",
+    "changed": 3,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 3,
+     "mcp": 3
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 3,
+     "dirtyWrong": true,
+     "patch": 3,
+     "patchWhat": [
+      {
+       "id": "21:26",
+       "change": "changed",
+       "fields": [
+        "name"
+       ],
+       "name": "Btn"
+      },
+      {
+       "id": "21:28835",
+       "change": "changed",
+       "fields": [
+        "name"
+       ],
+       "name": "Btn"
+      }
+     ],
+     "mcp": 3,
+     "patchError": null
+    }
+   },
+   {
+    "label": "restore main name",
+    "error": "probe: cannot set property 'name' of undefined",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename then undo",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "rename then undo",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "undo a delete",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 1,
+     "mcp": 0
+    },
+    "eventLagMs": 109,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "undo a delete",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 1,
+     "mcp": 0
+    },
+    "eventLagMs": 117,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "reorder",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "reorder",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "ungroup",
+    "changed": 4,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 4,
+     "mcp": 4
+    },
+    "eventLagMs": 584,
+    "later": {
+     "changed": 4,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 4,
+     "patchError": null
+    }
+   },
+   {
+    "label": "ungroup",
+    "changed": 4,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 4,
+     "mcp": 4
+    },
+    "eventLagMs": 896,
+    "later": {
+     "changed": 4,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 4,
+     "patchError": null
+    }
+   },
+   {
+    "label": "20 edits at once",
+    "changed": 20,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 20,
+     "mcp": 20
+    },
+    "eventLagMs": 1026,
+    "later": {
+     "changed": 20,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 20,
+     "patchError": null
+    }
+   },
+   {
+    "label": "20 edits at once",
+    "changed": 20,
+    "now": {
+     "dirtyWrong": true,
+     "patch": 20,
+     "mcp": 20
+    },
+    "eventLagMs": 869,
+    "later": {
+     "changed": 20,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 20,
+     "patchError": null
+    }
+   },
+   {
+    "label": "edit on another page",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   },
+   {
+    "label": "edit on another page",
+    "changed": 0,
+    "now": {
+     "dirtyWrong": false,
+     "patch": 0,
+     "mcp": 0
+    },
+    "eventLagMs": null,
+    "later": {
+     "changed": 0,
+     "dirtyWrong": false,
+     "patch": 0,
+     "patchWhat": [],
+     "mcp": 0,
+     "patchError": null
+    }
+   }
+  ],
+  "summary": {
+   "edits": 40,
+   "mcpWrong": 40,
+   "patchWrong": 14,
+   "dirtyWrongAfter1s": 4,
+   "dirtyWrongAtOnce": 38
+  }
+ },
+ "bulk": {
+  "edited": {
+   "n": 1052,
+   "ms": 87
+  },
+  "events": 1,
+  "changes": 1052,
+  "handlerMs": 201
+ }
+}

@@ -1,0 +1,21 @@
+// SPIKE: which events does Figma send? Runs inside the plugin: node send.mjs probe with { "code": <this file> }.
+if (figma.root.name !== "mcp-bench (prueba, borrar)") throw new Error("Wrong file");
+const page = figma.root.children.find(p => p.name === "cache-spike"); await page.loadAsync(); await figma.loadAllPagesAsync();
+const wait = ms => new Promise(r => setTimeout(r, ms)); const got = []; let label = "";
+const on = e => e.nodeChanges.forEach(c => got.push([label, "page", c.type, c.node.type, (c.properties || []).join()]));
+const od = e => e.documentChanges.forEach(c => got.push([label, "doc", c.type, c.node ? c.node.type : "style", (c.properties || []).join()]));
+page.on("nodechange", on); figma.on("documentchange", od);
+const c = figma.createComponent(); c.name = "MainX"; c.resize(40, 40); page.appendChild(c); c.x = -9000;
+const run = async (l, f) => { label = l; const t = Date.now(); f(); const before = got.length; while (got.length === before && Date.now() - t < 8000) await wait(50); await wait(600); };
+await run("component, no instances: rename", () => { c.name = "MainY"; });
+await run("component, no instances: move", () => { c.x -= 5; });
+const i = c.createInstance(); page.appendChild(i); i.x = -9100; label = "create instance"; await wait(1500);
+await run("with instance: rename main", () => { c.name = "MainZ"; });
+await run("with instance: resize main", () => { c.resize(60, 40); });
+await run("with instance: move main", () => { c.x -= 5; });
+await run("instance: rename", () => { i.name = "inst"; });
+await run("old Btn: rename", () => { const b = page.children.find(n => n.name === "Btn"); b.name = "Btn2"; b.name = "Btn"; });
+await run("new page", () => { figma.createPage().name = "tmp-page"; });
+await run("rename page", () => { figma.root.children.find(p => p.name === "tmp-page").name = "tmp-page2"; });
+await run("delete page", () => { figma.root.children.find(p => p.name === "tmp-page2").remove(); });
+page.off("nodechange", on); figma.off("documentchange", od); i.remove(); c.remove(); return got;

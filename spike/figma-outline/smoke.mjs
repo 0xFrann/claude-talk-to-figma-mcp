@@ -1,0 +1,21 @@
+// SPIKE: loads the built probe code.js in a vm with a small fake Figma and runs the outline commands.
+import vm from "vm"; import fs from "fs";
+const code = fs.readFileSync(process.argv[2] + "/code.js", "utf8"); const reg = {}, cbs = [], docs = [], fire = (e) => { cbs.forEach((f) => f(e)); docs.forEach((f) => f({ documentChanges: e.nodeChanges })); };
+const mk = (id, type, name, kids = [], b = {}) => { const n = { id, type, name, children: kids, x: 0, y: 0, width: 10, height: 10, visible: true, ...b, loadAsync: async () => {}, on: (e, f) => cbs.push(f) }; if (type === "TEXT" || type === "RECTANGLE") delete n.children; kids.forEach((k) => (k.parent = n)); reg[id] = n; return n; };
+const page = mk("0:1", "PAGE", "P", [mk("1:1", "SECTION", "S", [mk("1:2", "FRAME", "F", [mk("1:3", "TEXT", "t")])]), mk("1:4", "FRAME", "loose")]);
+const sent = []; const figma = { root: { children: [page] }, currentPage: page, showUI() {}, on: (e, f) => e === "documentchange" && docs.push(f), loadAllPagesAsync: async () => {}, ui: { postMessage: (m) => sent.push(m), resize() {} }, clientStorage: { getAsync: async () => undefined, setAsync: async () => {} }, getNodeByIdAsync: async (i) => reg[i] || null };
+const ctx = vm.createContext({ figma, console: { log() {}, warn() {}, error: console.error }, setTimeout, clearTimeout, __html__: "" }); vm.runInContext(code, ctx);
+const call = async (command, params = {}) => { sent.length = 0; await figma.ui.onmessage({ type: "execute-command", id: "x", command, params }); const r = sent.find((m) => m.id === "x"); return r.error ? "ERR " + r.error : r.result; };
+console.log(JSON.stringify(await call("get_outline", { pageId: "0:1" })));
+const c0 = (await call("get_changes")); console.log("no cursor", JSON.stringify(c0));
+reg["1:2"].name = "G"; reg["1:2"].x = 5; fire({ nodeChanges: [{ type: "PROPERTY_CHANGE", node: reg["1:2"], properties: ["name", "x"] }] });
+console.log("audit", JSON.stringify(await call("outline_audit", { pageId: "0:1" })));
+console.log("since", JSON.stringify(await call("get_outline", { pageId: "0:1", since: 1 })));
+page.children.pop(); fire({ nodeChanges: [{ type: "DELETE", node: { removed: true, id: "1:4", type: "FRAME" } }] });
+console.log("audit", JSON.stringify(await call("outline_audit", { pageId: "0:1" })));
+console.log(JSON.stringify(await call("outline_checks", { pageId: "0:1" })), JSON.stringify(await call("outline_stats")), JSON.stringify(await call("outline_deep", { pageId: "0:1" })), JSON.stringify(await call("probe", { code: "return figma.currentPage.name" })));
+const c1 = await call("get_changes", { cursor: c0.cursor }); console.log("two changes", JSON.stringify(c1));
+console.log("second consumer, same cursor sees the same:", (await call("get_changes", { cursor: c0.cursor })).changes.length === c1.changes.length);
+console.log("limit 1", JSON.stringify(await call("get_changes", { cursor: c0.cursor, limit: 1 })));
+console.log("up to date", JSON.stringify(await call("get_changes", { cursor: c1.cursor })));
+console.log("other epoch", JSON.stringify(await call("get_changes", { cursor: "old.7" })));

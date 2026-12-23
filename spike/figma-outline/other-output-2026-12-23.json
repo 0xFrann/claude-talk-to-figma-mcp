@@ -1,0 +1,30 @@
+{
+  "about": "Output of 2026-12-23 that live.mjs does not save. Reduced to numbers; no file keys. Tokens are characters / 4.",
+  "eventColumns": ["step", "listener: page = nodechange on the test page, doc = documentchange", "event", "node type", "properties"],
+  "events": [
+    ["component, no instances: rename", "doc", "CREATE", "COMPONENT", ""],
+    ["component, no instances: rename", "doc", "PROPERTY_CHANGE", "COMPONENT", "name,width,height,parent,relativeTransform,x"],
+    ["component, no instances: move", "doc", "PROPERTY_CHANGE", "COMPONENT", "relativeTransform,x"],
+    ["create instance", "doc", "CREATE", "INSTANCE", ""],
+    ["create instance", "doc", "PROPERTY_CHANGE", "INSTANCE", "parent,relativeTransform,x"],
+    ["create instance", "page", "CREATE", "INSTANCE", ""],
+    ["create instance", "page", "PROPERTY_CHANGE", "INSTANCE", "parent,relativeTransform,x"],
+    ["with instance: rename main", "doc", "PROPERTY_CHANGE", "COMPONENT", "name"],
+    ["with instance: resize main", "doc", "PROPERTY_CHANGE", "COMPONENT", "width"],
+    ["with instance: move main", "doc", "PROPERTY_CHANGE", "COMPONENT", "relativeTransform,x"],
+    ["instance: rename", "doc", "PROPERTY_CHANGE", "INSTANCE", "name"],
+    ["instance: rename", "page", "PROPERTY_CHANGE", "INSTANCE", "name"],
+    ["old Btn: rename", "doc", "PROPERTY_CHANGE", "COMPONENT", "name"],
+    ["new page", "doc", "CREATE", "PAGE", ""],
+    ["new page", "doc", "PROPERTY_CHANGE", "PAGE", "backgrounds,name"],
+    ["rename page", "doc", "PROPERTY_CHANGE", "PAGE", "name"],
+    ["delete page", "doc", "DELETE", "PAGE", ""]
+  ],
+  "pluginRestart": { "note": "changes asked with the cursor of the run before the restart", "askedWith": "my0a65xo.1", "answer": {"contract": "1.0", "resync": true, "reason": "plugin_restarted", "cursor": "my0a7kq9.0", "watched": [], "changes": []} },
+  "scansAfterPluginStart": [
+    { "note": "first scan of the whole file after the first restart", "result": {"totalMs": 1266, "rows": 2035, "pages": [{"name": "Page 1", "asOf": "2026-12-23T15:22:39.470Z", "loadMs": 0, "scanMs": 17}, {"name": "Page 2", "asOf": "2026-12-23T15:22:39.471Z", "loadMs": 0, "scanMs": 0}, {"name": "Big", "asOf": "2026-12-23T15:22:40.353Z", "loadMs": 0, "scanMs": 873}, {"name": "cache-spike", "asOf": "2026-12-23T15:22:40.681Z", "loadMs": 0, "scanMs": 310}]} },
+    { "note": "first scan after the second restart, screen locked", "result": {"totalMs": 3782, "rows": 2090, "pages": [{"name": "Page 1", "asOf": "2026-12-23T15:26:55.449Z", "loadMs": 0, "scanMs": 52}, {"name": "Page 2", "asOf": "2026-12-23T15:26:55.449Z", "loadMs": 0, "scanMs": 0}, {"name": "Big", "asOf": "2026-12-23T15:26:58.143Z", "loadMs": 0, "scanMs": 2686}, {"name": "cache-spike", "asOf": "2026-12-23T15:26:59.142Z", "loadMs": 0, "scanMs": 981}]} }
+  ],
+  "realFile979": { "note": "offline.mjs on the boxes of a real file; the file itself is private and is not published", "nodes": 979, "pages": 6, "sections": 59, "todayCalls": 66, "todayTokens": 39704, "outlineCalls": 1, "outlineTokens": 22611, "outlineTokensSectionsOnly": 1338 },
+  "realInventory": { "note": "one agent listing that file with today's tools, from its transcript", "calls": 58, "tokensRead": 41188, "firstCall": "13:38:44Z", "lastRead": "13:42:27Z", "lastFileWritten": "13:42:48Z", "tokensWrittenCopyingToFiles": 20365 }
+}
