@@ -183,13 +183,17 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 
 Notes:
 - `delete_variables`: `{file, collections: [{id, name}], variables: [{id, name}], dryRun, allowInUse, timeLimitSeconds}`.
+  1. `get_variables` gives the id and the exact name.
+  2. Call it without `dryRun` and read `canDelete`, `refusedBecause`, `uses` and `notVisible`.
+  3. Send the same call with `dryRun: false`.
   - **Two files can have a collection with the same name and the same id** (a duplicated file). `file` (link or `fileKey`) says which one you mean: with the plugin in another file it answers `WRONG_FILE`. If an id is not there, or has another name, it answers `NOT_MATCHED`. Either way nothing is deleted.
   - Without `dryRun: false` it only reports: `target` (collections with their modes, variables with how many use each), `users` (totals), `uses` (who, and in which field), `canDelete` and `refusedBecause`.
-  - It checks the layers of every page (loads them; hidden ones and the ones inside instances too), local styles, aliases from other variables, component properties, prototype actions, motion, and, for a whole collection, the explicit modes of layers and pages. Any use answers `IN_USE`. `allowInUse: true` deletes anyway and `leftWithoutVariable` says what lost its variable. In Figma those layers keep the variable's last value, and `boundVariables` still names the deleted id.
-  - A page that does not load, a property Figma does not let it read, or no time left (`timeLimitSeconds`, 60 by default, 75 at most) answers `NOT_CHECKED`, also with `allowInUse`. Library collections and extended collections are always refused.
+  - It checks the layers of every page (loads them; hidden ones and the ones inside instances too), local styles, aliases from other variables, component properties, prototype actions, motion, text ranges, table cells, the text of stickies, shapes and connectors, and, for a whole collection, the explicit modes of layers and pages. Any use answers `IN_USE`. `allowInUse: true` deletes anyway and `leftWithoutVariable` says what lost its variable. In Figma those layers keep the variable's last value, and `boundVariables` still names the deleted id.
+  - A page that does not load, a layer or property Figma does not let it read, a type of layer or value the tool does not know, or no time left (`timeLimitSeconds`, 60 by default, 75 at most) answers `NOT_CHECKED`, also with `allowInUse`. Library collections and extended collections are always refused.
   - **It can't see other files or branches** that use the variables from a published library; `notVisible` says so, with the publish status.
   - `before` and `after` count what the file has, read again after deleting. If it stops half way it answers `PARTLY_DELETED` with what was deleted and what is still there. There is no undo from here.
-  - It holds the queue of the file while it checks. A real delete checks without pausing, so Figma does not respond in that file meanwhile: 13 s in a file with 80,000 layers.
+  - **`UNKNOWN RESULT`: the connection failed after the delete was sent, so it may have happened, or still be running.** Don't send the delete again: connect and repeat the dry run. `NOT_MATCHED` with "is not in this file" means it was deleted; a normal report means it was not. If the plugin loses its connection before its last check starts, it deletes nothing; after that it can't know. It never knows if only the agent's session is gone.
+  - It holds the queue of the file while it checks. A real delete checks without pausing, so Figma does not respond in that file meanwhile: 18 s in a file with 80,000 layers.
 - A FLOAT variable bound to `opacity` is read by Figma as a percentage (45 = 45 %), not 0–1 like `node.opacity`. Confirm live before creating `opacity/*` tokens.
 - `fontWeight` takes FLOAT variables (400, 600); `fontFamily` and `fontStyle` take STRING variables (`"Inter"`, `"Semi Bold"`).
 - Modes per collection depend on the Figma plan (Professional 10, Organization 20). `addMode` fails with `Limited to N modes only` above the limit.

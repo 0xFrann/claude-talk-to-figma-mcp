@@ -539,6 +539,7 @@
           socket.onclose = () => {
             if (socket !== this.state.socket) return; // superseded by a reload
             this.state.socket = null;
+            this.post({ type: "connection-lost" });
             if (this.state.manualDisconnect) {
               if (this.state.status !== "error") this.setStatus("idle", "Disconnected");
               return;
@@ -577,6 +578,7 @@
           if (old) {
             old.onclose = old.onmessage = old.onerror = null;
             try { old.close(); } catch (e) {}
+            this.post({ type: "connection-lost" });
           }
           this.resetProgress();
           this.connect();

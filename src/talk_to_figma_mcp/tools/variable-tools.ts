@@ -55,6 +55,16 @@ interface DeleteVariablesResult {
   deleted?: { collections: number; variables: number };
 }
 
+/** The plugin's own answers (DELETE_VARIABLES_CODE in code.js). They say what happened to the variables. */
+const DELETE_ANSWERED = /^(WRONG_FILE|NOT_MATCHED|NOT_CHECKED|IN_USE|CALLER_GONE|NOT_DELETED|PARTLY_DELETED|NOT_CONFIRMED|Missing |Invalid )/;
+/** The command never reached a plugin. */
+const DELETE_NOT_SENT = /^(Not connected to Figma|Must join a channel|No Figma plugin connected|Command queue is full|delete_variables was not run)/;
+
+const DELETE_UNKNOWN =
+  "UNKNOWN RESULT: the connection failed after the delete was sent, so it may have happened, or still be running. Do not send the delete again. " +
+  "To find out, connect again and repeat the same call as a dry run (without dryRun: false): NOT_MATCHED with \"is not in this file\" means it was deleted; " +
+  "a normal report means it was not. The connection said";
+
 /**
  * Register variable tools to the MCP server
  * This module contains tools for managing Figma Variables (design tokens)
@@ -211,8 +221,9 @@ export function registerVariableTools(server: McpServer): void {
     "delete_variables",
     "Delete local variables, or whole variable collections with everything in them. A DRY RUN unless dryRun is false: it lists what would be deleted (variables, modes) and who uses it, and changes nothing. " +
       "Needs the file and, for each thing, its id AND its exact name (get_variables gives both); if one does not match, nothing is deleted. " +
-      "Checks every page (loading them), styles, aliases from other variables, component properties, prototype actions, motion, and explicit modes on layers and pages. " +
+      "Checks every page (loading them), styles, aliases from other variables, text ranges, table cells, component properties, prototype actions, motion, and explicit modes on layers and pages. " +
       "Deleting is refused if anything uses them (IN_USE; allowInUse overrides it and the answer lists what was left without its variable), if something could not be checked (NOT_CHECKED, no override), and for library collections. " +
+      "UNKNOWN RESULT means the connection failed and the delete may have happened: repeat the dry run to find out. " +
       "Other files that use them from a library are not visible from here: the answer says so. Returns the counts of the file before and after, read again from Figma. It holds the file's queue while it checks, up to timeLimitSeconds.",
     {
       file: z.string().describe("Link or fileKey of the Figma file to delete from. Refused with WRONG_FILE if the connected plugin is in another file"),
@@ -223,8 +234,11 @@ export function registerVariableTools(server: McpServer): void {
       timeLimitSeconds: z.coerce.number().min(1).max(75).optional().describe("Time for the whole check (default 60). If it runs out, nothing is deleted"),
     },
     async ({ file, ...params }) => {
+      let sent = false;
       try {
-        const result = (await sendCommandToFigma("delete_variables", { ...params, fileKey: parseFileKey(file) })) as DeleteVariablesResult;
+        const fileKey = parseFileKey(file);
+        sent = true;
+        const result = (await sendCommandToFigma("delete_variables", { ...params, fileKey })) as DeleteVariablesResult;
         let summary: string;
         if (result.dryRun) {
           summary = `DRY RUN, nothing was deleted. It would delete ${result.target.collections.length} collection(s) and ${result.target.variableCount} variable(s). ` +
@@ -235,7 +249,9 @@ export function registerVariableTools(server: McpServer): void {
         }
         return { content: [{ type: "text" as const, text: `${summary}\n${JSON.stringify(result)}` }] };
       } catch (error) {
-        return { ...errorResult("Error deleting variables", error), isError: true };
+        const message = error instanceof Error ? error.message : String(error);
+        const unknown = sent && params.dryRun === false && !DELETE_ANSWERED.test(message) && !DELETE_NOT_SENT.test(message);
+        return { ...errorResult(unknown ? `Error deleting variables: ${DELETE_UNKNOWN}` : "Error deleting variables", error), isError: true };
       }
     }
   );

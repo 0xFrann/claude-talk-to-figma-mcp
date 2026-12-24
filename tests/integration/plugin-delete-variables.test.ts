@@ -135,7 +135,10 @@ describe("plugin: delete_variables", () => {
   });
 
   type File = ReturnType<typeof file>;
-  const paint = { type: "SOLID", boundVariables: { color: alias("V:1") } };
+  // Figma's layers have their properties on the prototype.
+  const newer = (node: MockNode, field: string, get: () => unknown) =>
+    Object.setPrototypeOf(node, Object.create(Object.getPrototypeOf(node), { [field]: { get } }));
+  const paint: any = { type: "SOLID", boundVariables: { color: alias("V:1") } };
   const uses: [string, (f: File) => void, any][] = [
     ["a layer deep on a page that is not loaded", (f) => {
       const frame = f.node(f.pageB, "2:1", "FRAME");
@@ -144,6 +147,16 @@ describe("plugin: delete_variables", () => {
     ["a fill", (f) => f.node(f.pageA, "1:1", "FRAME", { fills: [paint], boundVariables: { fills: [alias("V:1")] } }), { id: "1:1", uses: [{ field: "fills", variable: "old/color" }] }],
     ["a gradient stop", (f) => f.node(f.pageA, "1:1", "FRAME", { strokes: [{ type: "GRADIENT_LINEAR", gradientStops: [{ boundVariables: { color: alias("V:1") } }] }] }), { uses: [{ field: "strokes" }] }],
     ["a range of a text", (f) => f.node(f.pageA, "1:1", "TEXT", { fills: Symbol("mixed"), getStyledTextSegments: () => [{ fills: [] }, { fills: [paint] }] }), { type: "TEXT", uses: [{ field: "fills" }] }],
+    ["the canvas color of a page", (f) => { f.pageB.backgrounds = [paint]; }, { kind: "page", id: "0:2", uses: [{ field: "backgrounds", variable: "old/color" }] }],
+    ["the underline color of a text", (f) => f.node(f.pageA, "1:1", "TEXT", { textDecorationColor: { value: paint }, getStyledTextSegments: () => [] }), { uses: [{ field: "textDecorationColor" }] }],
+    ["the underline color of a range", (f) => f.node(f.pageA, "1:1", "TEXT", { textDecorationColor: Symbol("mixed"), getStyledTextSegments: (fields: string[]) => [fields.includes("textDecorationColor") ? { textDecorationColor: { value: paint } } : {}] }), { uses: [{ field: "textDecorationColor" }] }],
+    ["a range of a text on a path", (f) => f.node(f.pageA, "1:1", "TEXT_PATH", { fills: Symbol("mixed"), vectorNetwork: { regions: [] }, getStyledTextSegments: () => [{ fills: [paint] }] }), { type: "TEXT_PATH", uses: [{ field: "fills" }] }],
+    ["the fill of a table cell", (f) => f.node(f.pageA, "1:1", "TABLE", { numRows: 1, numColumns: 2, cellAt: (_r: number, c: number) => ({ fills: c ? [paint] : [] }) }), { type: "TABLE", uses: [{ field: "fills" }] }],
+    ["the text of a table cell", (f) => f.node(f.pageA, "1:1", "TABLE", { numRows: 2, numColumns: 1, cellAt: (row: number) => ({ fills: [], text: { fills: row ? [paint] : [], getStyledTextSegments: () => [] } }) }), { type: "TABLE", uses: [{ field: "fills" }] }],
+    ["a range of the text of a sticky", (f) => f.node(f.pageA, "1:1", "STICKY", { fills: [], text: { fills: Symbol("mixed"), getStyledTextSegments: () => [{ fills: [paint] }] } }), { type: "STICKY" }],
+    ["the text of a shape", (f) => f.node(f.pageA, "1:1", "SHAPE_WITH_TEXT", { text: { fills: [paint], getStyledTextSegments: () => [] } }), { type: "SHAPE_WITH_TEXT" }],
+    ["the label of a connector", (f) => f.node(f.pageA, "1:1", "CONNECTOR", { textBackground: { fills: [paint] } }), { type: "CONNECTOR" }],
+    ["a property newer than the tool", (f) => newer(f.node(f.pageA, "1:1", "FRAME"), "glow", () => ({ by: { 1: "VariableID:key-V:1/2:3" } })), { uses: [{ field: "glow", variable: "old/color" }] }],
     ["a region of a vector", (f) => f.node(f.pageA, "1:1", "VECTOR", { fills: Symbol("mixed"), vectorNetwork: { regions: [{ fills: [paint] }] } }), { uses: [{ field: "fills" }] }],
     ["a layer inside an instance", (f) => {
       const instance = f.node(f.pageA, "1:1", "INSTANCE");
@@ -196,6 +209,17 @@ describe("plugin: delete_variables", () => {
       ["PaintStyles", (f) => { f.figma.getLocalPaintStylesAsync = async () => { throw new Error("no styles"); }; }],
       ["it lists variables that Figma does not return: V:8", (f) => { f.old.variableIds.push("V:8"); }],
     ];
+    const add = (type: string, props: any) => (f: File) => { f.node(f.pageB, "1:1", type, props); };
+    broken.push(
+      ["HOLOGRAM 1:1", add("HOLOGRAM", {})],
+      ["strokes of FRAME 1:1", add("FRAME", { strokes: Symbol("mixed") })],
+      ["effects of FRAME 1:1", add("FRAME", { effects: [new (class Shader {})()] })],
+      ["boundVariables of FRAME 1:1", add("FRAME", { boundVariables: { width: { type: "VARIABLE_ALIAS" } } })],
+      ["text ranges of TEXT 1:1", add("TEXT", { getStyledTextSegments() { throw new Error("font not loaded"); } })],
+      ["cells of TABLE 1:1", add("TABLE", { numRows: 1, numColumns: 1, cellAt() { throw new Error("no"); } })],
+      ["glow of FRAME 1:1", (f) => { newer(f.node(f.pageB, "1:1", "FRAME"), "glow", () => { throw new Error("no"); }); }],
+      ["a type of style", (f) => { f.styles.Paint.push({ id: "S:9", name: "New", type: "SOUND" }); }],
+    );
     for (const [what, breakIt] of broken) {
       const f = file();
       breakIt(f);
@@ -222,12 +246,76 @@ describe("plugin: delete_variables", () => {
     expect(long.names()).toEqual(ALL);
   });
 
+  it("does not take a layer that can't be read for one that is gone", async () => {
+    const f = file();
+    const frame = f.node(f.pageA, "1:1", "FRAME");
+    frame.appendChild(f.mk("1:2", "RECTANGLE", { fills: [paint] }));
+    for (const field of ["type", "fills", "children"]) {
+      Object.defineProperty(frame, field, { configurable: true, get() { throw new Error("The node does not exist"); } });
+      await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED/);
+      delete frame[field];
+      frame.type = "FRAME";
+    }
+    // Said to be removed, but nobody had a turn to remove it.
+    frame.removed = true;
+    Object.defineProperty(frame, "fills", { get() { throw new Error("The node does not exist"); } });
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED/);
+    expect(f.names()).toEqual(ALL);
+  });
+
+  it("skips in a dry run a layer that somebody removed during a pause", async () => {
+    const f = file();
+    for (let i = 0; i < 600; i++) f.node(f.pageA, `5:${i}`, "FRAME");
+    const last = f.registry.get("5:599")!;
+    Object.defineProperty(last, "removed", { get: () => true });
+    Object.defineProperty(last, "fills", { get() { throw new Error("The node does not exist"); } });
+    expect(await f.run()).toMatchObject({ complete: true, canDelete: true, checked: { layers: 599 } });
+  });
+
+  it("sees a style made while it reads the variables", async () => {
+    const f = file();
+    const read = f.figma.variables.getLocalVariablesAsync;
+    let reads = 0;
+    f.figma.variables.getLocalVariablesAsync = async () => {
+      if (++reads === 2) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        f.styles.Paint.push({ id: "S:1", name: "Late", type: "PAINT", paints: [paint] });
+      }
+      return read();
+    };
+    await expect(f.run({ dryRun: false })).rejects.toThrow(/^IN_USE: 1 styles/);
+    expect(f.names()).toEqual(ALL);
+  });
+
+  it("refuses when styles and variables never arrive together", async () => {
+    const f = file();
+    f.figma.getLocalTextStylesAsync = () => new Promise((resolve) => setTimeout(() => resolve([]), 10));
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED.*at the same moment/);
+    expect(f.names()).toEqual(ALL);
+  });
+
+  it("does not delete if the plugin lost its connection during the check, but does if it was before", async () => {
+    const f = file();
+    const load = f.pageB.loadAsync;
+    f.pageB.loadAsync = async () => { await load(); setTimeout(() => f.figma.ui.onmessage({ type: "connection-lost" }), 0); };
+    await expect(f.run({ dryRun: false })).rejects.toThrow(/^CALLER_GONE: nothing was deleted/);
+    expect(f.names()).toEqual(ALL);
+    f.pageB.loadAsync = load;
+    expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
+  });
+
+  it("gives every error of its own a code", async () => {
+    const f = file();
+    f.figma.variables.getLocalVariablesAsync = async () => { throw "offline"; };
+    await expect(f.run({ dryRun: false })).rejects.toThrow("NOT_CHECKED: nothing was deleted. offline");
+  });
+
   it("gives nobody a turn between the check and the delete", async () => {
     const f = file();
     for (let i = 0; i < 1500; i++) f.node(f.pageB, `5:${i}`, "FRAME");
     let turns = 0;
-    const first = f.registry.get("5:0")!;
-    Object.defineProperty(first, "fills", { get() { setImmediate(() => { turns++; }); return []; } });
+    const read = f.figma.getLocalPaintStylesAsync;
+    f.figma.getLocalPaintStylesAsync = async () => { setImmediate(() => { turns++; }); return read(); };
     const remove = f.old.remove;
     let turnsAtRemove = -1;
     f.old.remove = () => { turnsAtRemove = turns; remove(); };
@@ -308,6 +396,30 @@ describe("MCP: delete_variables", () => {
     const res = await call({ file: FILE, variables: [{ id: "V:1", name: "a" }] });
     expect(res.content[0].text).toMatch(/^DRY RUN, nothing was deleted\..*It would be refused: IN_USE/);
   });
+
+  it.each([
+    "Figma plugin disconnected while processing command",
+    "Command timed out waiting for Figma plugin response",
+    "Request to Figma timed out",
+    "Request to Figma timed out while queued",
+    "Connection closed with code 1006: No reason provided",
+  ])("does not say that a delete failed when only the connection did: %s", async (message) => {
+    const { send, call } = tool();
+    send.mockRejectedValue(new Error(message));
+    const target = { file: FILE, collections: [{ id: "C:1", name: "Old" }] };
+    const text = (await call({ ...target, dryRun: false })).content[0].text;
+    expect(text).toMatch(/UNKNOWN RESULT.*may have happened.*repeat the same call as a dry run/);
+    expect(text).toContain(message);
+    expect((await call(target)).content[0].text).toBe(`Error deleting variables: ${message}`);
+  });
+
+  it.each(["IN_USE: 1 layers", "CALLER_GONE: nothing", "PARTLY_DELETED: failed", "Not connected to Figma. Attempting to connect...", "No Figma plugin connected to this channel"])(
+    "does not call the result unknown when it is known: %s", async (message) => {
+      const { send, call } = tool();
+      send.mockRejectedValue(new Error(message));
+      const res = await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }], dryRun: false });
+      expect(res).toMatchObject({ isError: true, content: [{ text: `Error deleting variables: ${message}` }] });
+    });
 
   it("needs the file, an id and a name, and marks a refusal as an error", async () => {
     const { send, call } = tool();

@@ -143,6 +143,9 @@ figma.ui.onmessage = async (msg) => {
     case "notify":
       figma.notify(msg.message, msg.timeout ? { timeout: msg.timeout } : undefined);
       break;
+    case "connection-lost":
+      connectionLosses++;
+      break;
     case "close-plugin":
       figma.closePlugin();
       break;
@@ -9140,23 +9143,114 @@ async function setVariableMode(params) {
 }
 
 // ── delete_variables ────────────────────────────────────────────────────────
-// WHY: the relay gives a command 120 s (90 s at least). The whole check ends before that, so an agent is never
-// told that the command timed out while the plugin goes on and deletes.
+// WHY: the relay gives a command 120 s (90 s at least). The check and the read after it end before that, so an agent
+// is not told that the command timed out while the plugin goes on and deletes.
 const DELETE_VARIABLES_DEFAULT_SECONDS = 60;
 const DELETE_VARIABLES_MAX_SECONDS = 75;
-const DELETE_VARIABLES_REREAD_MS = 10000;
+const DELETE_VARIABLES_REREAD_MS = 5000;
+const DELETE_VARIABLES_FINAL_READS = 5;
 const DELETE_VARIABLES_SLICE = 500;
 const DELETE_VARIABLES_ROWS_BUDGET = 15000;
 const DELETE_VARIABLES_USES_BUDGET = 20000;
 const DELETE_VARIABLES_MAX_UNCHECKED = 20;
 const DELETE_VARIABLES_NAME_MAX = 200;
-// INVARIANT: everything that can hold a variable. `boundVariables` alone misses paints of text ranges, prototype
-// actions, motion and the values of an instance's properties.
-const VARIABLE_NODE_FIELDS = [
-  "boundVariables", "componentProperties", "fills", "strokes", "effects", "layoutGrids", "prototypeBackgrounds",
-  "reactions", "animationStyles", "manualKeyframeTracks"
+// INVARIANT: every place where Figma can keep a variable, by type of layer or style. plugin-variable-places.test.ts
+// works this out from Figma's typings and fails when it differs from this table.
+const VARIABLE_SHAPE_PLACES = [
+  "boundVariables", "fills", "strokes", "effects", "reactions", "animationStyles", "manualKeyframeTracks", "animations"
 ];
-const VARIABLE_STYLE_FIELDS = ["paints", "effects", "layoutGrids", "animationEntries"];
+const VARIABLE_FRAME_PLACES = VARIABLE_SHAPE_PLACES.concat(["layoutGrids", "backgrounds"]);
+const VARIABLE_MOTION_PLACES = ["boundVariables", "animationStyles", "manualKeyframeTracks", "animations"];
+const VARIABLE_PLACES = {
+  DOCUMENT: [],
+  PAGE: ["backgrounds", "prototypeBackgrounds"],
+  FRAME: VARIABLE_FRAME_PLACES,
+  SLOT: VARIABLE_FRAME_PLACES,
+  SLIDE: VARIABLE_FRAME_PLACES.filter(function (field) { return field !== "reactions"; }),
+  COMPONENT: VARIABLE_FRAME_PLACES.concat(["componentPropertyDefinitions"]),
+  COMPONENT_SET: VARIABLE_FRAME_PLACES.filter(function (field) { return field !== "reactions"; }).concat(["componentPropertyDefinitions"]),
+  INSTANCE: VARIABLE_FRAME_PLACES.concat(["componentProperties"]),
+  GROUP: VARIABLE_MOTION_PLACES.concat(["effects", "reactions", "backgrounds"]),
+  TRANSFORM_GROUP: VARIABLE_MOTION_PLACES.concat(["effects", "reactions", "backgrounds"]),
+  BOOLEAN_OPERATION: VARIABLE_SHAPE_PLACES,
+  RECTANGLE: VARIABLE_SHAPE_PLACES,
+  ELLIPSE: VARIABLE_SHAPE_PLACES,
+  LINE: VARIABLE_SHAPE_PLACES,
+  POLYGON: VARIABLE_SHAPE_PLACES,
+  STAR: VARIABLE_SHAPE_PLACES,
+  STAMP: VARIABLE_SHAPE_PLACES,
+  WASHI_TAPE: VARIABLE_SHAPE_PLACES,
+  VECTOR: VARIABLE_SHAPE_PLACES.concat(["vectorNetwork"]),
+  HIGHLIGHT: VARIABLE_SHAPE_PLACES.concat(["vectorNetwork"]),
+  TEXT_PATH: VARIABLE_SHAPE_PLACES.concat(["vectorNetwork"]),
+  TEXT: VARIABLE_SHAPE_PLACES.concat(["textDecorationColor"]),
+  SECTION: VARIABLE_MOTION_PLACES.concat(["fills", "strokes"]),
+  TABLE: VARIABLE_MOTION_PLACES.concat(["fills"]),
+  STICKY: VARIABLE_MOTION_PLACES.concat(["fills", "text"]),
+  SHAPE_WITH_TEXT: VARIABLE_MOTION_PLACES.concat(["fills", "strokes", "text"]),
+  CONNECTOR: VARIABLE_MOTION_PLACES.concat(["strokes", "text", "textBackground"]),
+  SLICE: VARIABLE_MOTION_PLACES,
+  CODE_BLOCK: VARIABLE_MOTION_PLACES,
+  WIDGET: VARIABLE_MOTION_PLACES,
+  EMBED: VARIABLE_MOTION_PLACES,
+  LINK_UNFURL: VARIABLE_MOTION_PLACES,
+  MEDIA: VARIABLE_MOTION_PLACES,
+  SLIDE_ROW: VARIABLE_MOTION_PLACES,
+  SLIDE_GRID: VARIABLE_MOTION_PLACES,
+  INTERACTIVE_SLIDE_ELEMENT: VARIABLE_MOTION_PLACES
+};
+const VARIABLE_STYLE_PLACES = {
+  PAINT: ["boundVariables", "paints"],
+  TEXT: ["boundVariables"],
+  EFFECT: ["boundVariables", "effects"],
+  GRID: ["boundVariables", "layoutGrids"],
+  CUSTOM_ANIMATION: ["animationEntries"]
+};
+// Parts of a layer that are not among its children.
+const VARIABLE_PART_PLACES = {
+  TEXT_SUBLAYER: ["fills", "textDecorationColor"],
+  LABEL_SUBLAYER: ["fills"],
+  TABLE_CELL: ["fills", "text"]
+};
+const VARIABLE_PARTS = { text: "TEXT_SUBLAYER", textBackground: "LABEL_SUBLAYER" };
+const VARIABLE_TEXT_RANGE_FIELDS = ["fills", "boundVariables", "textDecorationColor"];
+// Say again what another field says: named in the answer only when they are the only one to name a variable.
+const VARIABLE_REPEATED_FIELDS = ["backgrounds", "animations"];
+const VARIABLE_FIELD_LABELS = { textRangeFills: "fills", vectorNetwork: "fills" };
+// Properties of a layer that cannot keep a variable (the inferred ones are Figma's suggestions). explicitVariableModes
+// is read on its own. A property that is in none of these lists, so newer than them, is read too.
+const VARIABLE_FREE_FIELDS = (
+  "absoluteBoundingBox absoluteRenderBounds absoluteTransform annotations arcData attachedConnectors authorName " +
+  "authorVisible autoRename availableInferredVariables backgroundStyleId blendMode booleanOperation " +
+  "bottomLeftRadius bottomRightRadius canUpgradeToNativeBidiSupport characters children clipsContent code " +
+  "codeLanguage complexStrokeProperties componentPropertyReferences connectorEnd connectorEndStrokeCap " +
+  "connectorLineType connectorStart connectorStartStrokeCap constrainProportions constraints cornerRadius " +
+  "cornerSmoothing counterAxisAlignContent counterAxisAlignItems counterAxisSizingMode counterAxisSpacing " +
+  "dashPattern defaultVariant description descriptionMarkdown detachedInfo devStatus documentColorProfile " +
+  "documentationLinks effectStyleId embedData expanded explicitVariableModes exportSettings exposedInstances " +
+  "fillGeometry fillStyleId flowStartingPoints focusedNode focusedSlide fontName fontSize fontWeight " +
+  "gridAutoTracks gridChildHorizontalAlign gridChildVerticalAlign gridColumnAnchorIndex gridColumnCount " +
+  "gridColumnGap gridColumnSizes gridColumnSizingCSS gridColumnSpan gridItemsPositioning gridRowAnchorIndex " +
+  "gridRowCount gridRowGap gridRowSizes gridRowSizingCSS gridRowSpan gridStyleId guides handleMirroring " +
+  "hangingList hangingPunctuation hasMissingFont height horizontalPadding hyperlink id inferredAutoLayout " +
+  "inferredVariables innerRadius instances interactiveSlideElementType isAsset isExposedInstance isMask " +
+  "isPageDivider isSkippedSlide isWideWidth itemReverseZIndex itemSpacing key layoutAlign layoutGrow layoutMode " +
+  "layoutPositioning layoutSizingHorizontal layoutSizingVertical layoutWrap leadingTrim letterSpacing " +
+  "limitViolations lineHeight linkUnfurlData listSpacing locked mainComponent maskType masterComponent " +
+  "maxHeight maxLines maxWidth mediaData minHeight minWidth name numColumns numRows numberOfFixedChildren " +
+  "opacity openTypeFeatures overflowDirection overlayBackground overlayBackgroundInteraction " +
+  "overlayPositionType overrides paddingBottom paddingLeft paddingRight paddingTop paragraphIndent " +
+  "paragraphSpacing parent playbackSettings pointCount primaryAxisAlignItems primaryAxisSizingMode " +
+  "prototypeStartNode relativeTransform remote removed resolvedVariableModes rotation scaleFactor scene3d " +
+  "sectionContentsHidden selectedTextRange selection shapeType strokeAlign strokeBottomWeight strokeCap " +
+  "strokeGeometry strokeJoin strokeLeftWeight strokeMiterLimit strokeRightWeight strokeStyleId strokeTopWeight " +
+  "strokeWeight strokesIncludedInLayout stuckNodes stuckTo targetAspectRatio textAlignHorizontal " +
+  "textAlignVertical textAutoResize textCase textDecoration textDecorationOffset textDecorationSkipInk " +
+  "textDecorationStyle textDecorationThickness textPathStartData textStyleId textTruncation textWrapStyle " +
+  "timelines topLeftRadius topRightRadius transform3d transformModifiers transformOrigin type " +
+  "variableWidthStrokeProperties variantGroupProperties variantProperties vectorPaths verticalPadding visible " +
+  "widgetId widgetSyncedState width x y"
+).split(" ");
 
 function shortName(name) {
   const text = String(name);
@@ -9175,21 +9269,31 @@ function withinTime(promise, ms, what) {
   );
 }
 
-// Calls onRef(kind, id) for every variable or collection named anywhere inside a value read from Figma.
+// Calls onRef(id) for every variable or collection named anywhere inside a value read from Figma, by its place
+// ("variableId") or by how its id looks. Throws at a value it cannot look into: not understood is not unused.
 function eachVariableRef(value, onRef) {
-  if (value === null || typeof value !== "object") return;
+  const kind = typeof value;
+  if (value === null || kind === "undefined" || kind === "number" || kind === "boolean") return;
+  if (kind === "string") {
+    if (/^Variable(Collection)?I[Dd]:/.test(value)) onRef(value);
+    return;
+  }
+  if (kind !== "object") throw new Error(kind === "symbol" ? "mixed values" : "a " + kind + ", which this tool does not know");
   if (Array.isArray(value)) {
     value.forEach(function (item) { eachVariableRef(item, onRef); });
     return;
   }
-  if (isVariableAlias(value)) {
-    onRef("variable", value.id);
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && Object.getPrototypeOf(proto) !== null) throw new Error("an object that is not plain data, which this tool does not know");
+  if (value.type === "VARIABLE_ALIAS") {
+    if (typeof value.id !== "string") throw new Error("a variable without an id");
+    onRef(value.id);
     return;
   }
   Object.keys(value).forEach(function (key) {
     const inner = value[key];
-    if (key === "variableId" && typeof inner === "string") onRef("variable", inner);
-    else if (key === "variableCollectionId" && typeof inner === "string") onRef("collection", inner);
+    eachVariableRef(key, onRef);
+    if ((key === "variableId" || key === "variableCollectionId") && typeof inner === "string") onRef(inner);
     else eachVariableRef(inner, onRef);
   });
 }
@@ -9283,7 +9387,7 @@ function createUsageReport(targets) {
     totals: { layers: 0, pages: 0, styles: 0, variables: 0, collections: 0 },
     uses: [], usesOmitted: 0, usersOf: {},
     checked: { pages: 0, pagesInFile: figma.root.children.length, layers: 0, styles: 0, variables: 0 },
-    notChecked: [], notCheckedCount: 0
+    notChecked: [], notCheckedCount: 0, fieldsOfType: {}
   };
   let chars = 0;
   report.missed = function (what, error) {
@@ -9296,9 +9400,9 @@ function createUsageReport(targets) {
   report.user = function (total, about) {
     const uses = [];
     const seen = {};
-    const add = function (field, target, mode) {
+    const add = function (field, target, mode, onlyIfNew) {
       const id = field + " " + target.id;
-      if (seen[id]) return;
+      if (seen[id] || onlyIfNew && seen[target.id]) return;
       seen[id] = true;
       if (!seen[target.id]) report.usersOf[target.id] = (report.usersOf[target.id] || 0) + 1;
       seen[target.id] = true;
@@ -9308,16 +9412,16 @@ function createUsageReport(targets) {
       uses.push(use);
     };
     return {
-      value: function (field, value) {
-        eachVariableRef(value, function (kind, id) {
-          const target = kind === "variable" ? variableOf(id) : collectionOf(id);
-          if (target) add(field, target);
+      value: function (field, value, onlyIfNew) {
+        eachVariableRef(value, function (id) {
+          const target = variableOf(id) || collectionOf(id);
+          if (target) add(VARIABLE_FIELD_LABELS[field] || field, target, null, onlyIfNew);
         });
       },
       // One entry per bound field, under the field's own name.
       bound: function (bindings) {
         const self = this;
-        Object.keys(bindings || {}).forEach(function (key) { self.value(key === "textRangeFills" ? "fills" : key, bindings[key]); });
+        Object.keys(bindings || {}).forEach(function (key) { self.value(key, bindings[key]); });
       },
       modes: function (modes) {
         Object.keys(modes || {}).forEach(function (id) {
@@ -9343,46 +9447,82 @@ function createUsageReport(targets) {
   return report;
 }
 
+// The places of the table, and any property Figma has that no list here knows. Its names come from the prototype.
+function variableFieldsOf(object, type, places, cache) {
+  if (cache[type]) return cache[type];
+  const extra = [];
+  let proto = Object.getPrototypeOf(object);
+  while (proto && Object.getPrototypeOf(proto)) {
+    Object.getOwnPropertyNames(proto).forEach(function (name) {
+      const property = Object.getOwnPropertyDescriptor(proto, name);
+      if (!property.get && typeof property.value === "function") return;
+      if (places.indexOf(name) === -1 && VARIABLE_FREE_FIELDS.indexOf(name) === -1 && extra.indexOf(name) === -1) extra.push(name);
+    });
+    proto = Object.getPrototypeOf(proto);
+  }
+  cache[type] = { places: places, extra: extra };
+  return cache[type];
+}
+
+// read(field, work) runs work and reports the field as not checked if it throws.
+function readVariablePlaces(object, places, user, read) {
+  const hasRanges = typeof object.getStyledTextSegments === "function";
+  places.forEach(function (field) {
+    read(field, function () {
+      if (!(field in object)) return;
+      const value = object[field];
+      if (typeof value === "symbol" && (hasRanges && VARIABLE_TEXT_RANGE_FIELDS.indexOf(field) !== -1 ||
+        field === "fills" && places.indexOf("vectorNetwork") !== -1)) return;
+      if (field === "boundVariables") user.bound(value);
+      else if (!VARIABLE_PARTS[field]) user.value(field, value, VARIABLE_REPEATED_FIELDS.indexOf(field) !== -1);
+      else if (value) readVariablePlaces(value, VARIABLE_PART_PLACES[VARIABLE_PARTS[field]], user, read);
+    });
+  });
+  if (!hasRanges) return;
+  read("text ranges", function () {
+    object.getStyledTextSegments(VARIABLE_TEXT_RANGE_FIELDS).forEach(function (segment) {
+      user.value("fills", segment.fills);
+      user.value("textDecorationColor", segment.textDecorationColor);
+      user.bound(segment.boundVariables);
+    });
+  });
+}
+
 function readVariableUsesOfNode(node, page, report) {
-  const isPage = node.type === "PAGE";
+  const type = node.type;
+  const isPage = type === "PAGE";
+  const where = `${type} ${node.id} on page "${shortName(page.name)}"`;
   const user = report.user(isPage ? "pages" : "layers", function () {
     const about = { kind: isPage ? "page" : "layer", id: node.id, name: shortName(node.name) };
-    if (!isPage) Object.assign(about, { type: node.type, page: shortName(page.name) });
+    if (!isPage) Object.assign(about, { type: type, page: shortName(page.name) });
     return about;
   });
   const read = function (field, work) {
     try {
       work();
     } catch (error) {
-      if (isGone(node)) return;
-      report.missed(`${field} of ${node.type} ${node.id} on page "${shortName(page.name)}"`, error);
+      report.missed(`${field} of ${where}`, error);
     }
   };
-  let mixedFills = false;
-  VARIABLE_NODE_FIELDS.forEach(function (field) {
-    read(field, function () {
-      if (!(field in node)) return;
-      const value = node[field];
-      if (field === "fills" && typeof value === "symbol") mixedFills = true;
-      if (field === "boundVariables") user.bound(value);
-      else user.value(field, value);
-    });
-  });
-  read("explicitVariableModes", function () { user.modes(node.explicitVariableModes); });
-  if (node.type === "TEXT") {
-    read("text ranges", function () {
-      node.getStyledTextSegments(["fills", "boundVariables"]).forEach(function (segment) {
-        user.value("fills", segment.fills);
-        user.bound(segment.boundVariables);
-      });
-    });
-  } else if (mixedFills) {
-    read("vector regions", function () { user.value("fills", node.vectorNetwork.regions); });
-  }
+  const known = Object.prototype.hasOwnProperty.call(VARIABLE_PLACES, type);
+  if (!known) report.missed(where, "a type of layer this tool does not know");
+  const fields = variableFieldsOf(node, type, known ? VARIABLE_PLACES[type] : [], report.fieldsOfType);
   // EXTERNAL: a variant throws when its definitions are read; its set has them.
-  if (node.type === "COMPONENT_SET" || node.type === "COMPONENT" && !(node.parent && node.parent.type === "COMPONENT_SET")) {
-    read("componentPropertyDefinitions", function () { user.value("componentPropertyDefinitions", node.componentPropertyDefinitions); });
+  const isVariant = type === "COMPONENT" && node.parent && node.parent.type === "COMPONENT_SET";
+  readVariablePlaces(node, isVariant
+    ? fields.places.filter(function (field) { return field !== "componentPropertyDefinitions"; })
+    : fields.places, user, read);
+  read("explicitVariableModes", function () { user.modes(node.explicitVariableModes); });
+  if (type === "TABLE") {
+    read("cells", function () {
+      for (let row = 0; row < node.numRows; row++) {
+        for (let column = 0; column < node.numColumns; column++) {
+          readVariablePlaces(node.cellAt(row, column), VARIABLE_PART_PLACES.TABLE_CELL, user, read);
+        }
+      }
+    });
   }
+  fields.extra.forEach(function (field) { read(field, function () { user.value(field, node[field], true); }); });
   user.end();
 }
 
@@ -9393,12 +9533,17 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
 
   styles.forEach(function (style) {
     const user = report.user("styles", function () { return { kind: "style", id: style.id, name: shortName(style.name), type: style.type }; });
-    try {
-      user.bound(style.boundVariables);
-      VARIABLE_STYLE_FIELDS.forEach(function (field) { if (field in style) user.value(field, style[field]); });
+    const known = Object.prototype.hasOwnProperty.call(VARIABLE_STYLE_PLACES, style.type);
+    if (!known) report.missed(`style ${style.id}`, `${style.type}, a type of style this tool does not know`);
+    else {
+      readVariablePlaces(style, VARIABLE_STYLE_PLACES[style.type], user, function (field, work) {
+        try {
+          work();
+        } catch (error) {
+          report.missed(`${field} of style ${style.id}`, error);
+        }
+      });
       report.checked.styles++;
-    } catch (error) {
-      report.missed(`style ${style.id}`, error);
     }
     user.end();
   });
@@ -9438,6 +9583,7 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
   });
 
   let previousSkip = figma.skipInvisibleInstanceChildren;
+  let paused = false;
   figma.skipInvisibleInstanceChildren = false;
   try {
     const pages = figma.root.children.slice();
@@ -9461,6 +9607,7 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
           }
           if (pause) {
             figma.skipInvisibleInstanceChildren = previousSkip;
+            paused = true;
             try {
               await pause();
             } finally {
@@ -9470,14 +9617,18 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
           }
         }
         const node = stack.pop();
-        if (isGone(node)) continue;
-        readVariableUsesOfNode(node, page, report);
-        if (node !== page) report.checked.layers++;
         try {
-          const kids = "children" in node ? node.children || [] : [];
-          for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+          // WHY: only a pause lets somebody remove a layer. Without one, a layer that can't be read was not checked.
+          if (paused && node.removed === true) continue;
+          readVariableUsesOfNode(node, page, report);
+          if (node !== page) report.checked.layers++;
+          if ("children" in node) {
+            const kids = node.children;
+            if (!Array.isArray(kids)) throw new Error("its children can't be read");
+            for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+          }
         } catch (error) {
-          if (!isGone(node)) report.missed(node === page ? label : `the layers inside ${node.id}, ${label}`, error);
+          report.missed(node === page ? label : `a layer and what is inside it, ${label}`, error);
           if (node === page) opened = false;
         }
       }
@@ -9505,18 +9656,30 @@ async function loadPagesForVariables(deadline) {
   return unloaded;
 }
 
-async function localStylesForVariables(unread, deadline) {
-  const styles = [];
+// Styles, variables and collections as they are at one moment. Read one after the other, a style made in between would
+// be missed. EXTERNAL: Figma answers all of these in the same turn; if a timer gets to run before, it did not.
+async function readFinalState(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
-  for (const getter of getters) {
-    try {
-      (await withinTime(figma[getter](), deadline - Date.now(), "reading")).forEach(function (style) { styles.push(style); });
-    } catch (error) {
-      unread.push([getter.slice("getLocal".length, -"Async".length), error]);
-    }
+  let state = null;
+  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
+    state = { styles: [], unread: [], local: null };
+    let waited = false;
+    const timer = setTimeout(function () { waited = true; }, 0);
+    const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
+      return figma[getter]().then(null, function (error) { return { error: error }; });
+    }))), deadline - Date.now(), "reading the styles of the file");
+    clearTimeout(timer);
+    state.local = read[0];
+    getters.forEach(function (getter, k) {
+      const styles = read[k + 1];
+      if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
+      else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
+    });
+    if (!waited) return state;
   }
-  return styles;
+  state.unread.push(["styles and variables", "Figma did not give them all at the same moment, so one could have changed in between"]);
+  return state;
 }
 
 async function publishStatusOf(collection, deadline) {
@@ -9575,7 +9738,25 @@ function deletedOf(targets, local) {
   return { collections: split(targets.collections), variables: split(targets.variables) };
 }
 
+// The connection the commands come in and the answers go out by. The UI says when it is lost.
+let connectionLosses = 0;
+
+const DELETE_VARIABLES_CODE = /^(WRONG_FILE|NOT_MATCHED|NOT_CHECKED|IN_USE|CALLER_GONE|NOT_DELETED|PARTLY_DELETED|NOT_CONFIRMED|Missing |Invalid )/;
+
+// INVARIANT: every error starts with one of the codes above. The MCP tool takes any other for one of the connection,
+// and says that it does not know if the delete happened.
 async function deleteVariables(params) {
+  const progress = { deleting: false };
+  try {
+    return await runDeleteVariables(params, progress);
+  } catch (error) {
+    const text = errorText(error);
+    if (DELETE_VARIABLES_CODE.test(text)) throw error;
+    throw new Error((progress.deleting ? "NOT_CONFIRMED: something may have been deleted. " : "NOT_CHECKED: nothing was deleted. ") + text);
+  }
+}
+
+async function runDeleteVariables(params, progress) {
   assertVariablesApi();
   const p = params || {};
   if (!p.fileKey) throw new Error("Missing fileKey parameter: say in which file to delete");
@@ -9589,6 +9770,8 @@ async function deleteVariables(params) {
   const seconds = Math.min(Math.max(Number(p.timeLimitSeconds) || DELETE_VARIABLES_DEFAULT_SECONDS, 1), DELETE_VARIABLES_MAX_SECONDS);
   const startedAt = Date.now();
   const deadline = startedAt + seconds * 1000;
+  const lossesAtStart = connectionLosses;
+  const pause = function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); };
 
   // Before loading any page: a wrong id or name should fail at once.
   const initial = await readLocalVariables(deadline - Date.now());
@@ -9600,17 +9783,18 @@ async function deleteVariables(params) {
     if (owners.indexOf(collection.id) !== -1) statuses[collection.id] = await publishStatusOf(collection, deadline);
   }
   const unloaded = await loadPagesForVariables(deadline);
-  const unread = [];
-  const styles = await localStylesForVariables(unread, deadline);
-  const local = await readLocalVariables(deadline - Date.now());
+  await pause(); // lets a lost connection be heard of
+  const state = await readFinalState(deadline);
+  if (!dryRun && connectionLosses !== lossesAtStart) {
+    throw new Error("CALLER_GONE: nothing was deleted. The plugin lost its connection during the check, so nobody would get the answer");
+  }
+  const local = state.local;
   const targets = await matchTargets(wanted, local, deadline);
 
   // INVARIANT: when deleting, there is no real wait from here to the last remove(): nobody can bind a variable in between.
   const report = createUsageReport(targets);
-  unread.forEach(function (one) { report.missed(one[0], one[1]); });
-  await readVariableUses(report, targets, local, styles, unloaded, deadline, dryRun
-    ? function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
-    : null);
+  state.unread.forEach(function (one) { report.missed(one[0], one[1]); });
+  await readVariableUses(report, targets, local, state.styles, unloaded, deadline, dryRun ? pause : null);
 
   const total = Object.keys(report.totals).reduce(function (sum, kind) { return sum + report.totals[kind]; }, 0);
   const complete = report.notCheckedCount === 0;
@@ -9650,6 +9834,7 @@ async function deleteVariables(params) {
   };
   const removed = [];
   let failure = null;
+  progress.deleting = true;
   for (const target of targets.collections.concat(targets.listed)) {
     const row = plain.collections.concat(plain.variables).filter(function (one) { return one.id === target.id; })[0];
     try {
