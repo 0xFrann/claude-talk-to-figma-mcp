@@ -1259,6 +1259,180 @@ async function findNodes(params) {
   }
 }
 
+const OUTLINE_COLUMNS = ["id", "name", "type", "parent", "x", "y", "width", "height", "children", "hidden"];
+// EXTERNAL: Claude Code moves an MCP answer above 50,000 characters to a file and the agent only sees a reference.
+// The rows get 47,000, so the whole answer stays under 48,000.
+const OUTLINE_CHAR_BUDGET = 47000;
+const OUTLINE_NAME_MAX = 500;
+// WHY: the relay runs one command at a time per file, so a cold read of many pages must not hold the queue.
+const OUTLINE_TIME_BUDGET_MS = 10000;
+const OUTLINE_STALE = "CURSOR_STALE: the file changed while it was being read, or the filters are not the ones of the previous answer. Call get_outline again without cursor";
+
+function outlineHash(seen, id) {
+  let h = seen;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+  return (h * 31 + 7) | 0;
+}
+
+function parseOutlineCursor(cursor) {
+  let parsed = null;
+  try { parsed = JSON.parse(cursor); } catch (e) { /* reported below */ }
+  if (!parsed || typeof parsed.page !== "string" || typeof parsed.node !== "string" || typeof parsed.seen !== "number") {
+    throw new Error("Invalid cursor: pass nextCursor of the previous get_outline as it came");
+  }
+  return parsed;
+}
+
+function outlineChildCount(node) {
+  // EXTERNAL: Figma throws when reading the children of a page that is not loaded; null means unknown, not empty.
+  try { return "children" in node && node.children ? node.children.length : 0; } catch (e) { return null; }
+}
+
+function outlineRow(node, parentId) {
+  const box = [node.x, node.y, node.width, node.height].map(function (v) {
+    const rounded = round2(v);
+    return rounded === undefined ? null : rounded;
+  });
+  const name = String(node.name);
+  const shown = name.length > OUTLINE_NAME_MAX ? name.slice(0, OUTLINE_NAME_MAX) + "…" : name;
+  const row = [node.id, shown, node.type, parentId].concat(box, [outlineChildCount(node)]);
+  if (node.visible === false) row.push(true);
+  return row;
+}
+
+function outlineCollect(container, recurse, into) {
+  const kids = container.children;
+  for (let i = 0; i < kids.length; i++) {
+    into.push([kids[i], container.id]);
+    if (recurse && kids[i].type === "SECTION") outlineCollect(kids[i], recurse, into);
+  }
+  return into;
+}
+
+async function outlineScope(pageId, parentId) {
+  let pages = figma.root.children;
+  if (pageId) {
+    pages = pages.filter(function (page) { return page.id === pageId; });
+    if (!pages.length) throw new Error(`Page not found with ID: ${pageId}`);
+  }
+  if (!parentId || parentId === "0:0") return { pages: pages, parent: null };
+  const parent = await getNodeByIdSafe(parentId);
+  if (!parent) throw new Error(`Node not found with ID: ${parentId}`);
+  if (parent.type !== "PAGE" && parent.type !== "SECTION") {
+    throw new Error(`parentId ${parentId} is a ${parent.type}: the outline only opens pages and sections. Use get_node_children to list what is inside it`);
+  }
+  let page = parent;
+  while (page && page.type !== "PAGE") page = page.parent;
+  if (!page) throw new Error(`Node ${parentId} is not on a page`);
+  if (pageId && page.id !== pageId) throw new Error(`parentId ${parentId} is on page ${page.id}, not on ${pageId}`);
+  return { pages: [page], parent: parent };
+}
+
+// Pages, sections and what sits directly inside them, read from Figma on every call. Nothing is kept between calls.
+async function getOutline(params) {
+  const p = params || {};
+  const startedAt = Date.now();
+  const types = p.types && p.types.length ? [].concat(p.types).map(function (t) { return String(t).toUpperCase(); }) : null;
+  const needle = p.nameContains ? String(p.nameContains).toLowerCase() : null;
+  const limit = Math.max(Math.floor(Number(p.limit)) || 0, 0) || Infinity;
+  const cursor = p.cursor ? parseOutlineCursor(p.cursor) : null;
+  const scope = await outlineScope(p.pageId, p.parentId);
+  const pages = scope.pages;
+  const pagesOnly = !scope.parent && (p.parentId === "0:0" || (types !== null && types.every(function (t) { return t === "PAGE"; })));
+
+  const matches = function (node) {
+    return (!types || types.indexOf(node.type) !== -1) && (!needle || String(node.name).toLowerCase().indexOf(needle) !== -1);
+  };
+  const entriesOf = function (page) {
+    const entries = scope.parent ? [] : [[page, "0:0"]];
+    return pagesOnly ? entries : outlineCollect(scope.parent || page, !scope.parent, entries);
+  };
+  // INVARIANT: `seen` sums up every node walked so far and whether it matched, also on pages of earlier answers.
+  // If a node moves into or out of what was already read, the sum changes and the read fails instead of losing it.
+  const mark = function (sum, node) { return outlineHash(sum, node.id + (matches(node) ? "+" : "-")); };
+
+  let first = 0;
+  if (cursor) {
+    first = pages.findIndex(function (page) { return page.id === cursor.page; });
+    if (first === -1) throw new Error(OUTLINE_STALE);
+  }
+  const rows = [];
+  const typesFound = {};
+  let seen = 0;
+  let chars = 0;
+  let walked = 0;
+  let rowsLeft = 0;
+  let next = null;
+  let resume = cursor;
+  for (let i = 0; i < pages.length && !next; i++) {
+    const page = pages[i];
+    if (i > first && (rows.length >= limit || Date.now() - startedAt >= OUTLINE_TIME_BUDGET_MS)) {
+      next = { page: page.id, node: page.id, seen: seen };
+      break;
+    }
+    if (!pagesOnly) await loadIfPage(page);
+    entriesOf(page).forEach(function (entry) {
+      const node = entry[0];
+      if (resume && node.id === resume.node) {
+        if (seen !== resume.seen) throw new Error(OUTLINE_STALE);
+        resume = null;
+      }
+      const before = seen;
+      seen = mark(seen, node);
+      typesFound[node.type] = true;
+      if (resume || !matches(node)) return;
+      if (next) {
+        rowsLeft++;
+        return;
+      }
+      const row = outlineRow(node, entry[1]);
+      const size = JSON.stringify(row).length + 1;
+      if (rows.length && (rows.length >= limit || chars + size > OUTLINE_CHAR_BUDGET)) {
+        next = { page: page.id, node: node.id, seen: before };
+        rowsLeft = 1;
+        return;
+      }
+      chars += size;
+      rows.push(row);
+    });
+    if (resume && i === first) throw new Error(OUTLINE_STALE);
+    walked++;
+  }
+
+  // WHY: pages load one after the other, and a node can change page meanwhile. This second walk has no await,
+  // so it sees all of them at one moment.
+  if (walked > 1 && !pagesOnly) {
+    let sum = 0;
+    let reached = false;
+    pages.slice(0, walked).forEach(function (page) {
+      entriesOf(page).forEach(function (entry) {
+        if (next && entry[0].id === next.node) reached = true;
+        if (!reached) sum = mark(sum, entry[0]);
+      });
+    });
+    if (sum !== (next ? next.seen : seen)) throw new Error(OUTLINE_STALE);
+  }
+
+  const result = {
+    scannedAt: new Date(startedAt).toISOString(),
+    scanMs: Date.now() - startedAt,
+    complete: !next,
+    columns: OUTLINE_COLUMNS,
+    rows: rows,
+    nextCursor: next ? JSON.stringify(next) : null
+  };
+  if (types && !rows.length) result.typesFound = Object.keys(typesFound).sort();
+  if (next) {
+    result.missing = {
+      rowsInPage: rowsLeft,
+      page: next.page,
+      pagesNotRead: pages.length - walked,
+      how: "Call get_outline again with the same filters and cursor = nextCursor until it is null, or ask for less with pageId, parentId, types or nameContains"
+    };
+  }
+  return result;
+}
+
 const DESIGN_DEFAULT_DEPTH = 8;
 const DESIGN_NODE_BUDGET = 500;
 const DESIGN_BYTE_BUDGET = 48 * 1024;
@@ -2167,6 +2341,8 @@ async function runCommand(command, params) {
       return await findNodes(params);
     case "get_node_children":
       return await getNodeChildren(params);
+    case "get_outline":
+      return await getOutline(params);
     case "create_rectangle":
       return await createRectangle(params);
     case "create_frame":
