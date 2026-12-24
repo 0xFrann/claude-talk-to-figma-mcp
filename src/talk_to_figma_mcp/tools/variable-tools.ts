@@ -64,6 +64,8 @@ interface DeleteVariablesResult {
   boundMeanwhileTotal?: number;
   boundMeanwhileOmitted?: number;
   changedNotRead?: number;
+  lastMomentNotChecked?: string;
+  figmaHidden?: string;
   deleteStopsFigma?: { seconds: number; note: string };
   deleted?: { collections: number; variables: number };
 }
@@ -283,6 +285,8 @@ export function registerVariableTools(server: McpServer): void {
               : "") +
             (result.changedNotRead ? ` ${result.changedNotRead} layer(s) that changed just before the delete could not be read, so they may have lost a variable too.` : "");
         }
+        if (result.lastMomentNotChecked) summary += ` ${result.lastMomentNotChecked}.`;
+        else if (result.figmaHidden) summary += ` ${result.figmaHidden}.`;
         summary += cutLists(result);
         return { content: [{ type: "text" as const, text: `${summary}\n${JSON.stringify(result)}` }] };
       } catch (error) {

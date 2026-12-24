@@ -65,6 +65,12 @@ function file(options: Parameters<typeof createHarness>[0] = {}, fileKey = FILE)
   const run = (params: any = {}) => h.run("delete_variables", { fileKey, collections: [{ id: "C:1", name: "Old" }], ...params }) as Promise<any>;
   const listeners = new Set<(event: any) => void>();
   h.figma.on = (type: string, work: any) => { if (type === "documentchange") listeners.add(work); };
+  // Figma tells of its own mark in the file as of any other change, some time after.
+  h.figma.root.id = "0:0";
+  h.figma.root.setPluginData = (_key: string, value: string) => {
+    if (value) setTimeout(() => listeners.forEach((work) => work({ documentChanges: [{ type: "PROPERTY_CHANGE", id: "0:0", node: h.figma.root }] })), 1);
+  };
+  h.figma.clientStorage.getAsync = () => new Promise((resolve) => setImmediate(resolve));
   h.figma.off = (_type: string, work: any) => { listeners.delete(work); };
   /** What Figma says about 0.1 s after a change. */
   const told = (...nodes: MockNode[]) => listeners.forEach((work) => work({ documentChanges: nodes.map((n) => ({ type: "PROPERTY_CHANGE", id: n.id, node: n })) }));
@@ -656,12 +662,111 @@ describe("plugin: delete_variables across calls", () => {
 
   it("says in the dry run that the delete stops Figma, and for how long without the pauses", async () => {
     const c = clock();
-    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (!ms) c.now += 500; return hurry(work, ms); }) as typeof setTimeout });
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (!ms) c.now += 50; return hurry(work, ms); }) as typeof setTimeout });
     for (let i = 0; i < 40; i++) Object.defineProperty(f.node(f.pageA, `5:${i}`, "FRAME"), "manualKeyframeTracks", { get() { c.now += 100; return {}; } });
     const r = await f.run();
-    expect(r.timesMs.lastCheck).toBeGreaterThan(20000);
+    expect(r.timesMs.lastCheck).toBeGreaterThan(5500);
     expect(r.deleteStopsFigma).toEqual({ seconds: 4, note: expect.stringMatching(/The real delete stops Figma.*for about 4 s.*estimate/) });
     expect(await f.run({ dryRun: false })).not.toHaveProperty("deleteStopsFigma");
+  });
+});
+
+describe("plugin: delete_variables with Figma's tab hidden behind another", () => {
+  type File = ReturnType<typeof file>;
+  const paint: any = { type: "SOLID", boundVariables: { color: alias("V:1") } };
+  /** Timers and events only come when the test says (minute()); each answer of Figma's storage takes 10 ms. */
+  const hidden = () => {
+    const c = clock();
+    const timers: (() => void)[] = [];
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void) => { timers.push(work); return timers.length; }) as unknown as typeof setTimeout });
+    const marks: string[] = [];
+    let waiting: MockNode[] = [];
+    let marked = false;
+    let removed = false;
+    const remove = f.old.remove;
+    f.old.remove = () => { removed = true; remove(); };
+    f.figma.root.setPluginData = (_key: string, value: string) => { marks.push(value); if (value) marked = true; };
+    let nextMinute = 0;
+    const minute = () => {
+      timers.splice(0).forEach((work) => work());
+      const changes: any[] = waiting.map((n) => ({ type: "PROPERTY_CHANGE", id: n.id, node: n }));
+      if (marked) changes.push({ type: "PROPERTY_CHANGE", id: "0:0", node: f.figma.root });
+      waiting = [];
+      marked = false;
+      if (changes.length) f.listeners.forEach((work) => work({ documentChanges: changes }));
+    };
+    f.figma.clientStorage.getAsync = () => new Promise((resolve) => setImmediate(() => {
+      c.now += 10;
+      if (nextMinute && c.now >= nextMinute) { nextMinute += 60000; minute(); }
+      resolve(undefined);
+    }));
+    return { ...f, c, marks, change: (n: MockNode) => { waiting.push(n); }, everyMinuteFrom: (ms: number) => { nextMinute = c.now + ms; }, wasRemoved: () => removed };
+  };
+  const slow = (f: File & { c: { now: number } }, field: string, count: number, ms: number) => {
+    for (let i = 0; i < count; i++) Object.defineProperty(f.node(f.pageA, `5:${i}`, "FRAME"), field, { get() { f.c.now += ms; return field === "fills" ? [] : {}; } });
+  };
+
+  it("does not wait for timers: a dry run finishes, writes nothing and says what it may miss", async () => {
+    const f = hidden();
+    slow(f, "fills", 100, 40);
+    const r = await f.run();
+    expect(r).toMatchObject({ canDelete: true, checked: { pages: 2, layers: 100 }, figmaHidden: expect.stringMatching(/up to a minute late.*may be missing here/) });
+    expect(r.scanMs).toBeLessThan(10000);
+    expect(f.marks).toEqual([]);
+  });
+
+  it("keeps to its time without timers, also when a page never loads", async () => {
+    const f = hidden();
+    slow(f, "fills", 100, 1000);
+    expect((await f.run({ timeLimitSeconds: 20 })).scanMs).toBeLessThan(21100);
+    f.pageB.loadAsync = () => new Promise(() => {});
+    const r = await f.run({ timeLimitSeconds: 20 });
+    expect(r).toMatchObject({ unfinished: true, canDelete: false });
+    expect(r.scanMs).toBeLessThan(21100);
+  });
+
+  it("does not delete before Figma has told of every change, however late", async () => {
+    const f = hidden();
+    const layer = f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    expect(await f.run()).toMatchObject({ canDelete: true });
+    layer.fills = [paint];
+    f.change(layer);
+    f.everyMinuteFrom(50000);
+    await expect(f.run({ dryRun: false })).rejects.toThrow(/^IN_USE: 1 layers/);
+    expect(f.wasRemoved()).toBe(false);
+    expect(f.marks.filter(Boolean)).toHaveLength(1);
+    expect(f.marks[f.marks.length - 1]).toBe("");
+  });
+
+  it("refuses, with nothing deleted, if Figma does not tell in time, and deletes in the next call", async () => {
+    const f = hidden();
+    f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED: the check is not finished.*Figma has not told yet what changed since.*Nothing was deleted/);
+    expect(f.wasRemoved()).toBe(false);
+    expect(f.marks[f.marks.length - 1]).toBe("");
+    f.everyMinuteFrom(30000);
+    const r = await f.run({ dryRun: false });
+    expect(r).toMatchObject({ deleted: { collections: 1, variables: 2 }, lastMomentNotChecked: expect.stringMatching(/has not told yet/) });
+  });
+
+  it("does not start a last check that will not fit, and it fits in the next call", async () => {
+    const f = hidden();
+    slow(f, "manualKeyframeTracks", 30, 1000);
+    expect(await f.run()).toMatchObject({ canDelete: true, deleteStopsFigma: { seconds: 30 } });
+    f.everyMinuteFrom(50000);
+    const start = f.c.now;
+    await expect(f.run({ dryRun: false })).rejects.toThrow(/^NOT_CHECKED: the check is not finished.*no time left in this call for the last check \(about 30 s\)/);
+    expect(f.c.now - start).toBeLessThan(31000);
+    expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
+    expect(f.c.now - start).toBeLessThan(90000);
+  });
+
+  it("refuses when styles and variables never arrive together", async () => {
+    const f = hidden();
+    f.everyMinuteFrom(1000);
+    f.figma.getLocalTextStylesAsync = async () => { for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve)); return []; };
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED.*at the same moment/);
+    expect(f.wasRemoved()).toBe(false);
   });
 });
 
@@ -690,8 +795,8 @@ describe("MCP: delete_variables", () => {
     const target = { collections: [{}], variableCount: 2 };
     send.mockResolvedValueOnce({ dryRun: true, target, inUse: false, unfinished: true, checked: { pages: 3, pagesInFile: 81 } });
     expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }] })).content[0].text).toMatch(/^NOT FINISHED, nothing was deleted: 3 of 81 pages read\. Call again with the same parameters/);
-    send.mockResolvedValueOnce({ dryRun: false, target, inUse: false, deleted: { collections: 1, variables: 2 }, boundMeanwhile: [{ id: "1:1" }], boundMeanwhileTotal: 30, boundMeanwhileOmitted: 29, changedNotRead: 2 });
-    expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }], dryRun: false })).content[0].text).toMatch(/WARNING: 30 layer\(s\) were bound to them just before the delete.*2 layer\(s\) that changed.*could not be read.*The list of boundMeanwhile is cut: it has 1 of 30\./);
+    send.mockResolvedValueOnce({ dryRun: false, target, inUse: false, deleted: { collections: 1, variables: 2 }, boundMeanwhile: [{ id: "1:1" }], boundMeanwhileTotal: 30, boundMeanwhileOmitted: 29, changedNotRead: 2, lastMomentNotChecked: "Figma has not told yet" });
+    expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }], dryRun: false })).content[0].text).toMatch(/WARNING: 30 layer\(s\) were bound to them just before the delete.*2 layer\(s\) that changed.*could not be read.*Figma has not told yet\..*The list of boundMeanwhile is cut: it has 1 of 30\./);
   });
 
   it("says in words that the delete stops Figma, and which lists are cut", async () => {
