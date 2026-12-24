@@ -542,13 +542,32 @@ describe("plugin: delete_variables across calls", () => {
       return seen;
     };
 
-    it("are read once for all the copies in instances, from Figma's JSON", async () => {
+    it.each([["plain", [] as any], ["mixed", Symbol("mixed")]])("with %s fills are read once from Figma's JSON, and never point by point", async (_what, fills) => {
       const f = file();
-      const main = vector(f, f.pageA, "5:5", { 1: null, 2: { fills: [{ type: "SOLID" }] } });
-      const copies = [1, 2, 3].map((i) => vector(f, f.node(f.pageB, `1:${i}`, "INSTANCE"), `I1:${i};5:5`, undefined));
+      const table = { 1: null, 2: { fills: [{ type: "SOLID" }] }, 3: { fills: [{ type: "SOLID" }] } };
+      const all = [vector(f, f.pageA, "5:5", table, { fills })].concat(
+        [1, 2, 3].map((i) => vector(f, f.node(f.pageB, `1:${i}`, "INSTANCE"), `I1:${i};5:5`, table, { fills })));
+      const reads = () => all.map((v) => [v.exports, v.networks]);
+      const once = [[1, 0], [1, 0], [1, 0], [1, 0]];
       expect(await f.run()).toMatchObject({ canDelete: true });
-      expect([main, ...copies].map((v) => v.exports)).toEqual([1, 0, 0, 0]);
-      expect([main, ...copies].every((v) => v.networks === 0)).toBe(true);
+      expect(reads()).toEqual(once);
+      expect(await f.run()).toMatchObject({ canDelete: true });
+      expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
+      expect(reads()).toEqual(once);
+    });
+
+    it.each([["plain", [] as any], ["mixed", Symbol("mixed")]])("are read in a copy too, when only it uses the variable, with %s fills", async (_what, fills) => {
+      const f = file();
+      vector(f, f.pageA, "5:5", { 1: { fills: [{ type: "SOLID" }] } }, { fills });
+      vector(f, f.node(f.pageB, "1:1", "INSTANCE"), "I1:1;5:5", { 1: { fills: [paint] } }, { fills });
+      await expect(f.run({ dryRun: false })).rejects.toThrow(/^IN_USE: 1 layers/);
+    });
+
+    it("do not hide a fill of the layer that the mixed regions cover", async () => {
+      const f = file();
+      const seen = vector(f, f.pageA, "1:1", { 1: { fills: [{ type: "SOLID" }] } }, { fills: Symbol("mixed"), boundVariables: { fills: [alias("V:1")] } });
+      expect(await f.run()).toMatchObject({ users: { layers: 1 }, uses: [{ uses: [{ field: "fills", variable: "old/color" }] }] });
+      expect(seen.networks).toBe(0);
     });
 
     it("are found in every copy when a region uses the variable", async () => {
@@ -590,8 +609,59 @@ describe("plugin: delete_variables across calls", () => {
     const remove = f.old.remove;
     f.old.remove = () => { remove(); layer.fills = [paint]; f.told(layer); };
     expect(await f.run({ dryRun: false })).toMatchObject({
-      deleted: { collections: 1 }, boundMeanwhile: [{ id: "1:1", type: "FRAME", uses: [{ field: "fills", name: "old/color" }] }],
+      deleted: { collections: 1 }, boundMeanwhile: [{ id: "1:1", type: "FRAME", uses: [{ field: "fills", name: "old/color" }] }], boundMeanwhileTotal: 1,
     });
+  });
+
+  it("does not accuse a style, a layer that uses something else, nor one that was already in use", async () => {
+    const f = file();
+    const width = { boundVariables: { width: alias("V:2") } };
+    for (let i = 0; i < 1000; i++) f.node(f.pageA, `5:${i}`, "FRAME", { name: `Used ${i}`, ...width });
+    const other = f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    const remove = f.old.remove;
+    let change = () => {};
+    f.old.remove = () => {
+      remove();
+      other.fills = [{ type: "SOLID", boundVariables: { color: alias("V:3") } }];
+      change();
+      f.listeners.forEach((work) => work({ documentChanges: [{ type: "STYLE_PROPERTY_CHANGE", id: "S:1", style: { id: "S:1", type: "PAINT" } }] }));
+      f.told(...f.pageA.children);
+    };
+    const r = await f.run({ dryRun: false, allowInUse: true });
+    expect(r.usesOmitted).toBeGreaterThan(20);
+    expect(r).not.toHaveProperty("boundMeanwhile");
+    expect(r).not.toHaveProperty("changedNotRead");
+
+    const g = file();
+    const used = g.node(g.pageA, "1:1", "FRAME", width);
+    const removeToo = g.old.remove;
+    g.old.remove = () => { removeToo(); used.fills = [paint]; g.told(used); };
+    expect((await g.run({ dryRun: false, allowInUse: true })).boundMeanwhile).toEqual([{ id: "1:1", name: used.name, type: "FRAME", uses: [{ field: "fills", name: "old/color" }] }]);
+  });
+
+  it("gives the total when it does not list every layer bound meanwhile, and counts apart the ones it can't read", async () => {
+    const f = file();
+    for (let i = 0; i < 31; i++) f.node(f.pageA, `5:${i}`, "FRAME", { fills: [] });
+    const remove = f.old.remove;
+    f.old.remove = () => {
+      remove();
+      f.pageA.children.slice(0, 30).forEach((layer) => { layer.fills = [paint]; });
+      Object.defineProperty(f.pageA.children[30], "fills", { get() { throw new Error("no"); } });
+      f.told(...f.pageA.children);
+    };
+    const r = await f.run({ dryRun: false });
+    expect(r).toMatchObject({ boundMeanwhileTotal: 30, boundMeanwhileOmitted: 10, changedNotRead: 1 });
+    expect(r.boundMeanwhile).toHaveLength(20);
+  });
+
+  it("says in the dry run that the delete stops Figma, and for how long without the pauses", async () => {
+    const c = clock();
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (!ms) c.now += 500; return hurry(work, ms); }) as typeof setTimeout });
+    for (let i = 0; i < 40; i++) Object.defineProperty(f.node(f.pageA, `5:${i}`, "FRAME"), "manualKeyframeTracks", { get() { c.now += 100; return {}; } });
+    const r = await f.run();
+    expect(r.timesMs.lastCheck).toBeGreaterThan(20000);
+    expect(r.deleteStopsFigma).toEqual({ seconds: 4, note: expect.stringMatching(/The real delete stops Figma.*for about 4 s.*estimate/) });
+    expect(await f.run({ dryRun: false })).not.toHaveProperty("deleteStopsFigma");
   });
 });
 
@@ -620,8 +690,22 @@ describe("MCP: delete_variables", () => {
     const target = { collections: [{}], variableCount: 2 };
     send.mockResolvedValueOnce({ dryRun: true, target, inUse: false, unfinished: true, checked: { pages: 3, pagesInFile: 81 } });
     expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }] })).content[0].text).toMatch(/^NOT FINISHED, nothing was deleted: 3 of 81 pages read\. Call again with the same parameters/);
-    send.mockResolvedValueOnce({ dryRun: false, target, inUse: false, deleted: { collections: 1, variables: 2 }, boundMeanwhile: [{ id: "1:1" }] });
-    expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }], dryRun: false })).content[0].text).toMatch(/WARNING: somebody bound them just before the delete/);
+    send.mockResolvedValueOnce({ dryRun: false, target, inUse: false, deleted: { collections: 1, variables: 2 }, boundMeanwhile: [{ id: "1:1" }], boundMeanwhileTotal: 30, boundMeanwhileOmitted: 29, changedNotRead: 2 });
+    expect((await call({ file: FILE, collections: [{ id: "C:1", name: "Old" }], dryRun: false })).content[0].text).toMatch(/WARNING: 30 layer\(s\) were bound to them just before the delete.*2 layer\(s\) that changed.*could not be read.*The list of boundMeanwhile is cut: it has 1 of 30\./);
+  });
+
+  it("says in words that the delete stops Figma, and which lists are cut", async () => {
+    const { send, call } = tool();
+    send.mockResolvedValueOnce({
+      dryRun: true, target: { collections: [{}], variableCount: 900, variables: [1, 2], variablesOmitted: 898 }, inUse: false, canDelete: true,
+      deleteStopsFigma: { seconds: 6, note: "The real delete stops Figma for about 6 s" },
+    });
+    const args = { file: FILE, collections: [{ id: "C:1", name: "Old" }] };
+    expect((await call(args)).content[0].text).toMatch(/Repeat with dryRun: false to delete\. The real delete stops Figma for about 6 s: tell whoever.*The list of variables is cut: it has 2 of 900\./);
+    send.mockResolvedValueOnce({
+      dryRun: true, target: { collections: [{}], variableCount: 1 }, inUse: true, canDelete: false, refusedBecause: "NOT_CHECKED", uses: [1], usesOmitted: 9, notChecked: [1], notCheckedCount: 3,
+    });
+    expect((await call(args)).content[0].text).toMatch(/The list of uses is cut: it has 1 of 10\. The list of notChecked is cut: it has 1 of 3\./);
   });
 
   it("says that a dry run deleted nothing, and why it would be refused", async () => {

@@ -9424,7 +9424,7 @@ function createUsageReport(targets) {
   const report = {
     find: targetFinder(targets),
     totals: { layers: 0, pages: 0, styles: 0, variables: 0, collections: 0 },
-    uses: [], usesOmitted: 0, usersOf: {},
+    uses: [], usesOmitted: 0, usersOf: {}, fieldsOfUser: {}, // fieldsOfUser: also the uses that do not fit in the list
     checked: { pages: 0, pagesInFile: figma.root.children.length, layers: 0, styles: 0, variables: 0 },
     notChecked: [], notCheckedCount: 0
   };
@@ -9474,6 +9474,7 @@ function createUsageReport(targets) {
         if (!uses.length) return;
         report.totals[total]++;
         const row = Object.assign({}, about(), { uses: uses });
+        report.fieldsOfUser[row.id] = seen;
         const size = JSON.stringify(row).length + 1;
         if (report.uses.length && chars + size > DELETE_VARIABLES_USES_BUDGET) report.usesOmitted++;
         else {
@@ -9516,10 +9517,11 @@ function variableFieldsOf(object, type) {
   return fields;
 }
 
-// read(field, work) runs work and reports the field as not checked if it throws.
-function readVariablePlaces(object, places, user, read) {
+// read(field, work) runs work and reports the field as not checked if it throws. The caller reads apart (skip).
+function readVariablePlaces(object, places, user, read, skip) {
   const hasRanges = typeof object.getStyledTextSegments === "function";
   places.forEach(function (field) {
+    if (field === skip) return;
     read(field, function () {
       if (!(field in object)) return;
       const value = object[field];
@@ -9549,8 +9551,8 @@ function readKeptPlaces(node, type, fields, user, read, withOutline) {
   // EXTERNAL: a variant throws when its definitions are read; its set has them.
   const variant = isVariant(node, type);
   readVariablePlaces(node, fields.kept.filter(function (field) {
-    return !(variant && field === "componentPropertyDefinitions") && (withOutline || field !== "vectorNetwork");
-  }), user, read);
+    return !(variant && field === "componentPropertyDefinitions");
+  }), user, read, withOutline ? null : "vectorNetwork");
   if (type === "TABLE") {
     read("cells", function () {
       for (let row = 0; row < node.numRows; row++) {
@@ -9583,12 +9585,12 @@ function layerOfId(id) {
 function variableCheckFor(key) {
   if (variableCheck && (variableCheck.key !== key || Date.now() - variableCheck.usedAt > DELETE_VARIABLES_KEEP_MS)) dropVariableCheck();
   if (!variableCheck) {
-    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), plainOutlines: new Set(), changes: 0, changed: new Map() };
+    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map() };
     check.onChange = function (event) {
       if (Date.now() - check.usedAt > DELETE_VARIABLES_KEEP_MS && variableCheck === check) return dropVariableCheck();
       check.changes++;
-      check.plainOutlines.clear();
-      event.documentChanges.forEach(function (change) { check.changed.set(change.id, change.node); });
+      // Changes of styles come too, without a layer: styles are read in every last check.
+      event.documentChanges.forEach(function (change) { if (change.node) check.changed.set(change.id, change.node); });
     };
     figma.on("documentchange", check.onChange);
     variableCheck = check;
@@ -9613,13 +9615,10 @@ function forgetChanged(check) {
   });
 }
 
-// WHY: vectorNetwork builds every point of the drawing (0.6 s for 20,000). Figma's JSON of the layer lists only the
-// regions with a fill of their own (9 ms). EXTERNAL: an instance can't change the outline of its layers, so the layers
-// that come from the same one have the same regions.
-async function readOutline(node, check, user, deadline) {
-  const source = layerOfId(node.id);
-  if (check.plainOutlines.has(source)) return;
-  const changes = check.changes;
+// WHY: vectorNetwork builds every point of the drawing (58 ms for 3,000, live 2026-12-23). Figma's JSON of the layer
+// lists only the regions with a fill of their own (1 ms). Copies in instances are read one by one: Figma's API refuses
+// to change the regions of a copy, but that nobody can do it from the editor is not proven.
+async function readOutline(node, user, deadline) {
   let regions = null;
   if (typeof node.exportAsync === "function") {
     try {
@@ -9632,11 +9631,7 @@ async function readOutline(node, check, user, deadline) {
       if (Date.now() >= deadline) throw error;
     }
   }
-  if (!regions) regions = node.vectorNetwork;
-  let plain = true;
-  createRefReader(function () { return true; }, function () { plain = false; }).value("regions", regions);
-  if (!plain) user.value("vectorNetwork", regions);
-  else if (check.changes === changes) check.plainOutlines.add(source);
+  user.value("vectorNetwork", regions || node.vectorNetwork);
 }
 
 // The long part: reads the layers that are not known yet, with pauses. False when time ran out first.
@@ -9667,7 +9662,7 @@ async function readLayersToKeep(check, find, deadline, turn, at) {
         const user = createRefReader(find, function (field, target) { refs.push([field, target.id]); });
         const changes = check.changes;
         readKeptPlaces(node, type, fields, user, function (field, work) { work(); }, false);
-        if (fields.kept.indexOf("vectorNetwork") !== -1) await readOutline(node, check, user, deadline);
+        if (fields.kept.indexOf("vectorNetwork") !== -1) await readOutline(node, user, deadline);
         if (check.changes === changes) check.known.set(id, refs.length ? { fields: fields, refs: refs } : fields.unused);
       } catch (error) {
         // Not kept: the last check reads it again, and says what could not be read.
@@ -9781,7 +9776,7 @@ async function readVariableUses(report, targets, local, styles, check, deadline,
   });
   targets.collections.forEach(function (collection) {
     const missing = collection.variableIds.filter(function (id) { return !own[id]; });
-    if (missing.length) report.missed(`collection ${collection.id}`, "it lists variables that Figma does not return: " + missing.slice(0, 5).join(", "));
+    if (missing.length) report.missed(`collection ${collection.id}`, "it lists variables that Figma does not return: " + missing.slice(0, 5).join(", ") + (missing.length > 5 ? ` and ${missing.length - 5} more` : ""));
   });
   times.variables = Date.now() - startedAt;
   startedAt = Date.now();
@@ -9993,8 +9988,11 @@ async function checkAndDeleteVariables(p, wanted, progress) {
     if (check && check.dropped) throw new Error("NOT_CHECKED: nothing was deleted. Another check took the place of this one: call again");
   };
   // Lets Figma attend the person and tell what changed.
+  let waitedMs = 0;
   const turn = async function (ms) {
+    const waitStart = Date.now();
     await wait(ms || 0);
+    waitedMs += Date.now() - waitStart;
     stillWanted();
     if (check) forgetChanged(check);
   };
@@ -10085,6 +10083,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   // INVARIANT: when deleting, there is no real wait from here to the last remove(): nobody can bind a variable in between.
   const report = createUsageReport(targets);
   state.unread.forEach(function (one) { report.missed(one[0], one[1]); });
+  waitedMs = 0;
   const finished = await readVariableUses(report, targets, local, state.styles, check, deadline, dryRun ? turn : null, times);
   stage("lastCheck");
   check.usedAt = Date.now();
@@ -10106,6 +10105,10 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   answer.checked.totalMs = check.spentMs;
   if (report.usesOmitted) answer.usesOmitted = report.usesOmitted;
   if (!complete) Object.assign(answer, { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount });
+  if (dryRun) {
+    const stopSeconds = Math.max(1, Math.ceil((times.lastCheck - waitedMs) / 1000));
+    answer.deleteStopsFigma = { seconds: stopSeconds, note: `The real delete stops Figma in the window where the plugin runs, for about ${stopSeconds} s: it checks once more without pausing, so that nothing changes before it deletes. It is an estimate from this dry run` };
+  }
   if (refusal) return refuse(refusal, answer, local);
   if (dryRun) return Object.assign(answer, { canDelete: true, refusedBecause: null, before: localCounts(local) });
 
@@ -10131,25 +10134,25 @@ async function checkAndDeleteVariables(p, wanted, progress) {
 
   // What somebody bound in the last moment before the check, which Figma tells only now.
   await wait(DELETE_VARIABLES_EVENT_MS);
-  const late = usesInChanged(check, findDeleted, report.uses);
+  const late = await usesInChanged(check, findDeleted, report.fieldsOfUser);
   dropVariableCheck();
   let after;
   try {
     after = await readLocalVariables(DELETE_VARIABLES_REREAD_MS);
   } catch (error) {
-    throw new Error("NOT_CONFIRMED: the file could not be read again after deleting (" + errorText(error) + "). " + JSON.stringify({
-      figmaAcceptedDeleting: removed, failedAt: failure, before: before, users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted, boundMeanwhile: late
-    }));
+    throw new Error("NOT_CONFIRMED: the file could not be read again after deleting (" + errorText(error) + "). " + JSON.stringify(Object.assign({
+      figmaAcceptedDeleting: removed, failedAt: failure, before: before, users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
+    }, late)));
   }
   const result = deletedOf(plain, after);
   const leftOver = result.collections.left.concat(result.variables.left);
   if (failure || leftOver.length) {
     const any = result.collections.gone.length + result.variables.gone.length > 0;
-    throw new Error((any ? "PARTLY_DELETED" : "NOT_DELETED: nothing was deleted") + ": " + (failure ? "failed at " + failure : "Figma kept some of it") + ". " + JSON.stringify({
+    throw new Error((any ? "PARTLY_DELETED" : "NOT_DELETED: nothing was deleted") + ": " + (failure ? "failed at " + failure : "Figma kept some of it") + ". " + JSON.stringify(Object.assign({
       deleted: { collections: result.collections.gone, variables: result.variables.gone },
       stillThere: { collections: result.collections.left, variables: result.variables.left },
-      before: before, after: localCounts(after), users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted, boundMeanwhile: late
-    }));
+      before: before, after: localCounts(after), users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
+    }, late)));
   }
   Object.assign(answer, {
     deleted: { collections: result.collections.gone.length, variables: result.variables.gone.length },
@@ -10157,27 +10160,54 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   });
   answer.leftWithoutVariable = answer.uses;
   delete answer.uses;
-  if (late.length) answer.boundMeanwhile = late;
+  Object.assign(answer, late);
   return answer;
 }
 
-// Uses of what was deleted in the layers Figma said to have changed, without the ones already in the answer.
-function usesInChanged(check, find, listed) {
+// Layers bound to what was deleted that the last check did not see bound: only among the ones Figma said to have changed,
+// and only the fields that were not already in use.
+async function usesInChanged(check, find, fieldsOfUser) {
+  const changed = Array.from(check.changed);
+  const deadline = Date.now() + DELETE_VARIABLES_REREAD_MS;
   const rows = [];
-  check.changed.forEach(function (node, id) {
-    if (rows.length >= DELETE_VARIABLES_MAX_UNCHECKED || listed.some(function (use) { return use.id === id; })) return;
-    try {
-      const type = node.type;
-      if (node.removed || !Object.prototype.hasOwnProperty.call(VARIABLE_PLACES, type)) return;
-      const uses = [];
-      const user = createRefReader(find, function (field, target) { uses.push({ field: field, name: shortName(target.name) }); });
-      readKeptPlaces(node, type, variableFieldsOf(node, type), user, function (field, work) { work(); }, true);
-      if (uses.length) rows.push({ id: id, name: shortName(node.name), type: type, uses: uses });
-    } catch (error) {
-      rows.push({ id: id, error: errorText(error) });
+  let total = 0;
+  let unread = 0;
+  let sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+  for (let i = 0; i < changed.length; i++) {
+    if (Date.now() >= deadline) {
+      unread += changed.length - i;
+      break;
     }
-  });
-  return rows;
+    if (Date.now() >= sliceEnd) {
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+    }
+    const id = changed[i][0];
+    const node = changed[i][1];
+    try {
+      if (node.removed) continue;
+      const type = node.type;
+      const before = fieldsOfUser[id] || {};
+      const uses = [];
+      const user = createRefReader(find, function (field, target) {
+        const key = field + " " + target.id;
+        if (!before[key] && !uses.some(function (use) { return use.key === key; })) uses.push({ key: key, field: field, name: shortName(target.name) });
+      });
+      readKeptPlaces(node, type, variableFieldsOf(node, type), user, function (field, work) { work(); }, true);
+      if (!uses.length) continue;
+      total++;
+      if (rows.length < DELETE_VARIABLES_MAX_UNCHECKED) {
+        rows.push({ id: id, name: shortName(node.name), type: type, uses: uses.map(function (use) { return { field: use.field, name: use.name }; }) });
+      }
+    } catch (error) {
+      unread++;
+    }
+  }
+  const late = {};
+  if (total) Object.assign(late, { boundMeanwhile: rows, boundMeanwhileTotal: total });
+  if (total > rows.length) late.boundMeanwhileOmitted = total - rows.length;
+  if (unread) late.changedNotRead = unread;
+  return late;
 }
 
 // Apply a variable binding to a node property
