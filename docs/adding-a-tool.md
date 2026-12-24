@@ -115,4 +115,4 @@ bun run build && npx jest
 
 - PR against `main` of origin, body in Spanish, ending with `Author-Session: orca_session_id:<uuid>`. Another session reviews it; you merge with `node scripts/pr-merge.mjs <n>` ([ops.md](ops.md)).
 - After merge: `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900`. A command change touches the plugin **and** the MCP server: deploy reopens the plugin, and open sessions get the new tool by themselves. See [restarting.md](restarting.md).
-- Check it live (a read, or a write where the task allows), comment on the PR what you checked and the result (or that you did not), and set the gap row to `verified` with the date and what you saw.
+- Check it live (a read, or a write where the task allows), if the PR changes something that runs, comment on it what you checked and the result (or that you did not), and set the gap row to `verified` with the date and what you saw.
