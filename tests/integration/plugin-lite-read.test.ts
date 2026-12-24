@@ -103,7 +103,8 @@ function manualTimers() {
 }
 
 async function settle() {
-  await new Promise((resolve) => setImmediate(resolve));
+  // the turn of the UI takes one of these; what waits for it goes on in the next
+  for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
 describe("plugin: skipInvisibleInstanceChildren does not leak between reads", () => {

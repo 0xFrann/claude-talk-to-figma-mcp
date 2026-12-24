@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHarness, MockNode } from "../helpers/plugin-harness";
 import { registerVariableTools } from "../../src/talk_to_figma_mcp/tools/variable-tools";
+import { fakeUi } from "../helpers/plugin-ui";
 
 jest.mock("../../src/talk_to_figma_mcp/utils/websocket", () => ({ sendCommandToFigma: jest.fn().mockResolvedValue({}) }));
 
@@ -70,7 +71,6 @@ function file(options: Parameters<typeof createHarness>[0] = {}, fileKey = FILE)
   h.figma.root.setPluginData = (_key: string, value: string) => {
     if (value) setTimeout(() => listeners.forEach((work) => work({ documentChanges: [{ type: "PROPERTY_CHANGE", id: "0:0", node: h.figma.root }] })), 1);
   };
-  h.figma.clientStorage.getAsync = () => new Promise((resolve) => setImmediate(resolve));
   h.figma.off = (_type: string, work: any) => { listeners.delete(work); };
   /** What Figma says about 0.1 s after a change. */
   const told = (...nodes: MockNode[]) => listeners.forEach((work) => work({ documentChanges: nodes.map((n) => ({ type: "PROPERTY_CHANGE", id: n.id, node: n })) }));
@@ -598,7 +598,7 @@ describe("plugin: delete_variables across calls", () => {
   it("gives Figma back every 30 ms in the long part, and stops at the limit in the last check too", async () => {
     const c = clock();
     let turns = 0;
-    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (!ms) turns++; return hurry(work, ms); }) as typeof setTimeout });
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (ms === 1) turns++; return hurry(work, ms); }) as typeof setTimeout });
     for (let i = 0; i < 100; i++) Object.defineProperty(f.node(f.pageA, `5:${i}`, "FRAME"), "fills", { get() { c.now += 10; return []; } });
     await f.run();
     expect(turns).toBeGreaterThanOrEqual(33);
@@ -662,7 +662,7 @@ describe("plugin: delete_variables across calls", () => {
 
   it("says in the dry run that the delete stops Figma, and for how long without the pauses", async () => {
     const c = clock();
-    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (!ms) c.now += 50; return hurry(work, ms); }) as typeof setTimeout });
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms?: number) => { if (ms === 1) c.now += 50; return hurry(work, ms); }) as typeof setTimeout });
     for (let i = 0; i < 40; i++) Object.defineProperty(f.node(f.pageA, `5:${i}`, "FRAME"), "manualKeyframeTracks", { get() { c.now += 100; return {}; } });
     const r = await f.run();
     expect(r.timesMs.lastCheck).toBeGreaterThan(5500);
@@ -674,7 +674,7 @@ describe("plugin: delete_variables across calls", () => {
 describe("plugin: delete_variables with Figma's tab hidden behind another", () => {
   type File = ReturnType<typeof file>;
   const paint: any = { type: "SOLID", boundVariables: { color: alias("V:1") } };
-  /** Timers and events only come when the test says (minute()); each answer of Figma's storage takes 10 ms. */
+  /** Timers and events only come when the test says (minute()); each turn takes 10 ms. */
   const hidden = () => {
     const c = clock();
     const timers: (() => void)[] = [];
@@ -695,11 +695,12 @@ describe("plugin: delete_variables with Figma's tab hidden behind another", () =
       marked = false;
       if (changes.length) f.listeners.forEach((work) => work({ documentChanges: changes }));
     };
-    f.figma.clientStorage.getAsync = () => new Promise((resolve) => setImmediate(() => {
+    const ui = fakeUi(() => {
       c.now += 10;
       if (nextMinute && c.now >= nextMinute) { nextMinute += 60000; minute(); }
-      resolve(undefined);
-    }));
+    });
+    ui.onmessage = f.figma.ui.onmessage;
+    f.figma.ui = ui;
     return { ...f, c, marks, change: (n: MockNode) => { waiting.push(n); }, everyMinuteFrom: (ms: number) => { nextMinute = c.now + ms; }, wasRemoved: () => removed };
   };
   const slow = (f: File & { c: { now: number } }, field: string, count: number, ms: number) => {

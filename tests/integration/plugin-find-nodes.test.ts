@@ -106,7 +106,7 @@ describe("plugin: find_nodes review fixes", () => {
     const page = await h.run("find_nodes", { rootId: "1:0", types: ["TEXT"] });
     expect(page.scanned).toBe(20000);
     expect(page.nextCursor).not.toBeNull();
-    expect(spy.mock.calls.filter((call) => call[1] === 0).length).toBeGreaterThanOrEqual(39);
+    expect(spy.mock.calls.filter((call) => call[1] === 1).length).toBeGreaterThanOrEqual(39);
     spy.mockRestore();
   });
 

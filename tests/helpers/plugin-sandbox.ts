@@ -6,6 +6,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import { fakeUi } from "./plugin-ui";
 
 const CODE_PATH = path.join(__dirname, "../../src/claude_mcp_plugin/code.js");
 
@@ -221,7 +222,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
   const figma: any = {
     mixed,
     variables: figmaVariables,
-    ui: { postMessage: () => {}, onmessage: null },
+    ui: fakeUi(),
     showUI: () => {},
     on: () => {},
     notify: () => {},

@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
 import { createHarness } from "../helpers/plugin-harness";
+import { fakeUi } from "../helpers/plugin-ui";
 
 const CODE = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
 
@@ -99,13 +100,13 @@ describe("plugin: writes are read back", () => {
   });
 
   it("classifies every command of the plugin", () => {
-    const sandbox: any = { figma: { showUI() {}, on() {}, ui: {}, clientStorage: { getAsync: async () => undefined } }, console, __html__: "", setTimeout, clearTimeout };
+    const sandbox: any = { figma: { showUI() {}, on() {}, ui: fakeUi(), clientStorage: { getAsync: async () => undefined } }, console, __html__: "", setTimeout, clearTimeout };
     vm.createContext(sandbox);
     vm.runInContext(CODE, sandbox);
     const verified: string[] = vm.runInContext("Object.keys(WRITE_CHECKS).concat(Object.keys(CREATE_CHECKS))", sandbox);
     const unverified: Record<string, string> = {
       ping: "read", scan_text_nodes: "read", export_node_as_image: "read", load_font_async: "loads a font, writes nothing", delete_variables: "reads the file again by itself, see plugin-delete-variables.test.ts", apply_operations: "each operation is verified on its own",
-      set_current_page: "blocked by the relay", find_nodes: "read", notify: "UI toast, not a plugin command",
+      set_current_page: "blocked by the relay", find_nodes: "read", notify: "UI toast, not a plugin command", turn: "answer of the UI to a pause, not a plugin command",
     };
     const commands = Array.from(CODE.matchAll(/^    case "([a-z_]+)":/gm), (m) => m[1]).filter((c) => !c.startsWith("get_"));
     expect(commands.length).toBeGreaterThan(80);
