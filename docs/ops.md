@@ -70,7 +70,7 @@ If `deploy` exits other than 0, stop there and don't install. If `install-servic
 
    If something is wrong, the first line is `Review NOT OK <head sha>`. The last review of each session is the one that counts, and one NOT OK blocks the merge until that session says OK. A NOT OK without its session can't be lifted by another review: edit the comment to add the session, or delete it. A new push makes every review stale: it has to be repeated for the new head.
 5. **Merge**: the author runs `node scripts/pr-merge.mjs <n>`. It refuses (exit 2) unless the rules below hold, then squash-merges with `--match-head-commit` and writes the trailers.
-6. **Deploy**: `node scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`. Run it **in the background**: waiting for quiet can take longer than an agent's foreground command is allowed to run. If it exits 2, nothing was restarted and the checkout is where it was: read why, and run it again later. The next merge's deploy also carries this one. **The session that merged deploys**, unless the PR says otherwise, and then [comments on the PR what it checked](#what-an-agent-may-merge).
+6. **Deploy**: `node scripts/figma-restart.mjs deploy --repo ~/dev/tools/claude-talk-to-figma-mcp --wait 900`. Run it **in the background**: waiting for quiet can take longer than an agent's foreground command is allowed to run. If it exits 2, nothing was restarted and the checkout is where it was: read why, and run it again later. The next merge's deploy also carries this one. **The session that merged deploys**, unless its task or the PR says otherwise (a gaps-only PR needs no deploy of its own), and then [comments on the PR what it checked](#what-an-agent-may-merge).
 
 ## What an agent may merge
 
@@ -90,7 +90,7 @@ The author decides the merge; nobody waits for Franco for a protected path. Thos
 - **`--force` on a restart.** It cuts the commands other agents have in flight, and a rollback can't give those back; the agents belong to other repos and tasks, so whether their work may be cut is decided by the person they work for. The normal path, waiting for quiet with `--wait`, never needs him.
 - **His account, credentials and machine**: GitHub settings and rulesets, tokens, Figma's login, and opening the Figma app with his session or unlocking his screen when a deploy needs the Figma menu. No agent has those.
 
-**Gaps-only merges.** Diseño may merge by hand, without `pr-merge.mjs`, a PR that changes only `CAPABILITY-GAPS.md`, with green checks (the three above), and tells Tecnología. Title the merge `<title> (#N)`. A PR that touches any other file goes through the script.
+**Gaps-only merges.** Diseño may merge by hand, without `pr-merge.mjs`, a PR that changes only `CAPABILITY-GAPS.md`, with green checks (the three above), and tells Tecnología (Diseño is the design bot and Tecnología the tech bot; both maintain this fork). Title the merge `<title> (#N)`. A PR that touches any other file goes through the script.
 
 **`code.js` and live checks.** A PR that changes `code.js` says in its body whether it was checked live in Figma. If it was not, the deploy still goes: the plugin answers `ping` after the reload or the deploy rolls back. Once it is live, the author (or another agent) checks it with a read, or with writes only where its task allows. Nobody waits for Franco for that.
 
