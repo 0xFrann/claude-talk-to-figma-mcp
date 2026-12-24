@@ -111,9 +111,144 @@ describe("plugin: Figma's tab hidden behind another", () => {
     // the dry run of delete_variables: its loop goes on without this timer
     expect(direct.map((line) => line.trim())).toEqual(["setTimeout(function () { waited = true; }, DELETE_VARIABLES_EVENT_MS);"]);
   });
+});
 
-  it("the UI sends the turn back", () => {
-    const html = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/ui.html"), "utf8");
-    expect(html).toMatch(/case "turn":[^\n]*\n\s*this\.post\(\{ type: "turn" \}\);/);
+const HTML = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/ui.html"), "utf8");
+/** The ui.html from before "turn", the one that stays open if only code.js is loaded again. */
+const OLD_HTML = HTML.replace(/ *case "turn":[^\n]*\n[^\n]*\n *break;\n/, "");
+
+/** The real handleFigmaMessage of a ui.html: `post` gets what it sends to code.js. */
+function realUi(html: string, post: (message: any) => void) {
+  const body = html.slice(html.indexOf("        handleFigmaMessage(message) {"));
+  const method = body.slice(0, body.indexOf("\n        }\n") + 10);
+  return new Function(`return ({ ${method} })`)().handleFigmaMessage.bind({ post });
+}
+
+/**
+ * A plugin whose UI answers only when `answers(n)` says so, for the turn number n. Time is not real: it goes on 5 ms
+ * each time the plugin waits, and every timer comes `late` ms after its time.
+ */
+function withUi(answers: (turn: number) => boolean, late = 0, html = HTML) {
+  let now = 1_000_000;
+  let turns = 0;
+  let timers: { at: number; work: () => void }[] = [];
+  const clock = class extends Date { static now() { return now; } };
+  const fake = (work: () => void, ms = 0) => { timers.push({ at: now + ms + late, work }); return 1; };
+  const h = createHarness({ Date: clock, setTimeout: fake as unknown as typeof setTimeout });
+  const { onmessage } = h.figma.ui;
+  const ui: any = { onmessage };
+  const receive = realUi(html, (message) => setImmediate(() => ui.onmessage(message)));
+  ui.postMessage = (message: any) => { if (message.type !== "turn" || answers(++turns)) receive(message); };
+  h.figma.ui = ui;
+  /** Runs a command until it ends, and gives how long it took. */
+  const time = async (work: Promise<any>) => {
+    const start = now;
+    let ended = false;
+    const outcome = work.then((value) => ({ value, error: undefined }), (error) => ({ value: undefined, error: String(error.message || error) })).finally(() => { ended = true; });
+    while (!ended) {
+      if (now - start > 400_000) throw new Error("it hangs");
+      await new Promise((resolve) => setImmediate(resolve));
+      now += 5;
+      const due = timers.filter((t) => t.at <= now);
+      timers = timers.filter((t) => t.at > now);
+      due.forEach((t) => t.work());
+    }
+    return { ...(await outcome), ms: now - start };
+  };
+  return { ...h, time, turns: () => turns };
+}
+
+describe("plugin: a UI that does not answer", () => {
+  const MINUTE = 60_000;
+  const never = () => false;
+  const font = { family: "Inter", style: "Regular" };
+  const loadFont = (h: ReturnType<typeof withUi>) => { h.figma.loadFontAsync = async () => undefined; return () => h.run("load_font_async", font); };
+  const layers = (h: ReturnType<typeof withUi>, count: number) => {
+    const root = h.mk("1:0", "FRAME");
+    for (let i = 0; i < count; i++) root.appendChild(h.mk(`2:${i}`, "RECTANGLE"));
+    return () => h.run("find_nodes", { rootId: "1:0", nameContains: "zzz" });
+  };
+
+  it("one answer lost: that wait ends after a second, and the next ones at once", async () => {
+    const h = withUi((turn) => turn !== 1);
+    const load = loadFont(h);
+    const first = await h.time(load());
+    expect(first.error).toBeUndefined();
+    expect(first.ms).toBeGreaterThanOrEqual(1000);
+    expect(first.ms).toBeLessThan(1200);
+    for (let i = 0; i < 3; i++) expect((await h.time(load())).ms).toBeLessThan(50);
+    expect(h.sandbox.turnWithoutTimer && (await h.time(h.sandbox.turnWithoutTimer())).ms).toBeLessThan(20);
+  });
+
+  it("one answer lost with the tab hidden: the next wait asks again, and frees the first too", async () => {
+    const h = withUi((turn) => turn !== 1, MINUTE);
+    const load = loadFont(h);
+    const first = load();
+    const later = (async () => { while (h.sandbox.Date.now() < 1_002_000) await new Promise((resolve) => setImmediate(resolve)); await load(); })();
+    const both = await h.time(Promise.all([first, later]));
+    expect(both.error).toBeUndefined();
+    expect(both.ms).toBeLessThan(2100);
+  });
+
+  it("one answer lost with the tab hidden and nobody else waiting: the timer ends it, late", async () => {
+    const h = withUi((turn) => turn !== 1, MINUTE);
+    const load = loadFont(h);
+    expect((await h.time(load())).ms).toBeLessThan(MINUTE + 1200);
+    expect((await h.time(load())).ms).toBeLessThan(50);
+  });
+
+  it.each([["in front", 0], ["hidden", MINUTE]])("no answer at all, %s: fonts load, and only the first waits", async (_name, late) => {
+    const h = withUi(never, late);
+    const load = loadFont(h);
+    expect((await h.time(load())).ms).toBeLessThan(late + 1200);
+    for (let i = 0; i < 3; i++) expect((await h.time(load())).ms).toBeLessThan(50);
+  });
+
+  it.each([["one answer lost", (turn: number) => turn !== 1], ["no answer at all", never]])("%s: a limit is still a limit", async (_name, answers) => {
+    const h = withUi(answers);
+    h.mk("1:0", "FRAME", { width: 1, height: 1, exportAsync: () => new Promise(() => {}) });
+    const r = await h.time(h.run("export_node_as_image", { nodeId: "1:0" }));
+    expect(r.error).toMatch(/Export timed out after 60s/);
+    expect(r.ms).toBeGreaterThanOrEqual(60_000);
+    expect(r.ms).toBeLessThan(61_500);
+  });
+
+  it("no answer at all with the tab hidden: the limit comes late, but comes", async () => {
+    const h = withUi(never, MINUTE);
+    h.mk("1:0", "FRAME", { width: 1, height: 1, exportAsync: () => new Promise(() => {}) });
+    const r = await h.time(h.run("export_node_as_image", { nodeId: "1:0" }));
+    expect(r.error).toMatch(/Export timed out after 60s/);
+    expect(r.ms).toBeLessThan(60_000 + 2 * MINUTE);
+  });
+
+  it("no answer at all: long searches go on with timers, as they did before", async () => {
+    const h = withUi(never);
+    const r = await h.time(layers(h, 3000)());
+    expect(r.value.scanned).toBe(3001);
+    expect(r.ms).toBeLessThan(1500);
+  });
+
+  it("goes back to the UI when it answers again", async () => {
+    let answers = false;
+    const h = withUi(() => answers, MINUTE);
+    const load = loadFont(h);
+    await h.time(load());
+    answers = true;
+    await h.time(load());
+    expect((await h.time(layers(h, 3000)())).ms).toBeLessThan(1000);
+  });
+
+  it("the new code.js works with the old ui.html, and without delay with the new one", async () => {
+    expect(OLD_HTML.length).toBeLessThan(HTML.length);
+    expect(OLD_HTML).not.toContain('"turn"');
+    const old = withUi(() => true, 0, OLD_HTML);
+    expect((await old.time(loadFont(old)())).ms).toBeLessThan(1200);
+    const found = await old.time(layers(old, 3000)());
+    expect(found.value.scanned).toBe(3001);
+    expect(found.ms).toBeLessThan(500);
+    expect(old.turns()).toBeGreaterThan(1);
+
+    const same = withUi(() => true);
+    expect((await same.time(loadFont(same)())).ms).toBeLessThan(20);
   });
 });

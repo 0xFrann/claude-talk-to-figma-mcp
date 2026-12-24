@@ -265,7 +265,7 @@ export function createPluginSandbox(opts: { maxModes?: number; availableFonts?: 
   };
 
   const source = fs.readFileSync(CODE_PATH, "utf8");
-  const context: any = vm.createContext({ figma, __html__: "", console: { log() {}, warn() {}, error() {} } });
+  const context: any = vm.createContext({ figma, __html__: "", setTimeout, console: { log() {}, warn() {}, error() {} } });
   vm.runInContext(source, context, { filename: "code.js" });
 
   async function run(command: string, params: any = {}) {

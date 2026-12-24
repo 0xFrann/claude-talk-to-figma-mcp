@@ -98,7 +98,8 @@ describe("plugin: lite read keeps prototype links", () => {
 
 function manualTimers() {
   const pending: Array<() => void> = [];
-  const fake: any = (cb: () => void) => { pending.push(cb); return pending.length; };
+  // the one of 1 s only matters if the UI does not answer
+  const fake: any = (cb: () => void, ms: number) => { if (ms < 1000) pending.push(cb); return pending.length; };
   return { fake, pending };
 }
 

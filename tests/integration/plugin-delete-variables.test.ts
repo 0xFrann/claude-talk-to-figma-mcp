@@ -71,6 +71,7 @@ function file(options: Parameters<typeof createHarness>[0] = {}, fileKey = FILE)
   h.figma.root.setPluginData = (_key: string, value: string) => {
     if (value) setTimeout(() => listeners.forEach((work) => work({ documentChanges: [{ type: "PROPERTY_CHANGE", id: "0:0", node: h.figma.root }] })), 1);
   };
+  h.figma.clientStorage.getAsync = () => new Promise((resolve) => setImmediate(resolve));
   h.figma.off = (_type: string, work: any) => { listeners.delete(work); };
   /** What Figma says about 0.1 s after a change. */
   const told = (...nodes: MockNode[]) => listeners.forEach((work) => work({ documentChanges: nodes.map((n) => ({ type: "PROPERTY_CHANGE", id: n.id, node: n })) }));
@@ -769,6 +770,38 @@ describe("plugin: delete_variables with Figma's tab hidden behind another", () =
     await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED.*at the same moment/);
     expect(f.wasRemoved()).toBe(false);
   });
+
+  it("refuses while Figma's storage does not answer: its silence does not prove that they arrived together", async () => {
+    const f = hidden();
+    f.everyMinuteFrom(1000);
+    const { getAsync } = f.figma.clientStorage;
+    f.figma.clientStorage.getAsync = () => new Promise(() => {});
+    expect(await f.run()).toMatchObject({ canDelete: false, refusedBecause: expect.stringMatching(/^NOT_CHECKED/), notChecked: [expect.stringMatching(/storage does not answer/)] });
+    f.everyMinuteFrom(1000);
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED.*storage does not answer/);
+    expect(f.wasRemoved()).toBe(false);
+    f.figma.clientStorage.getAsync = getAsync;
+    f.everyMinuteFrom(1000);
+    expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
+  });
+});
+
+describe("plugin: delete_variables with a UI that does not answer", () => {
+  it.each([["one answer", 1], ["all of them", Infinity]])("%s lost: it keeps to its 2 s and deletes nothing", async (_name, lost) => {
+    for (const dryRun of [true, false]) {
+      const f = file();
+      const { postMessage } = f.figma.ui;
+      let turns = 0;
+      f.figma.ui.postMessage = (message: any) => { if (message.type !== "turn" || ++turns > lost) postMessage(message); };
+      f.pageB.loadAsync = () => new Promise(() => {});
+      f.pageB.loaded = false;
+      const start = Date.now();
+      const text = await f.run({ dryRun, timeLimitSeconds: 2 }).then((r) => JSON.stringify(r), (error) => String(error.message));
+      expect(text).toMatch(/NOT_CHECKED/);
+      expect(Date.now() - start).toBeLessThan(4500);
+      expect(f.names()).toEqual(ALL);
+    }
+  }, 15000);
 });
 
 describe("MCP: delete_variables", () => {

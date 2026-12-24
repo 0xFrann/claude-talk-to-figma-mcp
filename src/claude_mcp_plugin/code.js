@@ -72,26 +72,60 @@ function sendProgressUpdate(commandId, commandType, status, progress, totalItems
 const LATE_TIMER_MS = 100;
 const TURN_MAX_MS = 10;
 const LATE_TIMERS_LAST_MS = 120000;
+const UI_LATE_MS = 1000;
 let lateTimerAt = null;
 let pendingTimer = null;
 let turnsAsked = [];
+let turnsWaitSince = 0;
+let turnAskedAt = 0;
+let uiMute = false; // it left a turn without an answer, and has not answered since
+let watchingUi = false;
 
 function timersAreLate() {
   return lateTimerAt !== null && Date.now() - lateTimerAt < LATE_TIMERS_LAST_MS;
 }
 
 // A message to the UI of the plugin and back.
+// INVARIANT: it always ends, also when the UI does not answer (an answer lost, or a ui.html from before "turn"): then a
+// timer ends it, late in a hidden tab. A UI that is mute is asked again every time, and used as soon as it answers.
 function turnWithoutTimer() {
   return new Promise(function (resolve) {
     turnsAsked.push(resolve);
-    if (turnsAsked.length === 1) figma.ui.postMessage({ type: "turn" });
+    const first = turnsAsked.length === 1;
+    if (first) turnsWaitSince = Date.now();
+    if (first || Date.now() - turnAskedAt >= UI_LATE_MS) askUiForTurn();
+    if (!uiMute) watchUi();
+    else if (first) setTimeout(endTurns, 1);
   });
 }
 
-function turnAnswered() {
+function askUiForTurn() {
+  turnAskedAt = Date.now();
+  figma.ui.postMessage({ type: "turn" });
+}
+
+// One timer for all the turns: there can be thousands in a second.
+function watchUi() {
+  if (watchingUi) return;
+  watchingUi = true;
+  setTimeout(function () {
+    watchingUi = false;
+    if (!turnsAsked.length) return;
+    if (Date.now() - turnsWaitSince < UI_LATE_MS) return watchUi();
+    uiMute = true;
+    endTurns();
+  }, UI_LATE_MS);
+}
+
+function endTurns() {
   const asked = turnsAsked;
   turnsAsked = [];
   asked.forEach(function (resolve) { resolve(); });
+}
+
+function turnAnswered() {
+  uiMute = false;
+  endTurns();
 }
 
 // Lets Figma attend the person, the messages of the UI and its own events, and goes on.
@@ -122,7 +156,8 @@ async function pause(ms) {
 }
 
 async function afterTurn(work) {
-  await turnWithoutTimer();
+  const turn = turnWithoutTimer();
+  if (!uiMute) await turn; // a timer would not start the count again, and could take a minute
   return await work();
 }
 
@@ -9145,6 +9180,7 @@ const DELETE_VARIABLES_DEFAULT_SECONDS = 60;
 const DELETE_VARIABLES_MAX_SECONDS = 75;
 const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
+const DELETE_VARIABLES_STORAGE_MS = 5000;
 // Longest work without giving Figma back to the person.
 const DELETE_VARIABLES_SLICE_MS = 30;
 // Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23), but up to
@@ -9843,9 +9879,20 @@ async function loadPagesForVariables(deadline) {
   return unloaded;
 }
 
+async function storageTurn(ms) {
+  try {
+    await withinTime(figma.clientStorage.getAsync(DELETE_VARIABLES_MARK), ms, "storage");
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
 // Styles, variables and collections as they are at one moment. Read one after the other, a style made in between would
 // be missed. EXTERNAL: Figma answers all of these in the same turn, before an answer of its storage asked first; if that
-// one comes before, it did not (also in a hidden tab, live 2026-12-24).
+// one comes before, it did not (also in a hidden tab, live 2026-12-24). A turn of the UI can't take its place: how long
+// it takes next to these reads was not measured. The storage does not answer at times, and then its silence proves
+// nothing: so it has to answer once right before.
 async function readFinalState(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
@@ -9854,7 +9901,8 @@ async function readFinalState(deadline) {
     state = { styles: [], unread: [], local: null };
     let waited = false;
     let reading = true;
-    turnWithoutTimer().then(function () { if (reading) waited = true; });
+    const storageAnswers = await storageTurn(Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - Date.now()));
+    if (storageAnswers) figma.clientStorage.getAsync(DELETE_VARIABLES_MARK).then(function () { if (reading) waited = true; }, function () { waited = true; });
     const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
       return figma[getter]().then(null, function (error) { return { error: error }; });
     }))), deadline - Date.now(), "reading the styles of the file");
@@ -9865,6 +9913,10 @@ async function readFinalState(deadline) {
       if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
       else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
     });
+    if (!storageAnswers) {
+      state.unread.push(["styles and variables", "Figma's storage does not answer, so it can't be known if they were all read at the same moment. Call again, with the file's tab in front if it goes on"]);
+      return state;
+    }
     if (!waited) return state;
   }
   state.unread.push(["styles and variables", "Figma did not give them all at the same moment, so one could have changed in between"]);
