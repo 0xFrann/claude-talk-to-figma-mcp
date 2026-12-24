@@ -9181,7 +9181,7 @@ const DELETE_VARIABLES_MAX_SECONDS = 75;
 const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
 const DELETE_VARIABLES_STORAGE_MS = 5000;
-const DELETE_VARIABLES_READ_GAP_MS = 100;
+const DELETE_VARIABLES_STORAGE_LATE_MS = 100;
 // Longest work without giving Figma back to the person.
 const DELETE_VARIABLES_SLICE_MS = 30;
 // Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23), but up to
@@ -9603,20 +9603,22 @@ function dropVariableCheck() {
 
 // INVARIANT: true only when Figma has told of every change made before this call. No wait of a fixed time proves it, so it
 // leaves a mark of its own in the file, that nobody sees, and waits until Figma tells of it. Only for a real delete.
-async function hearEveryChange(check, deadline, turn) {
+// The caller clears the mark at the end: cleared between two marks, Figma's word of the clearing would pass for the second.
+async function hearEveryChange(check, deadline, stillWanted, progress) {
   const before = check.marksHeard;
   const markedAt = Date.now();
-  figma.root.setPluginData(DELETE_VARIABLES_MARK, String(Date.now()));
-  try {
-    while (check.marksHeard === before) {
-      if (Date.now() - markedAt >= DELETE_VARIABLES_LATE_EVENT_MS) lateTimerAt = Date.now();
-      if (Date.now() >= deadline) return false;
-      await turn();
-    }
-    return true;
-  } finally {
-    figma.root.setPluginData(DELETE_VARIABLES_MARK, "");
+  // WHY: goes on as soon as the mark is heard. A turn can take up to a minute if the UI does not answer.
+  const heard = new Promise(function (resolve) { check.onMark = resolve; });
+  progress.marks = (progress.marks || 0) + 1;
+  figma.root.setPluginData(DELETE_VARIABLES_MARK, Date.now() + " " + progress.marks);
+  while (check.marksHeard === before) {
+    if (Date.now() - markedAt >= DELETE_VARIABLES_LATE_EVENT_MS) lateTimerAt = Date.now();
+    if (Date.now() >= deadline) return false;
+    // giveTurn and nothing more: the turn left behind ends later, and may not touch the check then
+    await Promise.race([heard, giveTurn()]);
+    stillWanted();
   }
+  return true;
 }
 
 function layerOfId(id) {
@@ -9627,7 +9629,7 @@ function layerOfId(id) {
 function variableCheckFor(key) {
   if (variableCheck && (variableCheck.key !== key || Date.now() - variableCheck.usedAt > DELETE_VARIABLES_KEEP_MS)) dropVariableCheck();
   if (!variableCheck) {
-    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map(), marksHeard: 0, lastCheckMs: 0 };
+    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map(), marksHeard: 0, onMark: null, lastCheckMs: 0 };
     check.onChange = function (event) {
       if (Date.now() - check.usedAt > DELETE_VARIABLES_KEEP_MS && variableCheck === check) return dropVariableCheck();
       check.changes++;
@@ -9636,6 +9638,7 @@ function variableCheckFor(key) {
         if (change.id === figma.root.id) check.marksHeard++;
         else if (change.node) check.changed.set(change.id, change.node);
       });
+      if (check.onMark && event.documentChanges.some(function (change) { return change.id === figma.root.id; })) check.onMark();
     };
     figma.on("documentchange", check.onChange);
     variableCheck = check;
@@ -9880,50 +9883,53 @@ async function loadPagesForVariables(deadline) {
   return unloaded;
 }
 
-async function storageAnswered(answer, deadline) {
-  try {
-    await withinTime(answer, Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - Date.now()), "storage");
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
 // Styles, variables and collections as they are at one moment. Read one after the other, a style made in between would
 // be missed. EXTERNAL: Figma answers all of these in the same turn, before an answer of its storage asked first; if that
-// one comes before, it did not (also in a hidden tab, live 2026-12-24). A turn of the UI can't take its place: how long
-// it takes next to these reads was not measured. The storage does not answer at times, and then its silence proves
-// nothing: so its answer has to come, right after the reads. A style or variable made in that gap would be missed (what is
-// already there is read again later), so with a gap of more than DELETE_VARIABLES_READ_GAP_MS everything is read again.
-async function readFinalState(deadline) {
+// one comes before, it did not, and `together` is false (also in a hidden tab, live 2026-12-24). A turn of the UI can't
+// take its place: how long it takes next to these reads was not measured.
+// INVARIANT: it does not wait for the storage: what is made after the reads and before the delete would not be seen.
+async function readStylesAndVariables(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
-  let state = null;
-  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
-    state = { styles: [], unread: [], local: null };
-    let waited = false;
-    let reading = true;
-    const answer = figma.clientStorage.getAsync(DELETE_VARIABLES_MARK).then(function () { if (reading) waited = true; });
-    answer.catch(function () {}); // it is looked at after the reads
-    const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
-      return figma[getter]().then(null, function (error) { return { error: error }; });
-    }))), deadline - Date.now(), "reading the styles of the file");
-    reading = false;
-    const readAt = Date.now();
-    state.local = read[0];
-    getters.forEach(function (getter, k) {
-      const styles = read[k + 1];
-      if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
-      else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
-    });
-    if (!await storageAnswered(answer, deadline)) {
-      state.unread.push(["styles and variables", "Figma's storage does not answer, so it can't be known if they were all read at the same moment. Call again, with the file's tab in front if it goes on"]);
-      return state;
-    }
-    if (!waited && Date.now() - readAt <= DELETE_VARIABLES_READ_GAP_MS) return state;
-  }
-  state.unread.push(["styles and variables", "Figma did not give them all at the same moment, so one could have changed in between"]);
+  const state = { styles: [], unread: [], local: null, together: true, storage: null };
+  let reading = true;
+  const waited = function () { if (reading) state.together = false; };
+  state.storage = figma.clientStorage.getAsync(DELETE_VARIABLES_MARK);
+  state.storage.then(waited, waited);
+  const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
+    return figma[getter]().then(null, function (error) { return { error: error }; });
+  }))), deadline - Date.now(), "reading the styles of the file");
+  reading = false;
+  state.local = read[0];
+  getters.forEach(function (getter, k) {
+    const styles = read[k + 1];
+    if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
+    else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
+  });
   return state;
+}
+
+const NOT_THE_SAME_MOMENT = "Figma did not give the styles and the variables at the same moment, so one could have changed in between. Call again when nobody is changing the file";
+
+// A read only to know if `together` can be trusted now: the storage does not answer at times, or late, and then its silence
+// proves nothing. It can wait, because what it reads is not used. Gives the reason if it can't be trusted, or null.
+async function whyMomentIsUnknown(deadline) {
+  let why = null;
+  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
+    const state = await readStylesAndVariables(deadline);
+    const readAt = Date.now();
+    try {
+      await withinTime(state.storage, Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - readAt), "storage");
+    } catch (error) {
+      if (Date.now() >= deadline) throw new Error("reading the styles of the file: time limit reached");
+      return "Figma's storage does not answer, so it can't be known if styles and variables are read at the same moment. Call again, with the file's tab in front if it goes on";
+    }
+    if (state.together && Date.now() - readAt <= DELETE_VARIABLES_STORAGE_LATE_MS) return null;
+    why = state.together
+      ? "Figma's storage answers too late, so it can't be known if styles and variables are read at the same moment. Call again, with the file's tab in front if it goes on"
+      : NOT_THE_SAME_MOMENT;
+  }
+  return why;
 }
 
 async function publishStatusOf(collection, deadline) {
@@ -10021,6 +10027,7 @@ async function runDeleteVariables(params, progress) {
     return await checkAndDeleteVariables(p, wanted, progress);
   } finally {
     figma.skipInvisibleInstanceChildren = previousSkip;
+    if (progress.marks) figma.root.setPluginData(DELETE_VARIABLES_MARK, "");
   }
 }
 
@@ -10041,7 +10048,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   let stageAt = startedAt;
   const stage = function (name) {
     const now = Date.now();
-    times[name] = now - stageAt;
+    times[name] = (times[name] || 0) + now - stageAt;
     stageAt = now;
   };
   let check = null;
@@ -10137,22 +10144,34 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   stage("layers");
   if (!read) return unfinished(found, initial, at.pages, `${at.pages} of ${figma.root.children.length} pages read${outOfTime}`);
 
-  if (!dryRun) {
-    // WHY: gives up in time for the last check. Started without time enough, it would stop Figma for nothing.
-    const heard = await hearEveryChange(check, deadline - check.lastCheckMs, turn);
-    if (!heard) {
-      stage("events");
-      return unfinished(found, initial, at.pages, `every layer was read, but Figma has not told yet what changed since, and there is no time left in this call for the last check${check.lastCheckMs ? ` (about ${Math.ceil(check.lastCheckMs / 1000)} s)` : ""}`);
-    }
-  } else {
+  const unknownMoment = await whyMomentIsUnknown(deadline);
+  stage("listStylesAndVariables");
+  if (unknownMoment && !dryRun) return refuse("NOT_CHECKED: " + unknownMoment, answerFor(found, createUsageReport(found), false), initial);
+
+  if (dryRun) {
     const eventsUntil = Math.min(Date.now() + DELETE_VARIABLES_EVENT_MS + LATE_TIMER_MS, deadline);
     let waited = false;
     setTimeout(function () { waited = true; }, DELETE_VARIABLES_EVENT_MS);
     while (!waited && !timersAreLate() && Date.now() < eventsUntil) await turn();
     if (!waited && Date.now() < deadline) lateTimerAt = Date.now();
+    stage("events");
   }
-  stage("events");
-  const state = await readFinalState(deadline);
+  // INVARIANT: when deleting, nothing waits from the mark on but this read, and a read that has to be repeated repeats the
+  // mark too: Figma may not have told of what was bound during the first.
+  let state = null;
+  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS && !(state && state.together); i++) {
+    if (!dryRun) {
+      // WHY: gives up in time for the last check. Started without time enough, it would stop Figma for nothing.
+      const heard = await hearEveryChange(check, deadline - check.lastCheckMs, stillWanted, progress);
+      stage("events");
+      if (!heard) {
+        return unfinished(found, initial, at.pages, `every layer was read, but Figma has not told yet what changed since, and there is no time left in this call for the last check${check.lastCheckMs ? ` (about ${Math.ceil(check.lastCheckMs / 1000)} s)` : ""}`);
+      }
+    }
+    state = await readStylesAndVariables(deadline);
+  }
+  const momentDoubt = unknownMoment || (state.together ? null : NOT_THE_SAME_MOMENT);
+  if (momentDoubt) state.unread.push(["styles and variables", momentDoubt]);
   stillWanted();
   forgetChanged(check);
   const local = state.local;
@@ -10217,7 +10236,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   }
 
   // What somebody bound in the last moment before the check, which Figma tells only now.
-  const heardLate = await hearEveryChange(check, Date.now() + DELETE_VARIABLES_LATE_EVENT_MS, giveTurn);
+  const heardLate = await hearEveryChange(check, Date.now() + DELETE_VARIABLES_LATE_EVENT_MS, function () {}, progress);
   const late = await usesInChanged(check, findDeleted, report.fieldsOfUser);
   if (!heardLate) late.lastMomentNotChecked = "Figma has not told yet what changed in the last moment before the delete, so a layer bound then would not be named here";
   dropVariableCheck();

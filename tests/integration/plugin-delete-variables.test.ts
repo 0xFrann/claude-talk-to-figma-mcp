@@ -337,7 +337,7 @@ describe("plugin: delete_variables", () => {
     for (let i = 0; i < 1500; i++) f.node(f.pageB, `5:${i}`, "FRAME");
     let turns = 0;
     const read = f.figma.getLocalPaintStylesAsync;
-    f.figma.getLocalPaintStylesAsync = async () => { setImmediate(() => { turns++; }); return read(); };
+    f.figma.getLocalPaintStylesAsync = async () => { turns = 0; setImmediate(() => { turns++; }); return read(); }; // the last read counts
     const remove = f.old.remove;
     let turnsAtRemove = -1;
     f.old.remove = () => { turnsAtRemove = turns; remove(); };
@@ -823,7 +823,132 @@ describe("plugin: delete_variables with Figma's tab hidden behind another", () =
       if (reads === 1) { f.c.now += 200; f.styles.Paint.push({ id: "S:1", name: "Late", type: "PAINT", paints: [paint] }); }
     };
     expect(await f.run()).toMatchObject({ canDelete: false, refusedBecause: expect.stringMatching(/^IN_USE: 1 styles/) });
-    expect(reads).toBe(2);
+    expect(reads).toBe(3); // the last one is the one it uses
+  });
+});
+
+describe("plugin: delete_variables while others change the file", () => {
+  const paint: any = { type: "SOLID", boundVariables: { color: alias("V:1") } };
+  /**
+   * Time is not real: it goes on 1 ms each time the plugin waits. Figma tells of every change, the mark and its clearing
+   * included, `notice` ms after it. The storage answers after `storage(n)` ms, for its question number n.
+   */
+  const busy = (notice: number, storage: (question: number) => number) => {
+    const c = clock();
+    let timers: { at: number; work: () => void }[] = [];
+    const after = (ms: number, work: () => void) => { timers.push({ at: c.now + ms, work }); return timers.length; };
+    const f = file({ Date: c.Date, setTimeout: ((work: () => void, ms = 0) => after(ms, work)) as unknown as typeof setTimeout });
+    const change = (n: any) => after(notice, () => f.listeners.forEach((work) => work({ documentChanges: [{ type: "PROPERTY_CHANGE", id: n.id, node: n }] })));
+    const log: string[] = [];
+    let data = "";
+    f.figma.root.setPluginData = (_key: string, value: string) => {
+      if (value === data) return;
+      data = value;
+      if (value) log.push("mark");
+      change(f.figma.root);
+    };
+    let questions = 0;
+    const asked: ((question: number) => void)[] = [];
+    f.figma.clientStorage.getAsync = (key: string) => new Promise<void>((resolve) => {
+      if (key !== "delete_variables") return resolve(); // the plugin's own settings
+      const question = ++questions;
+      asked.forEach((work) => work(question));
+      const ms = storage(question);
+      if (ms === 0) resolve(); else if (ms !== Infinity) after(ms, resolve);
+    });
+    const read = f.figma.getLocalPaintStylesAsync;
+    f.figma.getLocalPaintStylesAsync = () => { log.push("read"); return new Promise((resolve) => after(2, () => resolve(read()))); };
+    const remove = f.old.remove;
+    f.old.remove = () => { log.push("delete"); remove(); };
+    const bind = (layer: MockNode) => { log.push("bind"); layer.fills = [paint]; change(layer); };
+    const del = async (params: any = {}) => {
+      let ended = false;
+      const work = f.run({ dryRun: false, ...params }).then((value) => ({ value, error: "" }), (error) => ({ value: undefined as any, error: String(error.message) })).finally(() => { ended = true; });
+      while (!ended) {
+        await new Promise((resolve) => setImmediate(resolve));
+        c.now += 1;
+        const due = timers.filter((t) => t.at <= c.now);
+        timers = timers.filter((t) => t.at > c.now);
+        due.forEach((t) => t.work());
+      }
+      return work;
+    };
+    return { ...f, c, after, log, bind, del, onQuestion: (work: (question: number) => void) => { asked.push(work); } };
+  };
+
+  it.each([
+    ["style", 3], ["style", 60], ["variable", 3], ["variable", 60],
+  ])("a %s made right after a read is never missed (storage at %i ms)", async (kind, ms) => {
+    for (const which of [1, 2]) {
+      const f = busy(100, () => ms);
+      f.onQuestion((question) => {
+        if (question === which) f.after(3, () => {
+          f.log.push("made");
+          if (kind === "style") f.styles.Paint.push({ id: "S:1", name: "New", type: "PAINT", paints: [paint] });
+          else f.variable("V:9", "theme/new", f.theme, alias("V:1"));
+        });
+      });
+      const { value, error } = await f.del();
+      const deletedAt = f.log.indexOf("delete");
+      if (deletedAt === -1) expect(error).toMatch(/^IN_USE/);
+      else {
+        expect(value.deleted.collections).toBe(1);
+        expect(f.log.slice(0, deletedAt)).not.toContain("made");
+      }
+      if (which === 1) expect(error).toMatch(/^IN_USE/);
+    }
+  });
+
+  it.each([
+    ["80 ms", 100, () => 80], ["80 ms", 4000, () => 80],
+    ["300 ms, three times", 4000, (n: number) => (n <= 3 ? 300 : 3)],
+    ["3 s", 4000, (n: number) => (n === 1 ? 3000 : 3)],
+  ])("a layer bound while the storage takes %s, and told %i ms later, stops the delete", async (_name, notice, storage) => {
+    const f = busy(notice, storage);
+    const layer = f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    f.onQuestion((question) => { if (question === 1) f.after(10, () => f.bind(layer)); });
+    expect((await f.del()).error).toMatch(/^IN_USE: 1 layers/);
+    expect(f.names()).toEqual(ALL);
+  });
+
+  it("marks again before it repeats the last read, and does not take the clearing of a mark for the next one", async () => {
+    // question 2 is the one of the last read: its answer comes before the lists
+    const f = busy(4000, (question) => (question === 2 ? 1 : 3));
+    const layer = f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    f.onQuestion((question) => { if (question === 2) f.after(1, () => f.bind(layer)); });
+    expect((await f.del()).error).toMatch(/^IN_USE: 1 layers/);
+    expect(f.log).toEqual(["read", "mark", "read", "bind", "mark", "read"]);
+  });
+
+  // The limit that is left: no order of mark and read can see it, because Figma has not told of it yet.
+  it("names a layer bound after the mark if Figma tells of it only after the mark", async () => {
+    const f = busy(100, () => 3);
+    const layer = f.node(f.pageA, "1:1", "FRAME", { fills: [] });
+    f.after(50, () => { expect(f.log).toEqual(["read", "mark"]); f.bind(layer); });
+    expect((await f.del()).value).toMatchObject({ deleted: { collections: 1 }, boundMeanwhile: [{ id: "1:1" }], boundMeanwhileTotal: 1 });
+  });
+
+  it("reads as soon as it hears the mark, also if the UI stopped answering", async () => {
+    const f = busy(100, () => 3);
+    const { postMessage } = f.figma.ui;
+    f.figma.ui.postMessage = (message: any) => { if (!f.log.includes("mark")) postMessage(message); };
+    let heardAt = 0;
+    let readAt = 0;
+    f.listeners.add((event) => { if (event.documentChanges[0].id === "0:0" && !heardAt) heardAt = f.c.now; });
+    f.onQuestion((question) => { if (question === 2) readAt = f.c.now; });
+    expect((await f.del()).value.deleted).toEqual({ collections: 1, variables: 2 });
+    expect(heardAt).toBeGreaterThan(0);
+    expect(readAt - heardAt).toBeLessThan(5);
+  });
+
+  it("says that the storage is late when it always is, before leaving any mark", async () => {
+    const f = busy(100, () => 300);
+    const { error } = await f.del({ allowInUse: true });
+    expect(error).toMatch(/^NOT_CHECKED: Figma's storage answers too late.*Call again, with the file's tab in front.*Nothing was deleted/);
+    expect(error).not.toMatch(/did not give/);
+    expect(f.log).not.toContain("mark");
+    expect(f.names()).toEqual(ALL);
+    expect((await f.del({ dryRun: true })).value).toMatchObject({ canDelete: false, notChecked: [expect.stringMatching(/storage answers too late/)] });
   });
 });
 
