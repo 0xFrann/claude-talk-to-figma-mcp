@@ -278,7 +278,7 @@ class FakePlugin {
   autoReload: boolean | number[] = false;
   dieAt: number[] = [];
   reviveOnRelaunch = false;
-  private codeMtime = 0;
+  private codeText: string;
   codeChanges = 0;
   held: (() => void)[] = [];
   startedAt = new Date().toISOString();
@@ -290,16 +290,18 @@ class FakePlugin {
     this.connect();
     let seen = 0;
     const code = path.join(fixture.live, "src/claude_mcp_plugin/code.js");
-    this.codeMtime = fs.statSync(code).mtimeMs;
+    this.codeText = fs.readFileSync(code, "utf8");
     this.timer = setInterval(() => {
-      let mtime = this.codeMtime;
+      // WHY: git removes the file, creates it empty and then writes it, so its date changes twice in one checkout.
+      // Counting dates made one reload look like two, and a plugin that had to stay dead came back. The text changes once.
+      let text = "";
       try {
-        mtime = fs.statSync(code).mtimeMs;
+        text = fs.readFileSync(code, "utf8");
       } catch {
-        return;
+        // git took the file away and has not created it again yet
       }
-      if (mtime !== this.codeMtime) {
-        this.codeMtime = mtime;
+      if (text && text !== this.codeText) {
+        this.codeText = text;
         this.codeChanges++;
         const reloads = this.autoReload === true || (Array.isArray(this.autoReload) && this.autoReload.includes(this.codeChanges));
         if (reloads) {
