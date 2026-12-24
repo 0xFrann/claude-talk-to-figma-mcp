@@ -101,6 +101,11 @@ MCP side, with `sendCommandToFigma` mocked (`tests/integration/variable-tools.te
 bun run build && npx jest
 ```
 
+### Before the merge: what the fake can't show
+
+- **A tool whose time grows with the file** (it walks pages or layers) is measured before the merge on a file of real size, with the file's tab in front and hidden behind another for more than 5 minutes: Chromium slows a hidden tab down. Put the size and both times in the PR.
+- **An error path is tested with the error as Figma throws it.** Figma can reject with a plain string and not an `Error`, so a test that throws `new Error(...)` passes while `error.message` is `undefined` in Figma.
+
 ## 6. Docs
 
 - `COMMANDS.md`: a row in the right table.
@@ -110,4 +115,4 @@ bun run build && npx jest
 
 - PR against `main` of origin, body in Spanish, ending with `Author-Session: orca_session_id:<uuid>`. Another session reviews it; you merge with `node scripts/pr-merge.mjs <n>` ([ops.md](ops.md)).
 - After merge: `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900`. A command change touches the plugin **and** the MCP server: deploy reopens the plugin, and open sessions get the new tool by themselves. See [restarting.md](restarting.md).
-- Check it live (a read, or a write where the task allows) and set the gap row to `verified` with the date and what you saw.
+- Check it live (a read, or a write where the task allows), comment on the PR what you checked and the result (or that you did not), and set the gap row to `verified` with the date and what you saw.

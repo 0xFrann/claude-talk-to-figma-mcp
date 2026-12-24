@@ -34,6 +34,13 @@ if (!flag("no-fetch")) {
   }
 }
 
+// By the files of the commit against its first parent, never by its title. --no-renames lists both
+// names, so a file renamed to the gaps file doesn't count.
+function changesOnlyGaps(sha) {
+  const files = git("show", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=", sha).split("\n").filter(Boolean);
+  return files.length === 1 && files[0] === "CAPABILITY-GAPS.md";
+}
+
 const trailer = (key) => `%(trailers:key=${key},valueonly,separator=%x2C)`;
 const mergeFormat = ["%H", "%cI", "%s", trailer("Author-Session"), trailer("Reviewed-By-Session"), trailer("Merged-By-Session"), trailer("Franco-OK"), trailer("Checks")].join(US) + RS;
 const merges = git("log", "--first-parent", ...(SINCE ? [`--since=${SINCE}`] : []), `--format=${mergeFormat}`, REF)
@@ -52,6 +59,7 @@ const merges = git("log", "--first-parent", ...(SINCE ? [`--since=${SINCE}`] : [
       franco_ok: francoOk || null,
       checks: checks || null,
       autonomous: Boolean(mergedBy),
+      gaps_only: !mergedBy && changesOnlyGaps(sha),
     };
   });
 
@@ -80,7 +88,7 @@ const line = (e) => {
   if (e.kind === "merge") {
     const who = e.autonomous
       ? `author ${e.author || "?"}, review ${e.reviewer || "?"}, merged by ${e.merged_by}${e.franco_ok ? `, franco-ok ${e.franco_ok}` : ""}`
-      : "merged by hand";
+      : e.gaps_only ? "gaps-only" : "merged by hand";
     return `${day}  merge     ${e.sha}  ${e.subject}  [${who}]`;
   }
   const details = ["what", "from", "to", "prs", "waited_s", "agents_at_restart", "forced", "mcp_start", "ping", "restarted", "reason", "rollback_ping", "who"]
