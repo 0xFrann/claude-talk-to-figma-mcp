@@ -551,6 +551,20 @@ describe("figma-restart review of the reload by itself", () => {
   const code = () => f.commit("fix(plugin): change (#2)", { "src/claude_mcp_plugin/code.js": "2;\n" });
   const screen = (value: string) => { f.env.FIGMA_RESTART_SCREEN_LOCKED = value; };
 
+  it("the fake plugin reloads once when git writes code.js in two steps", async () => {
+    await f.startRelay();
+    const plugin = await f.plugin();
+    plugin.autoReload = true;
+    plugin.dieAt = [1];
+    const file = path.join(f.live, "src/claude_mcp_plugin/code.js");
+    for (const step of ["", "2;\n"]) {
+      fs.writeFileSync(file, step);
+      await sleep(200);
+    }
+    expect(plugin.codeChanges).toBe(1);
+    expect(plugin.comesBack).toBe(false);
+  });
+
   it("does not pass a deploy whose new plugin code dies when it reloads", async () => {
     f.markDeployed();
     const from = f.head();
