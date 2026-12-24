@@ -48,7 +48,7 @@ describe("plugin: get_outline", () => {
   it("lists pages, nested sections and what sits directly in them, loading each page", async () => {
     const h = smallFile();
     const r: any = await h.run("get_outline", {});
-    expect(r.columns).toEqual(["id", "name", "type", "parent", "x", "y", "width", "height", "children"]);
+    expect(r.columns).toEqual(["id", "name", "type", "parent", "x", "y", "width", "height", "children", "hidden"]);
     expect(r.rows).toEqual([
       ["0:1", "Current", "PAGE", "0:0", null, null, null, null, 2],
       ["1:1", "Checkout", "SECTION", "0:1", 0, 5, 100.13, 50, 1],
@@ -104,7 +104,8 @@ describe("plugin: get_outline", () => {
     fill(h, h.pageA, "5", 3000);
     fill(h, h.pageB, "6", 1500);
     const r: any = await h.run("get_outline", {});
-    expect(JSON.stringify(r.rows).length).toBeLessThanOrEqual(96001);
+    expect(JSON.stringify(r).length).toBeLessThan(48000);
+    expect(JSON.stringify(r).length).toBeGreaterThan(45000);
     expect(r.complete).toBe(false);
     expect(r.missing).toMatchObject({ rowsInPage: 3001 - r.rows.length, page: "0:1", pagesNotRead: 1 });
     expect(r.missing.how).toMatch(/nextCursor/);
@@ -112,7 +113,53 @@ describe("plugin: get_outline", () => {
     const { all, calls } = await readAll(h, {});
     expect(all).toHaveLength(4502);
     expect(new Set(all).size).toBe(4502);
-    expect(calls).toBeLessThan(6);
+    expect(calls).toBeLessThan(10);
+  });
+
+  it("keeps the size limit with a very long name, and shows that it was cut", async () => {
+    const h = createHarness();
+    h.pageA.appendChild(h.mk("5:1", "FRAME", box("x".repeat(200000))));
+    const r: any = await h.run("get_outline", { nameContains: "xxx" });
+    expect(r.rows[0][1]).toBe("x".repeat(500) + "…");
+    expect(JSON.stringify(r).length).toBeLessThan(48000);
+  });
+
+  it.each([
+    ["moved to a page already read", { limit: 2 }, (h: Harness) => h.pageA.appendChild(h.registry.get("2:0")!)],
+    ["moved out of a page already read", { limit: 3 }, (h: Harness) => h.pageB.appendChild(h.registry.get("1:0")!)],
+    ["renamed so that it now matches", { limit: 1, nameContains: "screen 2" }, (h: Harness) => { h.registry.get("1:0")!.name = "Screen 2 bis"; }],
+  ])("refuses to continue when a node was %s", async (_what, params, change) => {
+    const h = createHarness();
+    fill(h, h.pageA, "1", 1);
+    fill(h, h.pageB, "2", 3);
+    const { nextCursor }: any = await h.run("get_outline", params);
+    change(h);
+    await expect(h.run("get_outline", { ...params, cursor: nextCursor })).rejects.toThrow(/CURSOR_STALE/);
+  });
+
+  it("refuses to continue with other filters", async () => {
+    const h = smallFile();
+    const { nextCursor }: any = await h.run("get_outline", { limit: 4 });
+    await expect(h.run("get_outline", { types: ["FRAME"], cursor: nextCursor })).rejects.toThrow(/CURSOR_STALE.*filters/);
+  });
+
+  it("fails when a node changes page while the other page is loading", async () => {
+    const h = smallFile();
+    const load = h.pageB.loadAsync;
+    h.pageB.loadAsync = async () => { await load(); h.pageA.appendChild(h.registry.get("2:1")!); };
+    await expect(h.run("get_outline", {})).rejects.toThrow(/CURSOR_STALE/);
+    h.pageB.loadAsync = load;
+    expect(ids(await h.run("get_outline", {}))).toHaveLength(7);
+  });
+
+  it("marks hidden nodes and tells which types exist when a type filter finds nothing", async () => {
+    const h = smallFile();
+    h.registry.get("1:5")!.visible = false;
+    const r: any = await h.run("get_outline", { parentId: "0:1" });
+    expect(r.rows.map((row: any[]) => row[9])).toEqual([undefined, true]);
+    const none: any = await h.run("get_outline", { pageId: "0:1", types: ["SCREEN"] });
+    expect(none).toMatchObject({ rows: [], complete: true, typesFound: ["FRAME", "PAGE", "RECTANGLE", "SECTION"] });
+    expect(r.typesFound).toBeUndefined();
   });
 
   it("pages with limit under any filter, without repeating or losing rows", async () => {
@@ -168,6 +215,7 @@ describe("MCP: get_outline", () => {
   it("says it is for finding and planning, not for approving or checking a write", () => {
     const { description } = setup();
     expect(description).toMatch(/find things and to plan/);
+    expect(description).toMatch(/CURSOR_STALE/);
     expect(description).toMatch(/Do not use it to approve or to check something before or after a write/);
   });
 

@@ -29,9 +29,11 @@ After `connect_file` or `join_channel`, every command carries the `fileKey` of t
 
 `get_outline` scans Figma on every call and keeps nothing; `scannedAt` is when the scan started. **Use it to find and plan. Approvals, and checks before or after a write, read the node live** (`get_node_info`).
 
-- Each row is `[id, name, type, parent, x, y, width, height, children]` (named in `columns`). `x`/`y` are relative to the parent; a page's parent is `0:0`. Nested sections are opened; frames are not (use `get_node_children`).
-- **Large answers** stop near 96,000 characters (about 24 k tokens), or at `limit` rows. Then `complete` is `false`, `missing` says how many rows of that page (`rowsInPage`) and how many pages (`pagesNotRead`) are left, and `nextCursor` continues: pass it as `cursor` with the same filters. If the tree changed before that point it fails with `CURSOR_STALE`; start again.
+- Each row is `[id, name, type, parent, x, y, width, height, children]` (named in `columns`), with a last `true` (`hidden`) only on hidden nodes. `x`/`y` are relative to the parent; a page's parent is `0:0`. Nested sections are opened; frames are not (use `get_node_children`).
+- **Large answers** stop near 48,000 characters (around 700 rows), or at `limit` rows. Then `complete` is `false`, `missing` says how many rows of that page (`rowsInPage`) and how many pages (`pagesNotRead`) are left, and `nextCursor` continues: pass it as `cursor` with the same filters. Names longer than 500 characters end in `…`.
+- **If the file changes while you read it**, also in pages already read, the next part fails with `CURSOR_STALE` instead of losing or repeating a node: start again without cursor. It covers nodes added, removed, moved or reordered, and renames that change what the filters match. A new position, size or other name in rows you already have is not noticed.
 - **Pages** are loaded one at a time, only the ones asked for. `types: ["PAGE"]` or `parentId: "0:0"` lists them without loading any (`children` is `null` when a page is not loaded). A call that has taken 10 s does not start another page: it answers with what it has and a cursor, so other agents' commands can run in between.
+- When `types` finds nothing, `typesFound` lists the types that are there, to tell a wrong type from an empty page.
 
 `find_nodes` walks a page or the whole file (`rootId: "0:0"`) in pages: `types`, `nameContains`, `fields`, `rawValues` (only values not bound to a variable or style), `includeHidden`, `limit` (max 1000). It returns `{nodes, scanned, nextCursor}`; pass `nextCursor` as `cursor` to continue. A page stops near 48 KB. A removed or moved last node fails with `CURSOR_STALE`; if only its siblings were reordered the pages can skip or repeat nodes.
 

@@ -39,6 +39,27 @@ fs.appendFileSync(process.env.FIXTURE_DIR + "/relaunched", process.argv[2] + "\\
 console.log("reopened " + process.argv[2]);
 `;
 
+// Enough of launchctl for one job: bootstrap and kickstart start it, KeepAlive brings it back, bootout ends it.
+const LAUNCHCTL = `#!/bin/sh
+S="$FIXTURE_DIR/service"
+echo "$*" >> "$FIXTURE_DIR/launchctl-calls"
+case "$1" in
+  version) echo fake ;;
+  print) [ -f "$S" ] || exit 113; echo "	pid = $(cat "$S.pid" 2>/dev/null)" ;;
+  kickstart) [ -f "$FIXTURE_DIR/launchctl-hangs" ] && exec sleep 300; [ -f "$S" ] || exit 113; rm -f "$S.paused" ;;
+  bootstrap)
+    [ -f "$FIXTURE_DIR/launchctl-fails" ] && { echo "Bootstrap failed: 5" >&2; exit 5; }
+    touch "$S"
+    shift 2
+    sed -n '/<array>/,/<\\/array>/s/.*<string>\\(.*\\)<\\/string>/\\1/p' "$1" | sed 's/&lt;/</g;s/&gt;/>/g;s/&amp;/\\&/g' > "$S.args"
+    shift
+    while IFS= read -r arg; do set -- "$@" "$arg"; done < "$S.args"
+    env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" FIGMA_SOCKET_PORT="$FIGMA_SOCKET_PORT" sh -c '
+      while [ -f "$0" ]; do [ -f "$0.paused" ] && { sleep 0.1; continue; }; "$@" >> "$TMPDIR/claude-talk-to-figma-socket.log" 2>&1 & echo $! > "$0.pid"; wait $!; sleep 0.2; done' "$S" "$@" > /dev/null 2>&1 & ;;
+  bootout) rm -f "$S"; kill "$(cat "$S.pid")"; sleep 0.5 ;;
+esac
+`;
+
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function until<T>(what: string, check: () => T | Promise<T>, ms = 20_000): Promise<NonNullable<T>> {
@@ -81,10 +102,15 @@ export class DeployFixture {
     if (this.port === 3055) throw new Error("the tests never use the live relay's port");
     const home = path.join(this.dir, "home");
     fs.mkdirSync(home);
+    fs.mkdirSync(path.join(this.dir, "bin"));
+    fs.writeFileSync(path.join(this.dir, "bin/launchctl"), LAUNCHCTL, { mode: 0o755 });
+    fs.writeFileSync(path.join(this.dir, "bin/getconf"), '#!/bin/sh\necho "$FIXTURE_DIR/"\n', { mode: 0o755 });
     this.env = {
       ...process.env,
       HOME: home,
       TMPDIR: this.dir,
+      PATH: `${path.join(this.dir, "bin")}:${process.env.PATH}`,
+      ORCA_PROVIDER_TREE: "the-session-that-ran-this",
       FIXTURE_DIR: this.dir,
       FIGMA_RESTART_SCREEN_LOCKED: "0",
       FIGMA_SOCKET_PORT: String(this.port),
@@ -156,6 +182,22 @@ export class DeployFixture {
 
   deployState = () => JSON.parse(fs.readFileSync(path.join(this.live, ".git/figma-deploy.json"), "utf8"));
 
+  servicePlist = () => path.join(this.env.HOME!, `Library/LaunchAgents/dev.claude-talk-to-figma.relay-${this.port}.plist`);
+  pauseService = () => fs.writeFileSync(path.join(this.dir, "service.paused"), "");
+  launchctlCalls = () => this.lines("launchctl-calls");
+  launchctlHangs = () => fs.writeFileSync(path.join(this.dir, "launchctl-hangs"), "");
+  launchctlFails = () => fs.writeFileSync(path.join(this.dir, "launchctl-fails"), "");
+
+  async autostart() {
+    const code = `const { ensureSocketServer } = await import(${JSON.stringify(path.join(ROOT, "src/talk_to_figma_mcp/utils/socket-autostart.ts"))}); await ensureSocketServer(${this.port}); process.exit(0);`;
+    const child = spawn("bun", ["-e", code], { env: { ...this.env, FIGMA_SOCKET_SCRIPT: path.join(this.live, "dist/socket.js") }, stdio: "ignore" });
+    await new Promise((resolve) => child.once("exit", resolve));
+  }
+
+  relayInherited(name: string) {
+    return execFileSync("ps", ["eww", "-o", "command=", "-p", String(this.relayPid())], { encoding: "utf8" }).includes(`${name}=`);
+  }
+
   rememberChannel(channel = CHANNEL) {
     const dir = path.join(this.env.HOME!, ".claude-talk-to-figma");
     fs.mkdirSync(dir, { recursive: true });
@@ -217,6 +259,8 @@ export class DeployFixture {
     for (const r of this.runs) {
       try { process.kill(-r.pid!, "SIGKILL"); } catch {}
     }
+    fs.rmSync(path.join(this.dir, "service"), { force: true });
+    await sleep(300);
     const pid = this.relayPid();
     if (pid && pid !== process.pid) {
       process.kill(pid, "SIGKILL");
