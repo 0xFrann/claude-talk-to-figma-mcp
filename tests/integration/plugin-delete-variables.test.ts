@@ -784,6 +784,47 @@ describe("plugin: delete_variables with Figma's tab hidden behind another", () =
     f.everyMinuteFrom(1000);
     expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
   });
+
+  it("refuses when the storage stops answering at the very moment of the read", async () => {
+    const f = hidden();
+    f.everyMinuteFrom(1000);
+    const { getAsync } = f.figma.clientStorage;
+    const { getLocalPaintStylesAsync } = f.figma;
+    let asked = 0;
+    // answers until the read is about to start: whatever is asked last before it gets nothing
+    const pending: (() => void)[] = [];
+    f.figma.clientStorage.getAsync = () => new Promise<void>((resolve) => {
+      asked++;
+      pending.push(resolve);
+      setImmediate(() => { const mine = pending.indexOf(resolve); if (mine !== -1) pending.splice(mine, 1)[0](); });
+    });
+    f.figma.getLocalPaintStylesAsync = () => {
+      pending.length = 0;
+      f.figma.clientStorage.getAsync = () => new Promise(() => {});
+      return getLocalPaintStylesAsync();
+    };
+    await expect(f.run({ dryRun: false, allowInUse: true })).rejects.toThrow(/^NOT_CHECKED.*storage does not answer/);
+    expect(asked).toBeGreaterThan(0);
+    expect(f.wasRemoved()).toBe(false);
+    f.figma.clientStorage.getAsync = getAsync;
+    f.figma.getLocalPaintStylesAsync = getLocalPaintStylesAsync;
+    f.everyMinuteFrom(1000);
+    expect((await f.run({ dryRun: false })).deleted).toEqual({ collections: 1, variables: 2 });
+  });
+
+  it("reads again when the storage answers long after the read", async () => {
+    const f = hidden();
+    const { getAsync } = f.figma.clientStorage;
+    const { getLocalPaintStylesAsync } = f.figma;
+    let reads = 0;
+    f.figma.getLocalPaintStylesAsync = () => { reads++; return getLocalPaintStylesAsync(); };
+    f.figma.clientStorage.getAsync = async () => {
+      await getAsync();
+      if (reads === 1) { f.c.now += 200; f.styles.Paint.push({ id: "S:1", name: "Late", type: "PAINT", paints: [paint] }); }
+    };
+    expect(await f.run()).toMatchObject({ canDelete: false, refusedBecause: expect.stringMatching(/^IN_USE: 1 styles/) });
+    expect(reads).toBe(2);
+  });
 });
 
 describe("plugin: delete_variables with a UI that does not answer", () => {

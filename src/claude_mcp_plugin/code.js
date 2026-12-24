@@ -9181,6 +9181,7 @@ const DELETE_VARIABLES_MAX_SECONDS = 75;
 const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
 const DELETE_VARIABLES_STORAGE_MS = 5000;
+const DELETE_VARIABLES_READ_GAP_MS = 100;
 // Longest work without giving Figma back to the person.
 const DELETE_VARIABLES_SLICE_MS = 30;
 // Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23), but up to
@@ -9879,9 +9880,9 @@ async function loadPagesForVariables(deadline) {
   return unloaded;
 }
 
-async function storageTurn(ms) {
+async function storageAnswered(answer, deadline) {
   try {
-    await withinTime(figma.clientStorage.getAsync(DELETE_VARIABLES_MARK), ms, "storage");
+    await withinTime(answer, Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - Date.now()), "storage");
     return true;
   } catch (error) {
     return false;
@@ -9892,7 +9893,8 @@ async function storageTurn(ms) {
 // be missed. EXTERNAL: Figma answers all of these in the same turn, before an answer of its storage asked first; if that
 // one comes before, it did not (also in a hidden tab, live 2026-12-24). A turn of the UI can't take its place: how long
 // it takes next to these reads was not measured. The storage does not answer at times, and then its silence proves
-// nothing: so it has to answer once right before.
+// nothing: so its answer has to come, right after the reads. A style or variable made in that gap would be missed (what is
+// already there is read again later), so with a gap of more than DELETE_VARIABLES_READ_GAP_MS everything is read again.
 async function readFinalState(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
@@ -9901,23 +9903,24 @@ async function readFinalState(deadline) {
     state = { styles: [], unread: [], local: null };
     let waited = false;
     let reading = true;
-    const storageAnswers = await storageTurn(Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - Date.now()));
-    if (storageAnswers) figma.clientStorage.getAsync(DELETE_VARIABLES_MARK).then(function () { if (reading) waited = true; }, function () { waited = true; });
+    const answer = figma.clientStorage.getAsync(DELETE_VARIABLES_MARK).then(function () { if (reading) waited = true; });
+    answer.catch(function () {}); // it is looked at after the reads
     const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
       return figma[getter]().then(null, function (error) { return { error: error }; });
     }))), deadline - Date.now(), "reading the styles of the file");
     reading = false;
+    const readAt = Date.now();
     state.local = read[0];
     getters.forEach(function (getter, k) {
       const styles = read[k + 1];
       if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
       else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
     });
-    if (!storageAnswers) {
+    if (!await storageAnswered(answer, deadline)) {
       state.unread.push(["styles and variables", "Figma's storage does not answer, so it can't be known if they were all read at the same moment. Call again, with the file's tab in front if it goes on"]);
       return state;
     }
-    if (!waited) return state;
+    if (!waited && Date.now() - readAt <= DELETE_VARIABLES_READ_GAP_MS) return state;
   }
   state.unread.push(["styles and variables", "Figma did not give them all at the same moment, so one could have changed in between"]);
   return state;
