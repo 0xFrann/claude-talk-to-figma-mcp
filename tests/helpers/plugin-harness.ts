@@ -32,6 +32,9 @@ export class MockNode {
   set children(value: MockNode[]) {
     this.kids = value;
   }
+  findAll(match: (node: MockNode) => boolean = () => true): MockNode[] {
+    return this.children.flatMap((c) => [...(match(c) ? [c] : []), ...c.findAll(match)]);
+  }
   private detach() {
     if (this.parent) this.parent.kids = this.parent.kids.filter((c) => c !== this);
     this.parent = null;
@@ -64,6 +67,8 @@ export function createHarness(options: { setTimeout?: typeof setTimeout; Date?: 
     root: { children: [pageA, pageB] },
     showUI: () => {},
     on: () => {},
+    off: () => {},
+    loadAllPagesAsync: async () => { figma.root.children.forEach((page: MockNode) => { page.loaded = true; }); },
     ui: { postMessage: () => {}, onmessage: null },
     clientStorage: { getAsync: async () => undefined, setAsync: async () => {} },
     getNodeByIdAsync: async (id: string) => registry.get(id) ?? null,

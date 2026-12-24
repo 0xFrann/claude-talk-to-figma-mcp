@@ -78,6 +78,21 @@ describe("delete_variables reads every place where Figma's typings allow a varia
     expect(sorted(inPlugin("VARIABLE_PLACES"))).toEqual(typed);
   });
 
+  it("and skips only copies, with what gives no event read every time", () => {
+    const copies = inPlugin<Record<string, string[]>>("Object.fromEntries(Object.keys(VARIABLE_PLACES).map((t) => [t, VARIABLE_PLACES[t].filter((f) => isVariableCopy(f, VARIABLE_PLACES[t]))]))");
+    for (const [type, fields] of Object.entries(copies)) {
+      for (const field of fields) expect([type, field, ["animations", "backgrounds"].includes(field)]).toEqual([type, field, true]);
+    }
+    expect(copies.PAGE).toEqual([]);
+    expect(copies.GROUP).toEqual(["animations"]);
+    // Places of Figma's design layers that are kept between calls: each was seen live to give an event, local and remote.
+    const kept = new Set(inPlugin<string[][]>("VARIABLE_EVENT_TYPES.map((t) => VARIABLE_PLACES[t].filter((f) => !VARIABLE_SILENT_FIELDS.includes(f) && !isVariableCopy(f, VARIABLE_PLACES[t])))").flat());
+    expect([...kept].sort()).toEqual([
+      "backgrounds", "boundVariables", "componentProperties", "componentPropertyDefinitions", "effects", "fills", "layoutGrids", "reactions", "strokes",
+      "textDecorationColor", "vectorNetwork",
+    ]);
+  });
+
   it("in each type of style, and all the lists of styles", () => {
     expect(sorted(inPlugin("VARIABLE_STYLE_PLACES"))).toEqual(Object.fromEntries(styles.map((t) => [literal(t), placesOf(t)])));
     const lists = propertiesOf(typeOf("PluginAPI")).map((p) => p.name).filter((n) => /^getLocal.*Async$/.test(n));
@@ -140,9 +155,9 @@ describe("delete_variables reads every place where Figma's typings allow a varia
     }
     expect([...typed].filter((f) => !free.includes(f))).toEqual([]);
     expect(free.filter((f) => places.has(f))).toEqual([]);
-    // Seen live in Figma 2026-12-23 and not in the typings: suggestions, media, grid tracks as CSS text, an old alias.
+    // Seen live in Figma 2026-12-23 and not in the typings: suggestions, media, grid tracks as CSS text, an old alias, a copy of boundVariables.
     expect(free.filter((f) => !typed.has(f)).sort()).toEqual([
-      "availableInferredVariables", "canUpgradeToNativeBidiSupport", "gridColumnSizingCSS", "gridRowSizingCSS", "masterComponent", "playbackSettings",
+      "availableInferredVariables", "canUpgradeToNativeBidiSupport", "gridColumnSizingCSS", "gridRowSizingCSS", "masterComponent", "playbackSettings", "variableConsumptionMap",
     ]);
   });
 });

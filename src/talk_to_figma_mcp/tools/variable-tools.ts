@@ -52,6 +52,9 @@ interface DeleteVariablesResult {
   canDelete?: boolean;
   refusedBecause?: string | null;
   inUse: boolean;
+  unfinished?: boolean;
+  checked?: { pages: number; pagesInFile: number };
+  boundMeanwhile?: unknown[];
   deleted?: { collections: number; variables: number };
 }
 
@@ -223,15 +226,16 @@ export function registerVariableTools(server: McpServer): void {
       "Needs the file and, for each thing, its id AND its exact name (get_variables gives both); if one does not match, nothing is deleted. " +
       "Checks every page (loading them), styles, aliases from other variables, text ranges, table cells, component properties, prototype actions, motion, and explicit modes on layers and pages. " +
       "Deleting is refused if anything uses them (IN_USE; allowInUse overrides it and the answer lists what was left without its variable), if something could not be checked (NOT_CHECKED, no override), and for library collections. " +
+      "A big file takes more than one call: when the answer says the check is not finished, call again with the same parameters and it goes on from there. What was checked is kept 15 minutes, also for the call with dryRun: false; what changes meanwhile is read again. " +
       "UNKNOWN RESULT means the connection failed and the delete may have happened: repeat the dry run to find out. " +
-      "Other files that use them from a library are not visible from here: the answer says so. Returns the counts of the file before and after, read again from Figma. It holds the file's queue while it checks, up to timeLimitSeconds.",
+      "Other files that use them from a library are not visible from here: the answer says so. Returns the counts of the file before and after, read again from Figma. It holds the file's queue up to timeLimitSeconds per call. The person can go on working in Figma, except in the last check before deleting (seconds in a very big file).",
     {
       file: z.string().describe("Link or fileKey of the Figma file to delete from. Refused with WRONG_FILE if the connected plugin is in another file"),
       collections: deletionTargets.optional().describe("Whole collections to delete: [{id: 'VariableCollectionId:…', name: 'exact name'}]"),
       variables: deletionTargets.optional().describe("Single variables to delete; their collection stays: [{id: 'VariableID:…', name: 'exact/name'}]"),
       dryRun: coerceBoolean.optional().describe("Default true: only report. Pass false to delete"),
       allowInUse: coerceBoolean.optional().describe("Default false. true deletes even if something in the file uses them"),
-      timeLimitSeconds: z.coerce.number().min(1).max(75).optional().describe("Time for the whole check (default 60). If it runs out, nothing is deleted"),
+      timeLimitSeconds: z.coerce.number().min(1).max(75).optional().describe("Time for this call (default 60). If it runs out, nothing is deleted and the next call goes on"),
     },
     async ({ file, ...params }) => {
       let sent = false;
@@ -240,12 +244,16 @@ export function registerVariableTools(server: McpServer): void {
         sent = true;
         const result = (await sendCommandToFigma("delete_variables", { ...params, fileKey })) as DeleteVariablesResult;
         let summary: string;
-        if (result.dryRun) {
+        if (result.unfinished) {
+          summary = `NOT FINISHED, nothing was deleted: ${result.checked?.pages} of ${result.checked?.pagesInFile} pages read. ` +
+            "Call again with the same parameters to go on from here.";
+        } else if (result.dryRun) {
           summary = `DRY RUN, nothing was deleted. It would delete ${result.target.collections.length} collection(s) and ${result.target.variableCount} variable(s). ` +
             (result.canDelete ? "Repeat with dryRun: false to delete." : `It would be refused: ${result.refusedBecause}.`);
         } else {
           summary = `Deleted ${result.deleted?.collections} collection(s) and ${result.deleted?.variables} variable(s), confirmed by reading the file again.` +
-            (result.inUse ? " They were in use: leftWithoutVariable lists what lost its variable." : "");
+            (result.inUse ? " They were in use: leftWithoutVariable lists what lost its variable." : "") +
+            (result.boundMeanwhile?.length ? " WARNING: somebody bound them just before the delete: boundMeanwhile lists those layers, which lost their variable." : "");
         }
         return { content: [{ type: "text" as const, text: `${summary}\n${JSON.stringify(result)}` }] };
       } catch (error) {
