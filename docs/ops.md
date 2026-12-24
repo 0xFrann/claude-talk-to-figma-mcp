@@ -86,17 +86,9 @@ The author decides the merge; nobody waits for Franco for a protected path. Thos
 
 **What stays with Franco, and why:**
 
-- **Merges from upstream.** That code was written outside the fork, by someone no session reviewed with, and taking it or not is a choice about which project the fork follows, not a question a review can answer. It needs his approval of that PR, and on the PR a comment that says exactly `franco-ok <full head sha>` (or he merges himself). Who may write that comment is [below](#who-writes-franco-ok). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. A `franco-ok` on the head also stands in for `Protected-Paths: checked`.
+- **Merges from upstream.** That code was written outside the fork, by someone no session reviewed with, and taking it or not is a choice about which project the fork follows, not a question a review can answer. He writes a comment on the PR that says exactly `franco-ok <full head sha>` (or merges himself). With anything else in the comment it doesn't count: not in a code block, not in a quote, not with a word before or after. So an agent can ask for it in a sentence without granting it. It is tied to that commit, so a push after it needs a new one. A `franco-ok` label does nothing. A `franco-ok` on the head also stands in for `Protected-Paths: checked`.
 - **`--force` on a restart.** It cuts the commands other agents have in flight, and a rollback can't give those back; the agents belong to other repos and tasks, so whether their work may be cut is decided by the person they work for. The normal path, waiting for quiet with `--wait`, never needs him.
 - **His account, credentials and machine**: GitHub settings and rulesets, tokens, Figma's login, and opening the Figma app with his session or unlocking his screen when a deploy needs the Figma menu. No agent has those.
-
-#### Who writes `franco-ok`
-
-Franco, or the coordinator (Tecnología) for him: Franco does not work in GitHub, and agreed on 2026-12-18 that the coordinator writes the comment with the shared account after he approves in Orca.
-
-- **Only after Franco approved that PR in Orca.** A general permission, or silence, is not enough: without an explicit approval of that PR, never. A push after the approval needs a new one.
-- **Only the coordinator.** No other agent writes it, not even when Franco says yes to it in a chat.
-- **Next to it goes a second comment** that says who writes it, when and where Franco approved, and what Franco said. It is separate because the `franco-ok` comment counts only when it holds nothing else.
 
 **Gaps-only merges.** Diseño may merge by hand, without `pr-merge.mjs`, a PR that changes only `CAPABILITY-GAPS.md`, with green checks (the three above), and tells Tecnología. Title the merge `<title> (#N)`. A PR that touches any other file goes through the script.
 
@@ -108,7 +100,7 @@ Franco, or the coordinator (Tecnología) for him: Franco does not work in GitHub
 
 Every agent uses Franco's GitHub account, so GitHub and the script see one person. The script can't tell apart:
 
-- a `franco-ok` written by Franco from one written by an agent, or an approval in Orca from none. **No agent writes `franco-ok` except the coordinator, as [above](#who-writes-franco-ok).** The merge commit records the link to the comment (`Franco-OK: <url>`), not a claim that Franco wrote or approved it;
+- a `franco-ok` written by Franco from one written by an agent. **An agent never writes `franco-ok`, not even when Franco says yes in a chat: he comments it himself.** The merge commit records the link to the comment (`Franco-OK: <url>`), not a claim that Franco wrote it;
 - a review by another session from one the author wrote with an invented session id, and a `Protected-Paths: checked` written without reading the files;
 - a merge through `pr-merge.mjs` from one with `gh pr merge` or the web. Those lack the `Merged-By-Session` trailer, and `ops-log.mjs` lists them as merged by hand, or as `gaps-only` when the commit changes only `CAPABILITY-GAPS.md`. That label says which files changed, not who merged or whether the checks were green.
 

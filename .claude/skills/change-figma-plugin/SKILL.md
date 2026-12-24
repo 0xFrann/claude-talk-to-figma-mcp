@@ -45,7 +45,7 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 - Commit `type(area): what changes` in English. Push the branch to `origin`.
 - `gh pr create -R 0xFrann/claude-talk-to-figma-mcp --base main` (the `-R` matters: the repo is a fork). Body in plain Spanish: what it does, how it was tested, what has to restart after merging (relay, plugin).
 - End the body with `Author-Session: orca_session_id:<uuid>` (the uuid is `$ORCA_AGENT_SESSION_ID`).
-- Get a review from another agent session (AGENTS.md, "Reviewing a PR"). When checks are green and `Review OK <head sha>` is in, merge with `node scripts/pr-merge.mjs <n>`. If it refuses, do what it says. Protected paths (relay, protocol, autolaunch, session keeper, CI, `package.json`, the ops scripts) need the reviewer to add `Protected-Paths: checked` to its `Review OK`; you don't wait for Franco. Only upstream merges need his `franco-ok <full head sha>`; never write it yourself (only the coordinator may, after he approved that PR in Orca: `docs/ops.md`).
+- Get a review from another agent session (AGENTS.md, "Reviewing a PR"). When checks are green and `Review OK <head sha>` is in, merge with `node scripts/pr-merge.mjs <n>`. If it refuses, do what it says. Protected paths (relay, protocol, autolaunch, session keeper, CI, `package.json`, the ops scripts) need the reviewer to add `Protected-Paths: checked` to its `Review OK`; you don't wait for Franco. Only upstream merges need his `franco-ok <full head sha>`; never write it yourself.
 - As a dispatched worker, follow your coordinator: if the task says not to merge, report the PR ready and stop.
 
 ## 6. After the merge: reach the agents without breaking them

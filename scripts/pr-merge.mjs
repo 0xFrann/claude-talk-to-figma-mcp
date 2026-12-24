@@ -213,7 +213,7 @@ function main() {
 
   const upstream = upstreamCommits(pr);
   if (upstream === null) problems.push("could not compare the PR with upstream (git fetch failed)");
-  else if (upstream.length && !francoOk) problems.push(`it brings ${upstream.length} upstream commit(s); merges from upstream need Franco's approval and a comment with only "franco-ok ${head}" (who writes it: docs/ops.md)`);
+  else if (upstream.length && !francoOk) problems.push(`it brings ${upstream.length} upstream commit(s); merges from upstream need Franco: he writes a comment with only "franco-ok ${head}"`);
 
   if (problems.length) {
     console.error(`Refused to merge #${pr.number} (${pr.url}):\n${problems.map((p) => `  - ${p}`).join("\n")}`);
