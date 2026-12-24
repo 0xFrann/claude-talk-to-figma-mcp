@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { sendCommandToFigma } from "../utils/applied";
 import { coerceJson, coerceBoolean } from "../utils/schema-helpers";
+import { parseFileKey } from "../utils/connect-file";
 
 const VARIABLE_SCOPES = [
   "ALL_SCOPES", "TEXT_CONTENT", "CORNER_RADIUS", "WIDTH_HEIGHT", "GAP",
@@ -41,6 +42,17 @@ function jsonResult(summary: string, data: unknown) {
       },
     ],
   };
+}
+
+const deletionTargets = coerceJson(z.array(z.object({ id: z.string().min(1), name: z.string().min(1) })));
+
+interface DeleteVariablesResult {
+  dryRun: boolean;
+  target: { collections: unknown[]; variableCount: number };
+  canDelete?: boolean;
+  refusedBecause?: string | null;
+  inUse: boolean;
+  deleted?: { collections: number; variables: number };
 }
 
 /**
@@ -190,6 +202,40 @@ export function registerVariableTools(server: McpServer): void {
         return jsonResult(`${verb} mode ${result.modeId} in collection "${result.collectionName}"`, result);
       } catch (error) {
         return errorResult("Error setting variable mode", error);
+      }
+    }
+  );
+
+  // Delete Variables Tool
+  server.tool(
+    "delete_variables",
+    "Delete local variables, or whole variable collections with everything in them. A DRY RUN unless dryRun is false: it lists what would be deleted (variables, modes) and who uses it, and changes nothing. " +
+      "Needs the file and, for each thing, its id AND its exact name (get_variables gives both); if one does not match, nothing is deleted. " +
+      "Checks every page (loading them), styles, aliases from other variables, component properties, prototype actions, motion, and explicit modes on layers and pages. " +
+      "Deleting is refused if anything uses them (IN_USE; allowInUse overrides it and the answer lists what was left without its variable), if something could not be checked (NOT_CHECKED, no override), and for library collections. " +
+      "Other files that use them from a library are not visible from here: the answer says so. Returns the counts of the file before and after, read again from Figma. It holds the file's queue while it checks, up to timeLimitSeconds.",
+    {
+      file: z.string().describe("Link or fileKey of the Figma file to delete from. Refused with WRONG_FILE if the connected plugin is in another file"),
+      collections: deletionTargets.optional().describe("Whole collections to delete: [{id: 'VariableCollectionId:…', name: 'exact name'}]"),
+      variables: deletionTargets.optional().describe("Single variables to delete; their collection stays: [{id: 'VariableID:…', name: 'exact/name'}]"),
+      dryRun: coerceBoolean.optional().describe("Default true: only report. Pass false to delete"),
+      allowInUse: coerceBoolean.optional().describe("Default false. true deletes even if something in the file uses them"),
+      timeLimitSeconds: z.coerce.number().min(1).max(75).optional().describe("Time for the whole check (default 60). If it runs out, nothing is deleted"),
+    },
+    async ({ file, ...params }) => {
+      try {
+        const result = (await sendCommandToFigma("delete_variables", { ...params, fileKey: parseFileKey(file) })) as DeleteVariablesResult;
+        let summary: string;
+        if (result.dryRun) {
+          summary = `DRY RUN, nothing was deleted. It would delete ${result.target.collections.length} collection(s) and ${result.target.variableCount} variable(s). ` +
+            (result.canDelete ? "Repeat with dryRun: false to delete." : `It would be refused: ${result.refusedBecause}.`);
+        } else {
+          summary = `Deleted ${result.deleted?.collections} collection(s) and ${result.deleted?.variables} variable(s), confirmed by reading the file again.` +
+            (result.inUse ? " They were in use: leftWithoutVariable lists what lost its variable." : "");
+        }
+        return { content: [{ type: "text" as const, text: `${summary}\n${JSON.stringify(result)}` }] };
+      } catch (error) {
+        return { ...errorResult("Error deleting variables", error), isError: true };
       }
     }
   );

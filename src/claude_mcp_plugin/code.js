@@ -2521,6 +2521,8 @@ async function runCommand(command, params) {
       return await switchVariableMode(params);
     case "create_variable_collection":
       return await createVariableCollection(params);
+    case "delete_variables":
+      return await deleteVariables(params);
     case "set_variable_mode":
       return await setVariableMode(params);
     case "bind_text_style_variables":
@@ -9135,6 +9137,555 @@ async function setVariableMode(params) {
     defaultModeId: collection.defaultModeId,
     modes: collection.modes
   };
+}
+
+// ── delete_variables ────────────────────────────────────────────────────────
+// WHY: the relay gives a command 120 s (90 s at least). The whole check ends before that, so an agent is never
+// told that the command timed out while the plugin goes on and deletes.
+const DELETE_VARIABLES_DEFAULT_SECONDS = 60;
+const DELETE_VARIABLES_MAX_SECONDS = 75;
+const DELETE_VARIABLES_REREAD_MS = 10000;
+const DELETE_VARIABLES_SLICE = 500;
+const DELETE_VARIABLES_ROWS_BUDGET = 15000;
+const DELETE_VARIABLES_USES_BUDGET = 20000;
+const DELETE_VARIABLES_MAX_UNCHECKED = 20;
+const DELETE_VARIABLES_NAME_MAX = 200;
+// INVARIANT: everything that can hold a variable. `boundVariables` alone misses paints of text ranges, prototype
+// actions, motion and the values of an instance's properties.
+const VARIABLE_NODE_FIELDS = [
+  "boundVariables", "componentProperties", "fills", "strokes", "effects", "layoutGrids", "prototypeBackgrounds",
+  "reactions", "animationStyles", "manualKeyframeTracks"
+];
+const VARIABLE_STYLE_FIELDS = ["paints", "effects", "layoutGrids", "animationEntries"];
+
+function shortName(name) {
+  const text = String(name);
+  return text.length > DELETE_VARIABLES_NAME_MAX ? text.slice(0, DELETE_VARIABLES_NAME_MAX) + "…" : text;
+}
+
+function withinTime(promise, ms, what) {
+  let timer;
+  const timeout = new Promise(function (resolve, reject) {
+    timer = setTimeout(function () { reject(new Error(what + ": time limit reached")); }, Math.max(ms, 0));
+  });
+  const done = function () { clearTimeout(timer); };
+  return Promise.race([promise, timeout]).then(
+    function (value) { done(); return value; },
+    function (error) { done(); throw error; }
+  );
+}
+
+// Calls onRef(kind, id) for every variable or collection named anywhere inside a value read from Figma.
+function eachVariableRef(value, onRef) {
+  if (value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    value.forEach(function (item) { eachVariableRef(item, onRef); });
+    return;
+  }
+  if (isVariableAlias(value)) {
+    onRef("variable", value.id);
+    return;
+  }
+  Object.keys(value).forEach(function (key) {
+    const inner = value[key];
+    if (key === "variableId" && typeof inner === "string") onRef("variable", inner);
+    else if (key === "variableCollectionId" && typeof inner === "string") onRef("collection", inner);
+    else eachVariableRef(inner, onRef);
+  });
+}
+
+function requestedTargets(list, param) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw new Error("Invalid " + param + " parameter: pass a list of {id, name}");
+  return list.map(function (item, i) {
+    if (!item || typeof item.id !== "string" || !item.id || typeof item.name !== "string" || !item.name) {
+      throw new Error("Missing id or name in " + param + "[" + i + "]: both are needed. Nothing was deleted");
+    }
+    return item;
+  });
+}
+
+async function readLocalVariables(ms) {
+  const read = await withinTime(Promise.all([
+    figma.variables.getLocalVariableCollectionsAsync(), figma.variables.getLocalVariablesAsync()
+  ]), ms, "reading the variables of the file");
+  return { collections: read[0].slice(), variables: read[1].slice() };
+}
+
+// What was asked for, found by id in this file and with the name it has here. Any mismatch refuses everything.
+async function matchTargets(wanted, local, deadline) {
+  const problems = [];
+  const describe = async function (kind, item) {
+    const get = kind === "collection" ? "getVariableCollectionByIdAsync" : "getVariableByIdAsync";
+    let found = null;
+    try {
+      found = await withinTime(figma.variables[get](item.id), deadline - Date.now(), kind + " " + item.id);
+    } catch (error) {
+      found = null;
+    }
+    return found && found.remote
+      ? `${kind} ${item.id} ("${shortName(found.name)}") comes from a library: delete it in the library's own file`
+      : `${kind} ${item.id} ("${shortName(item.name)}") is not in this file`;
+  };
+  const match = async function (kind, list, all) {
+    const found = [];
+    for (const item of list) {
+      const target = all.filter(function (one) { return one.id === item.id; })[0];
+      if (!target) problems.push(await describe(kind, item));
+      else if (target.remote) problems.push(`${kind} ${item.id} comes from a library: delete it in the library's own file`);
+      else if (target.name !== item.name) {
+        problems.push(`${kind} ${item.id} is named "${shortName(target.name)}" here, not "${shortName(item.name)}"`);
+      } else if (found.indexOf(target) === -1) found.push(target);
+    }
+    return found;
+  };
+  const collections = await match("collection", wanted.collections, local.collections);
+  const listed = await match("variable", wanted.variables, local.variables);
+  collections.forEach(function (collection) {
+    if (collection.isExtension) problems.push(`collection ${collection.id} ("${shortName(collection.name)}") extends another collection: this tool does not delete extended collections`);
+    local.collections.forEach(function (other) {
+      if (other.id !== collection.id && (other.parentVariableCollectionId === collection.id || other.rootVariableCollectionId === collection.id)) {
+        problems.push(`collection ${collection.id} ("${shortName(collection.name)}") is extended by "${shortName(other.name)}" (${other.id})`);
+      }
+    });
+  });
+  if (problems.length) throw new Error("NOT_MATCHED: nothing was deleted. " + problems.join("; "));
+  const whole = collections.map(function (collection) { return collection.id; });
+  const variables = local.variables.filter(function (variable) {
+    return whole.indexOf(variable.variableCollectionId) !== -1 || listed.indexOf(variable) !== -1;
+  });
+  return {
+    collections: collections,
+    listed: listed.filter(function (variable) { return whole.indexOf(variable.variableCollectionId) === -1; }),
+    variables: variables
+  };
+}
+
+// EXTERNAL: what comes back from a library names a variable of this file by its key ("VariableID:<key>/1:2"), not by its id.
+function targetLookup(targets) {
+  const byId = {};
+  const byKey = {};
+  targets.forEach(function (target) {
+    byId[target.id] = target;
+    if (target.key) byKey[target.key] = target;
+  });
+  return function (id) {
+    if (Object.prototype.hasOwnProperty.call(byId, id)) return byId[id];
+    const key = /^[A-Za-z]+:([^/]+)\//.exec(id);
+    return key && Object.prototype.hasOwnProperty.call(byKey, key[1]) ? byKey[key[1]] : null;
+  };
+}
+
+function createUsageReport(targets) {
+  const variableOf = targetLookup(targets.variables);
+  const collectionOf = targetLookup(targets.collections);
+  const report = {
+    totals: { layers: 0, pages: 0, styles: 0, variables: 0, collections: 0 },
+    uses: [], usesOmitted: 0, usersOf: {},
+    checked: { pages: 0, pagesInFile: figma.root.children.length, layers: 0, styles: 0, variables: 0 },
+    notChecked: [], notCheckedCount: 0
+  };
+  let chars = 0;
+  report.missed = function (what, error) {
+    report.notCheckedCount++;
+    if (report.notChecked.length < DELETE_VARIABLES_MAX_UNCHECKED) {
+      report.notChecked.push(what + ": " + (typeof error === "string" ? error : errorText(error)));
+    }
+  };
+  // Collects the uses of one layer, style, variable or collection, and counts it once.
+  report.user = function (total, about) {
+    const uses = [];
+    const seen = {};
+    const add = function (field, target, mode) {
+      const id = field + " " + target.id;
+      if (seen[id]) return;
+      seen[id] = true;
+      if (!seen[target.id]) report.usersOf[target.id] = (report.usersOf[target.id] || 0) + 1;
+      seen[target.id] = true;
+      const use = { field: field };
+      use[collectionOf(target.id) === target ? "collection" : "variable"] = shortName(target.name);
+      if (mode) use.mode = mode;
+      uses.push(use);
+    };
+    return {
+      value: function (field, value) {
+        eachVariableRef(value, function (kind, id) {
+          const target = kind === "variable" ? variableOf(id) : collectionOf(id);
+          if (target) add(field, target);
+        });
+      },
+      // One entry per bound field, under the field's own name.
+      bound: function (bindings) {
+        const self = this;
+        Object.keys(bindings || {}).forEach(function (key) { self.value(key === "textRangeFills" ? "fills" : key, bindings[key]); });
+      },
+      modes: function (modes) {
+        Object.keys(modes || {}).forEach(function (id) {
+          const collection = collectionOf(id);
+          if (!collection) return;
+          const mode = collection.modes.filter(function (m) { return m.modeId === modes[id]; })[0];
+          add("explicitVariableModes", collection, mode ? mode.name : modes[id]);
+        });
+      },
+      end: function () {
+        if (!uses.length) return;
+        report.totals[total]++;
+        const row = Object.assign({}, about(), { uses: uses });
+        const size = JSON.stringify(row).length + 1;
+        if (report.uses.length && chars + size > DELETE_VARIABLES_USES_BUDGET) report.usesOmitted++;
+        else {
+          chars += size;
+          report.uses.push(row);
+        }
+      }
+    };
+  };
+  return report;
+}
+
+function readVariableUsesOfNode(node, page, report) {
+  const isPage = node.type === "PAGE";
+  const user = report.user(isPage ? "pages" : "layers", function () {
+    const about = { kind: isPage ? "page" : "layer", id: node.id, name: shortName(node.name) };
+    if (!isPage) Object.assign(about, { type: node.type, page: shortName(page.name) });
+    return about;
+  });
+  const read = function (field, work) {
+    try {
+      work();
+    } catch (error) {
+      if (isGone(node)) return;
+      report.missed(`${field} of ${node.type} ${node.id} on page "${shortName(page.name)}"`, error);
+    }
+  };
+  let mixedFills = false;
+  VARIABLE_NODE_FIELDS.forEach(function (field) {
+    read(field, function () {
+      if (!(field in node)) return;
+      const value = node[field];
+      if (field === "fills" && typeof value === "symbol") mixedFills = true;
+      if (field === "boundVariables") user.bound(value);
+      else user.value(field, value);
+    });
+  });
+  read("explicitVariableModes", function () { user.modes(node.explicitVariableModes); });
+  if (node.type === "TEXT") {
+    read("text ranges", function () {
+      node.getStyledTextSegments(["fills", "boundVariables"]).forEach(function (segment) {
+        user.value("fills", segment.fills);
+        user.bound(segment.boundVariables);
+      });
+    });
+  } else if (mixedFills) {
+    read("vector regions", function () { user.value("fills", node.vectorNetwork.regions); });
+  }
+  // EXTERNAL: a variant throws when its definitions are read; its set has them.
+  if (node.type === "COMPONENT_SET" || node.type === "COMPONENT" && !(node.parent && node.parent.type === "COMPONENT_SET")) {
+    read("componentPropertyDefinitions", function () { user.value("componentPropertyDefinitions", node.componentPropertyDefinitions); });
+  }
+  user.end();
+}
+
+// pause === null walks without giving control back, so nothing in the file can change until the caller goes on.
+async function readVariableUses(report, targets, local, styles, unloaded, deadline, pause) {
+  const own = {};
+  targets.variables.concat(targets.collections).forEach(function (target) { own[target.id] = true; });
+
+  styles.forEach(function (style) {
+    const user = report.user("styles", function () { return { kind: "style", id: style.id, name: shortName(style.name), type: style.type }; });
+    try {
+      user.bound(style.boundVariables);
+      VARIABLE_STYLE_FIELDS.forEach(function (field) { if (field in style) user.value(field, style[field]); });
+      report.checked.styles++;
+    } catch (error) {
+      report.missed(`style ${style.id}`, error);
+    }
+    user.end();
+  });
+
+  const collectionName = {};
+  local.collections.forEach(function (collection) { collectionName[collection.id] = shortName(collection.name); });
+  local.variables.forEach(function (variable) {
+    if (own[variable.id]) return;
+    const user = report.user("variables", function () {
+      return { kind: "variable", id: variable.id, name: shortName(variable.name), collection: collectionName[variable.variableCollectionId] };
+    });
+    try {
+      user.value("alias", variable.valuesByMode);
+      report.checked.variables++;
+    } catch (error) {
+      report.missed(`variable ${variable.id}`, error);
+    }
+    user.end();
+  });
+  local.collections.forEach(function (collection) {
+    if (own[collection.id]) return;
+    const user = report.user("collections", function () { return { kind: "collection", id: collection.id, name: shortName(collection.name) }; });
+    try {
+      const overrides = collection.variableOverrides || {};
+      Object.keys(overrides).forEach(function (id) {
+        user.value("variableOverrides", { variableId: id });
+        user.value("variableOverrides", overrides[id]);
+      });
+    } catch (error) {
+      report.missed(`collection ${collection.id}`, error);
+    }
+    user.end();
+  });
+  targets.collections.forEach(function (collection) {
+    const missing = collection.variableIds.filter(function (id) { return !own[id]; });
+    if (missing.length) report.missed(`collection ${collection.id}`, "it lists variables that Figma does not return: " + missing.slice(0, 5).join(", "));
+  });
+
+  let previousSkip = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = false;
+  try {
+    const pages = figma.root.children.slice();
+    report.checked.pagesInFile = pages.length;
+    let sinceStop = 0;
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      const label = `page "${shortName(page.name)}" (${page.id})`;
+      if (unloaded[page.id]) {
+        report.missed(label, unloaded[page.id]);
+        continue;
+      }
+      const stack = [page];
+      let opened = true;
+      while (stack.length) {
+        if (++sinceStop >= DELETE_VARIABLES_SLICE) {
+          sinceStop = 0;
+          if (Date.now() >= deadline) {
+            report.missed(label + (i + 1 < pages.length ? ` and ${pages.length - i - 1} more pages` : ""), "time limit reached");
+            return;
+          }
+          if (pause) {
+            figma.skipInvisibleInstanceChildren = previousSkip;
+            try {
+              await pause();
+            } finally {
+              previousSkip = figma.skipInvisibleInstanceChildren;
+              figma.skipInvisibleInstanceChildren = false;
+            }
+          }
+        }
+        const node = stack.pop();
+        if (isGone(node)) continue;
+        readVariableUsesOfNode(node, page, report);
+        if (node !== page) report.checked.layers++;
+        try {
+          const kids = "children" in node ? node.children || [] : [];
+          for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+        } catch (error) {
+          if (!isGone(node)) report.missed(node === page ? label : `the layers inside ${node.id}, ${label}`, error);
+          if (node === page) opened = false;
+        }
+      }
+      if (opened) report.checked.pages++;
+    }
+  } finally {
+    figma.skipInvisibleInstanceChildren = previousSkip;
+  }
+}
+
+async function loadPagesForVariables(deadline) {
+  const unloaded = {};
+  for (const page of figma.root.children.slice()) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      unloaded[page.id] = "not loaded: time limit reached";
+      continue;
+    }
+    try {
+      await withinTime(Promise.resolve(loadIfPage(page)), left, "loading it");
+    } catch (error) {
+      unloaded[page.id] = "not loaded: " + errorText(error);
+    }
+  }
+  return unloaded;
+}
+
+async function localStylesForVariables(unread, deadline) {
+  const styles = [];
+  const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
+  if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
+  for (const getter of getters) {
+    try {
+      (await withinTime(figma[getter](), deadline - Date.now(), "reading")).forEach(function (style) { styles.push(style); });
+    } catch (error) {
+      unread.push([getter.slice("getLocal".length, -"Async".length), error]);
+    }
+  }
+  return styles;
+}
+
+async function publishStatusOf(collection, deadline) {
+  try {
+    return await withinTime(collection.getPublishStatusAsync(), Math.min(5000, deadline - Date.now()), "publish status");
+  } catch (error) {
+    return "unknown";
+  }
+}
+
+function describeTargets(targets, usersOf, statuses) {
+  const rows = [];
+  let chars = 0;
+  let omitted = 0;
+  targets.variables.forEach(function (variable) {
+    const row = [variable.id, shortName(variable.name), variable.resolvedType, variable.variableCollectionId, usersOf[variable.id] || 0];
+    const size = JSON.stringify(row).length + 1;
+    if (rows.length && chars + size > DELETE_VARIABLES_ROWS_BUDGET) omitted++;
+    else {
+      chars += size;
+      rows.push(row);
+    }
+  });
+  const out = {
+    collections: targets.collections.map(function (collection) {
+      return {
+        id: collection.id, name: shortName(collection.name),
+        modes: collection.modes.map(function (mode) { return { modeId: mode.modeId, name: mode.name }; }),
+        variables: targets.variables.filter(function (variable) { return variable.variableCollectionId === collection.id; }).length,
+        publishStatus: statuses[collection.id]
+      };
+    }),
+    variableCount: targets.variables.length,
+    variableColumns: ["id", "name", "type", "collectionId", "users"],
+    variables: rows
+  };
+  if (omitted) out.variablesOmitted = omitted;
+  return out;
+}
+
+function localCounts(local) {
+  return { collections: local.collections.length, variables: local.variables.length };
+}
+
+// What is really gone, from a new read of the file.
+function deletedOf(targets, local) {
+  const here = {};
+  local.collections.concat(local.variables).forEach(function (one) { here[one.id] = true; });
+  const split = function (list) {
+    const row = function (one) { return { id: one.id, name: one.name }; };
+    return {
+      gone: list.filter(function (one) { return !here[one.id]; }).map(row),
+      left: list.filter(function (one) { return here[one.id]; }).map(row)
+    };
+  };
+  return { collections: split(targets.collections), variables: split(targets.variables) };
+}
+
+async function deleteVariables(params) {
+  assertVariablesApi();
+  const p = params || {};
+  if (!p.fileKey) throw new Error("Missing fileKey parameter: say in which file to delete");
+  checkExpectedFile({ expectedFileKey: p.fileKey });
+  const wanted = { collections: requestedTargets(p.collections, "collections"), variables: requestedTargets(p.variables, "variables") };
+  if (!wanted.collections.length && !wanted.variables.length) {
+    throw new Error("Missing collections or variables parameter: pass what to delete as a list of {id, name}");
+  }
+  const dryRun = p.dryRun !== false;
+  const allowInUse = p.allowInUse === true;
+  const seconds = Math.min(Math.max(Number(p.timeLimitSeconds) || DELETE_VARIABLES_DEFAULT_SECONDS, 1), DELETE_VARIABLES_MAX_SECONDS);
+  const startedAt = Date.now();
+  const deadline = startedAt + seconds * 1000;
+
+  // Before loading any page: a wrong id or name should fail at once.
+  const initial = await readLocalVariables(deadline - Date.now());
+  const found = await matchTargets(wanted, initial, deadline);
+  const owners = found.collections.map(function (collection) { return collection.id; })
+    .concat(found.listed.map(function (variable) { return variable.variableCollectionId; }));
+  const statuses = {};
+  for (const collection of initial.collections) {
+    if (owners.indexOf(collection.id) !== -1) statuses[collection.id] = await publishStatusOf(collection, deadline);
+  }
+  const unloaded = await loadPagesForVariables(deadline);
+  const unread = [];
+  const styles = await localStylesForVariables(unread, deadline);
+  const local = await readLocalVariables(deadline - Date.now());
+  const targets = await matchTargets(wanted, local, deadline);
+
+  // INVARIANT: when deleting, there is no real wait from here to the last remove(): nobody can bind a variable in between.
+  const report = createUsageReport(targets);
+  unread.forEach(function (one) { report.missed(one[0], one[1]); });
+  await readVariableUses(report, targets, local, styles, unloaded, deadline, dryRun
+    ? function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+    : null);
+
+  const total = Object.keys(report.totals).reduce(function (sum, kind) { return sum + report.totals[kind]; }, 0);
+  const complete = report.notCheckedCount === 0;
+  const refusal = !complete
+    ? `NOT_CHECKED: ${report.notCheckedCount} thing(s) could not be checked, and not checked is not unused` +
+      (Date.now() >= deadline ? `. The time limit was ${seconds} s (timeLimitSeconds, up to ${DELETE_VARIABLES_MAX_SECONDS}); pages already loaded are faster the next time` : "")
+    : total && !allowInUse
+      ? "IN_USE: " + Object.keys(report.totals).filter(function (kind) { return report.totals[kind]; })
+        .map(function (kind) { return report.totals[kind] + " " + kind; }).join(", ") + " use what would be deleted (allowInUse deletes anyway)"
+      : null;
+  const published = Object.keys(statuses).filter(function (id) { return statuses[id] !== "UNPUBLISHED"; });
+  const answer = {
+    dryRun: dryRun,
+    file: { fileKey: figma.fileKey, name: figma.root.name },
+    target: describeTargets(targets, report.usersOf, statuses),
+    inUse: total > 0,
+    users: report.totals,
+    uses: report.uses,
+    complete: complete,
+    checked: report.checked,
+    notVisible: "This only sees the open file. Other files and branches that use these variables from a library are not checked" +
+      (published.length ? `; publish status here: ${published.map(function (id) { return id + " " + statuses[id]; }).join(", ")}, so other files may use them` : "; Figma says these collections are not published") + ".",
+    scanMs: Date.now() - startedAt
+  };
+  if (report.usesOmitted) answer.usesOmitted = report.usesOmitted;
+  if (!complete) Object.assign(answer, { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount });
+  if (dryRun) {
+    return Object.assign(answer, { canDelete: refusal === null, refusedBecause: refusal, before: localCounts(local) });
+  }
+  if (refusal) throw new Error(refusal + ". Nothing was deleted. " + JSON.stringify(answer));
+
+  const before = localCounts(local);
+  // Plain copies: a removed variable can no longer be read.
+  const plain = {
+    collections: targets.collections.map(function (one) { return { id: one.id, name: one.name }; }),
+    variables: targets.variables.map(function (one) { return { id: one.id, name: one.name }; })
+  };
+  const removed = [];
+  let failure = null;
+  for (const target of targets.collections.concat(targets.listed)) {
+    const row = plain.collections.concat(plain.variables).filter(function (one) { return one.id === target.id; })[0];
+    try {
+      target.remove();
+      removed.push(row);
+    } catch (error) {
+      failure = `${row.id} ("${row.name}"): ${errorText(error)}`;
+      break;
+    }
+  }
+
+  let after;
+  try {
+    after = await readLocalVariables(DELETE_VARIABLES_REREAD_MS);
+  } catch (error) {
+    throw new Error("NOT_CONFIRMED: the file could not be read again after deleting (" + errorText(error) + "). " + JSON.stringify({
+      figmaAcceptedDeleting: removed, failedAt: failure, before: before, users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
+    }));
+  }
+  const result = deletedOf(plain, after);
+  const leftOver = result.collections.left.concat(result.variables.left);
+  if (failure || leftOver.length) {
+    const any = result.collections.gone.length + result.variables.gone.length > 0;
+    throw new Error((any ? "PARTLY_DELETED" : "NOT_DELETED: nothing was deleted") + ": " + (failure ? "failed at " + failure : "Figma kept some of it") + ". " + JSON.stringify({
+      deleted: { collections: result.collections.gone, variables: result.variables.gone },
+      stillThere: { collections: result.collections.left, variables: result.variables.left },
+      before: before, after: localCounts(after), users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
+    }));
+  }
+  Object.assign(answer, {
+    deleted: { collections: result.collections.gone.length, variables: result.variables.gone.length },
+    before: before, after: localCounts(after)
+  });
+  answer.leftWithoutVariable = answer.uses;
+  delete answer.uses;
+  return answer;
 }
 
 // Apply a variable binding to a node property

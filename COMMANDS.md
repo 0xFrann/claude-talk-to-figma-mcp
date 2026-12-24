@@ -170,6 +170,7 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `set_variable` | Create or update a variable. Raw value or alias (`aliasOf: "gray/100"` or `value: {type:"VARIABLE_ALIAS", id}`), per mode (`modeId` / `modeName`), plus `description`, `scopes`, `hiddenFromPublishing`, `codeSyntax: {WEB, ANDROID, iOS}`. Update by `variableId` without repeating the value; with `variableId`, a different `name` renames it in place (id and bindings stay) | `color/surface` = alias of `gray/100` in Claro, `gray/900` in Oscuro |
 | `create_variable_collection` | New collection with named modes (`modes: ["Claro","Oscuro"]`; the first replaces "Mode 1") | Create a themed Semantic collection |
 | `set_variable_mode` | `add` / `rename` / `remove` a mode by `modeId` or `modeName` | Rename "Mode 1" → "Claro", add "Oscuro" |
+| `delete_variables` | Delete variables, or whole collections, by `file` + `id` + exact `name`. A dry run unless `dryRun: false`; refuses if anything in the file uses them, or if not everything could be checked | Remove a collection nobody uses |
 | `apply_variable_to_node` | Bind a variable to a node field (`fills/N/color`, `strokes/N/color`, `opacity`, `width`, `itemSpacing`, `padding*`, `padding` shorthand, `cornerRadius`, `strokeWeight`, …; typography fields on text nodes). Checks the variable type | Bind `radius/control` to a button's corner radius |
 | `switch_variable_mode` | Set the explicit mode of a collection on a node | Preview a frame in Oscuro |
 | `create_text_style` | Create a text style; optional `paragraphSpacing` and `variables` (bind fields right away) | `Body/Regular` bound to `font/size/md` |
@@ -181,6 +182,14 @@ New in these tools: `resize_node` works on sections; `set_node_properties` takes
 | `get_style_consumers` | Nodes that use a style (`id`, `name`, `type`, `page`, `fields`), without walking pages; `limit` (default 200) | Where is `Caption/Small` used? |
 
 Notes:
+- `delete_variables`: `{file, collections: [{id, name}], variables: [{id, name}], dryRun, allowInUse, timeLimitSeconds}`.
+  - **Two files can have a collection with the same name and the same id** (a duplicated file). `file` (link or `fileKey`) says which one you mean: with the plugin in another file it answers `WRONG_FILE`. If an id is not there, or has another name, it answers `NOT_MATCHED`. Either way nothing is deleted.
+  - Without `dryRun: false` it only reports: `target` (collections with their modes, variables with how many use each), `users` (totals), `uses` (who, and in which field), `canDelete` and `refusedBecause`.
+  - It checks the layers of every page (loads them; hidden ones and the ones inside instances too), local styles, aliases from other variables, component properties, prototype actions, motion, and, for a whole collection, the explicit modes of layers and pages. Any use answers `IN_USE`. `allowInUse: true` deletes anyway and `leftWithoutVariable` says what lost its variable. In Figma those layers keep the variable's last value, and `boundVariables` still names the deleted id.
+  - A page that does not load, a property Figma does not let it read, or no time left (`timeLimitSeconds`, 60 by default, 75 at most) answers `NOT_CHECKED`, also with `allowInUse`. Library collections and extended collections are always refused.
+  - **It can't see other files or branches** that use the variables from a published library; `notVisible` says so, with the publish status.
+  - `before` and `after` count what the file has, read again after deleting. If it stops half way it answers `PARTLY_DELETED` with what was deleted and what is still there. There is no undo from here.
+  - It holds the queue of the file while it checks. A real delete checks without pausing, so Figma does not respond in that file meanwhile: 13 s in a file with 80,000 layers.
 - A FLOAT variable bound to `opacity` is read by Figma as a percentage (45 = 45 %), not 0–1 like `node.opacity`. Confirm live before creating `opacity/*` tokens.
 - `fontWeight` takes FLOAT variables (400, 600); `fontFamily` and `fontStyle` take STRING variables (`"Inter"`, `"Semi Bold"`).
 - Modes per collection depend on the Figma plan (Professional 10, Organization 20). `addMode` fails with `Limited to N modes only` above the limit.
