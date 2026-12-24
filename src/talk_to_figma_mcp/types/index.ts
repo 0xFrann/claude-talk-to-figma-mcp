@@ -144,6 +144,7 @@ export type FigmaCommand =
   | "switch_variable_mode"
   | "create_variable_collection"
   | "set_variable_mode"
+  | "delete_variables"
   | "bind_text_style_variables"
   | "create_text_style"
   | "rename_style"
