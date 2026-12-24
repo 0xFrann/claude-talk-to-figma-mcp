@@ -9151,8 +9151,13 @@ const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
 // Longest work without giving Figma back to the person.
 const DELETE_VARIABLES_SLICE_MS = 30;
-// Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23).
+// Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23), but up to
+// a minute after when its tab is hidden (59 s, live 2026-12-24).
 const DELETE_VARIABLES_EVENT_MS = 1000;
+const DELETE_VARIABLES_LATE_EVENT_MS = 2000;
+const DELETE_VARIABLES_MARK = "delete_variables";
+const LATE_TIMER_MS = 100;
+const LATE_TIMERS_LAST_MS = 120000;
 const DELETE_VARIABLES_KEEP_MS = 15 * 60 * 1000;
 const DELETE_VARIABLES_ROWS_BUDGET = 15000;
 const DELETE_VARIABLES_USES_BUDGET = 20000;
@@ -9273,12 +9278,56 @@ function shortName(name) {
   return text.length > DELETE_VARIABLES_NAME_MAX ? text.slice(0, DELETE_VARIABLES_NAME_MAX) + "…" : text;
 }
 
+// EXTERNAL: in a tab hidden behind another, Chromium holds timers back: some come at once, others after a second or up to
+// a minute. So one late timer counts for a while. Figma's own answers are not held back, so there they do the work of a
+// timer. Live 2026-12-24.
+let lateTimerAt = null;
+let pendingTimer = null;
+
+function timersAreLate() {
+  return lateTimerAt !== null && Date.now() - lateTimerAt < LATE_TIMERS_LAST_MS;
+}
+
+function turnWithoutTimer() {
+  return figma.clientStorage.getAsync(DELETE_VARIABLES_MARK);
+}
+
+// Lets Figma attend the person, the messages of the UI and its own events, and goes on.
+async function giveTurn() {
+  if (!pendingTimer) {
+    const timer = { at: Date.now() };
+    pendingTimer = timer;
+    setTimeout(function () {
+      pendingTimer = null;
+      if (Date.now() - timer.at >= LATE_TIMER_MS) lateTimerAt = Date.now();
+    }, 0);
+  }
+  const mine = pendingTimer;
+  do {
+    await turnWithoutTimer();
+    if (pendingTimer === mine && Date.now() - mine.at >= LATE_TIMER_MS) lateTimerAt = Date.now();
+  } while (pendingTimer === mine && !timersAreLate());
+}
+
 function withinTime(promise, ms, what) {
+  const deadline = Date.now() + Math.max(ms, 0);
+  const late = function () { return new Error(what + ": time limit reached"); };
   let timer;
-  const timeout = new Promise(function (resolve, reject) {
-    timer = setTimeout(function () { reject(new Error(what + ": time limit reached")); }, Math.max(ms, 0));
-  });
-  const done = function () { clearTimeout(timer); };
+  let settled = false;
+  const timeout = timersAreLate()
+    ? (async function () {
+      while (!settled) {
+        if (Date.now() >= deadline) throw late();
+        await turnWithoutTimer();
+      }
+    })()
+    : new Promise(function (resolve, reject) {
+      timer = setTimeout(function () { reject(late()); }, Math.max(ms, 0));
+    });
+  const done = function () {
+    settled = true;
+    clearTimeout(timer);
+  };
   return Promise.race([promise, timeout]).then(
     function (value) { done(); return value; },
     function (error) { done(); throw error; }
@@ -9577,6 +9626,24 @@ function dropVariableCheck() {
   variableCheck = null;
 }
 
+// INVARIANT: true only when Figma has told of every change made before this call. No wait of a fixed time proves it, so it
+// leaves a mark of its own in the file, that nobody sees, and waits until Figma tells of it. Only for a real delete.
+async function hearEveryChange(check, deadline, turn) {
+  const before = check.marksHeard;
+  const markedAt = Date.now();
+  figma.root.setPluginData(DELETE_VARIABLES_MARK, String(Date.now()));
+  try {
+    while (check.marksHeard === before) {
+      if (Date.now() - markedAt >= DELETE_VARIABLES_LATE_EVENT_MS) lateTimerAt = Date.now();
+      if (Date.now() >= deadline) return false;
+      await turn();
+    }
+    return true;
+  } finally {
+    figma.root.setPluginData(DELETE_VARIABLES_MARK, "");
+  }
+}
+
 function layerOfId(id) {
   return id.slice(id.lastIndexOf(";") + 1);
 }
@@ -9585,12 +9652,15 @@ function layerOfId(id) {
 function variableCheckFor(key) {
   if (variableCheck && (variableCheck.key !== key || Date.now() - variableCheck.usedAt > DELETE_VARIABLES_KEEP_MS)) dropVariableCheck();
   if (!variableCheck) {
-    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map() };
+    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map(), marksHeard: 0, lastCheckMs: 0 };
     check.onChange = function (event) {
       if (Date.now() - check.usedAt > DELETE_VARIABLES_KEEP_MS && variableCheck === check) return dropVariableCheck();
       check.changes++;
       // Changes of styles come too, without a layer: styles are read in every last check.
-      event.documentChanges.forEach(function (change) { if (change.node) check.changed.set(change.id, change.node); });
+      event.documentChanges.forEach(function (change) {
+        if (change.id === figma.root.id) check.marksHeard++;
+        else if (change.node) check.changed.set(change.id, change.node);
+      });
     };
     figma.on("documentchange", check.onChange);
     variableCheck = check;
@@ -9836,7 +9906,8 @@ async function loadPagesForVariables(deadline) {
 }
 
 // Styles, variables and collections as they are at one moment. Read one after the other, a style made in between would
-// be missed. EXTERNAL: Figma answers all of these in the same turn; if a timer gets to run before, it did not.
+// be missed. EXTERNAL: Figma answers all of these in the same turn, before an answer of its storage asked first; if that
+// one comes before, it did not (also in a hidden tab, live 2026-12-24).
 async function readFinalState(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
@@ -9844,11 +9915,12 @@ async function readFinalState(deadline) {
   for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
     state = { styles: [], unread: [], local: null };
     let waited = false;
-    const timer = setTimeout(function () { waited = true; }, 0);
+    let reading = true;
+    turnWithoutTimer().then(function () { if (reading) waited = true; });
     const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
       return figma[getter]().then(null, function (error) { return { error: error }; });
     }))), deadline - Date.now(), "reading the styles of the file");
-    clearTimeout(timer);
+    reading = false;
     state.local = read[0];
     getters.forEach(function (getter, k) {
       const styles = read[k + 1];
@@ -9979,7 +10051,6 @@ async function checkAndDeleteVariables(p, wanted, progress) {
     times[name] = now - stageAt;
     stageAt = now;
   };
-  const wait = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
   let check = null;
   const stillWanted = function () {
     if (connectionLosses !== lossesAtStart) {
@@ -9989,9 +10060,9 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   };
   // Lets Figma attend the person and tell what changed.
   let waitedMs = 0;
-  const turn = async function (ms) {
+  const turn = async function () {
     const waitStart = Date.now();
-    await wait(ms || 0);
+    await giveTurn();
     waitedMs += Date.now() - waitStart;
     stillWanted();
     if (check) forgetChanged(check);
@@ -10021,7 +10092,12 @@ async function checkAndDeleteVariables(p, wanted, progress) {
       notVisible: "This only sees the open file. Other files and branches that use these variables from a library are not checked" +
         (published.length ? `; publish status here: ${published.map(function (id) { return id + " " + statuses[id]; }).join(", ")}, so other files may use them` : "; Figma says these collections are not published") + ".",
       scanMs: Date.now() - startedAt,
-      timesMs: times
+      timesMs: times,
+      figmaHidden: timersAreLate()
+        ? "Figma's tab is hidden behind another. Figma then tells of changes up to a minute late, so " + (dryRun
+          ? "a change of the last minute may be missing here; the real delete waits until it has heard of all of them"
+          : "a real delete can take a minute more") + ". With the file in front it is faster"
+        : undefined
     };
   };
   const refuse = function (refusal, answer, local) {
@@ -10029,6 +10105,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
     throw new Error(refusal + ". Nothing was deleted. " + JSON.stringify(answer));
   };
   // Time ran out. What was checked stays for the next call.
+  const outOfTime = `: time limit reached (${seconds} s)`;
   const unfinished = function (targets, local, at, why) {
     const report = createUsageReport(targets);
     let layersInUse = 0;
@@ -10037,7 +10114,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
       check.known.forEach(function (kept) { if (kept.refs.length) layersInUse++; });
     }
     const progressNow = { calls: check ? check.calls : 0, pages: at, pagesInFile: figma.root.children.length, layersKept: check ? check.known.size : 0, layersInUseSoFar: layersInUse };
-    return refuse(`NOT_CHECKED: the check is not finished, ${why}: time limit reached (${seconds} s). Call again with the same parameters: it goes on from here`,
+    return refuse(`NOT_CHECKED: the check is not finished, ${why}. Call again with the same parameters: it goes on from here`,
       Object.assign(answerFor(targets, report, false), { unfinished: true, inUse: layersInUse > 0, checked: progressNow }), local);
   };
 
@@ -10051,7 +10128,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
       else report.checked.pages++;
     });
     stage("loadPages");
-    if (Date.now() >= deadline) return unfinished(found, initial, 0, `${notLoaded.length} page(s) not loaded`);
+    if (Date.now() >= deadline) return unfinished(found, initial, 0, `${notLoaded.length} page(s) not loaded${outOfTime}`);
     return refuse(`NOT_CHECKED: ${notLoaded.length} page(s) could not be loaded, and not checked is not unused`,
       Object.assign(answerFor(found, report, false), { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount }), initial);
   }
@@ -10065,9 +10142,22 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   const read = await readLayersToKeep(check, targetFinder(found), deadline, turn, at);
   check.usedAt = Date.now();
   stage("layers");
-  if (!read) return unfinished(found, initial, at.pages, `${at.pages} of ${figma.root.children.length} pages read`);
+  if (!read) return unfinished(found, initial, at.pages, `${at.pages} of ${figma.root.children.length} pages read${outOfTime}`);
 
-  await turn(DELETE_VARIABLES_EVENT_MS); // what changed just now is told by the end of this
+  if (!dryRun) {
+    // WHY: gives up in time for the last check. Started without time enough, it would stop Figma for nothing.
+    const heard = await hearEveryChange(check, deadline - check.lastCheckMs, turn);
+    if (!heard) {
+      stage("events");
+      return unfinished(found, initial, at.pages, `every layer was read, but Figma has not told yet what changed since, and there is no time left in this call for the last check${check.lastCheckMs ? ` (about ${Math.ceil(check.lastCheckMs / 1000)} s)` : ""}`);
+    }
+  } else {
+    const eventsUntil = Math.min(Date.now() + DELETE_VARIABLES_EVENT_MS + LATE_TIMER_MS, deadline);
+    let waited = false;
+    setTimeout(function () { waited = true; }, DELETE_VARIABLES_EVENT_MS);
+    while (!waited && !timersAreLate() && Date.now() < eventsUntil) await turn();
+    if (!waited && Date.now() < deadline) lateTimerAt = Date.now();
+  }
   stage("events");
   const state = await readFinalState(deadline);
   stillWanted();
@@ -10087,8 +10177,9 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   const finished = await readVariableUses(report, targets, local, state.styles, check, deadline, dryRun ? turn : null, times);
   stage("lastCheck");
   check.usedAt = Date.now();
+  check.lastCheckMs = times.lastCheck - waitedMs;
   if (!finished) {
-    return unfinished(targets, local, at.pages, "every layer was read once but not the last check, which has to be done in one go" +
+    return unfinished(targets, local, at.pages, "every layer was read once but not the last check, which has to be done in one go" + outOfTime +
       (seconds < DELETE_VARIABLES_MAX_SECONDS ? ` (allow more time: timeLimitSeconds up to ${DELETE_VARIABLES_MAX_SECONDS})` : ""));
   }
 
@@ -10106,7 +10197,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   if (report.usesOmitted) answer.usesOmitted = report.usesOmitted;
   if (!complete) Object.assign(answer, { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount });
   if (dryRun) {
-    const stopSeconds = Math.max(1, Math.ceil((times.lastCheck - waitedMs) / 1000));
+    const stopSeconds = Math.max(1, Math.ceil(check.lastCheckMs / 1000));
     answer.deleteStopsFigma = { seconds: stopSeconds, note: `The real delete stops Figma in the window where the plugin runs, for about ${stopSeconds} s: it checks once more without pausing, so that nothing changes before it deletes. It is an estimate from this dry run` };
   }
   if (refusal) return refuse(refusal, answer, local);
@@ -10133,8 +10224,9 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   }
 
   // What somebody bound in the last moment before the check, which Figma tells only now.
-  await wait(DELETE_VARIABLES_EVENT_MS);
+  const heardLate = await hearEveryChange(check, Date.now() + DELETE_VARIABLES_LATE_EVENT_MS, giveTurn);
   const late = await usesInChanged(check, findDeleted, report.fieldsOfUser);
+  if (!heardLate) late.lastMomentNotChecked = "Figma has not told yet what changed in the last moment before the delete, so a layer bound then would not be named here";
   dropVariableCheck();
   let after;
   try {
@@ -10179,7 +10271,7 @@ async function usesInChanged(check, find, fieldsOfUser) {
       break;
     }
     if (Date.now() >= sliceEnd) {
-      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      await giveTurn();
       sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
     }
     const id = changed[i][0];
