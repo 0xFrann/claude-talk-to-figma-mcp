@@ -144,7 +144,7 @@ figma.ui.onmessage = async (msg) => {
       figma.notify(msg.message, msg.timeout ? { timeout: msg.timeout } : undefined);
       break;
     case "connection-lost":
-      connectionLosses++;
+      connectionLost();
       break;
     case "close-plugin":
       figma.closePlugin();
@@ -9149,7 +9149,11 @@ const DELETE_VARIABLES_DEFAULT_SECONDS = 60;
 const DELETE_VARIABLES_MAX_SECONDS = 75;
 const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
-const DELETE_VARIABLES_SLICE = 500;
+// Longest work without giving Figma back to the person.
+const DELETE_VARIABLES_SLICE_MS = 30;
+// Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23).
+const DELETE_VARIABLES_EVENT_MS = 1000;
+const DELETE_VARIABLES_KEEP_MS = 15 * 60 * 1000;
 const DELETE_VARIABLES_ROWS_BUDGET = 15000;
 const DELETE_VARIABLES_USES_BUDGET = 20000;
 const DELETE_VARIABLES_MAX_UNCHECKED = 20;
@@ -9214,11 +9218,23 @@ const VARIABLE_PART_PLACES = {
 };
 const VARIABLE_PARTS = { text: "TEXT_SUBLAYER", textBackground: "LABEL_SUBLAYER" };
 const VARIABLE_TEXT_RANGE_FIELDS = ["fills", "boundVariables", "textDecorationColor"];
-// Say again what another field says: named in the answer only when they are the only one to name a variable.
-const VARIABLE_REPEATED_FIELDS = ["backgrounds", "animations"];
+// Not read: "animations" is a copy of the keyframes with the variables already replaced by their values, and
+// "backgrounds" is the old name of "fills". Checked live 2026-12-23. A group and a page have only backgrounds.
+function isVariableCopy(field, places) {
+  return field === "animations" || field === "backgrounds" && places.indexOf("fills") !== -1;
+}
+// INVARIANT: these change without a documentchange event (local or remote, live 2026-12-23), so what was read of them
+// is never kept: they are read again in the last check. So is every property that this tool does not know.
+const VARIABLE_SILENT_FIELDS = ["animationStyles", "manualKeyframeTracks"];
+// Layers where each place was seen to give an event when a variable is bound, here or by somebody else. Any other
+// type is read whole in the last check.
+const VARIABLE_EVENT_TYPES = [
+  "FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE", "SLOT", "GROUP", "SECTION", "BOOLEAN_OPERATION", "RECTANGLE",
+  "ELLIPSE", "LINE", "POLYGON", "STAR", "VECTOR", "TEXT"
+];
 const VARIABLE_FIELD_LABELS = { textRangeFills: "fills", vectorNetwork: "fills" };
 // Properties of a layer that cannot keep a variable (the inferred ones are Figma's suggestions). explicitVariableModes
-// is read on its own. A property that is in none of these lists, so newer than them, is read too.
+// is read on its own, and variableConsumptionMap names what boundVariables names. A property that is in none of these lists, so newer than them, is read too.
 const VARIABLE_FREE_FIELDS = (
   "absoluteBoundingBox absoluteRenderBounds absoluteTransform annotations arcData attachedConnectors authorName " +
   "authorVisible autoRename availableInferredVariables backgroundStyleId blendMode booleanOperation " +
@@ -9248,7 +9264,7 @@ const VARIABLE_FREE_FIELDS = (
   "textAlignVertical textAutoResize textCase textDecoration textDecorationOffset textDecorationSkipInk " +
   "textDecorationStyle textDecorationThickness textPathStartData textStyleId textTruncation textWrapStyle " +
   "timelines topLeftRadius topRightRadius transform3d transformModifiers transformOrigin type " +
-  "variableWidthStrokeProperties variantGroupProperties variantProperties vectorPaths verticalPadding visible " +
+  "variableConsumptionMap variableWidthStrokeProperties variantGroupProperties variantProperties vectorPaths verticalPadding visible " +
   "widgetId widgetSyncedState width x y"
 ).split(" ");
 
@@ -9380,14 +9396,37 @@ function targetLookup(targets) {
   };
 }
 
-function createUsageReport(targets) {
+// Calls onRef(field, target) for what is named inside a value and find() knows.
+function createRefReader(find, onRef) {
+  const value = function (field, read) {
+    eachVariableRef(read, function (id) {
+      const target = find(id);
+      if (target) onRef(VARIABLE_FIELD_LABELS[field] || field, target);
+    });
+  };
+  return {
+    value: value,
+    // One entry per bound field, under the field's own name.
+    bound: function (bindings) {
+      Object.keys(bindings || {}).forEach(function (key) { value(key, bindings[key]); });
+    }
+  };
+}
+
+function targetFinder(targets) {
   const variableOf = targetLookup(targets.variables);
   const collectionOf = targetLookup(targets.collections);
+  return function (id) { return variableOf(id) || collectionOf(id); };
+}
+
+function createUsageReport(targets) {
+  const collectionOf = targetLookup(targets.collections);
   const report = {
+    find: targetFinder(targets),
     totals: { layers: 0, pages: 0, styles: 0, variables: 0, collections: 0 },
-    uses: [], usesOmitted: 0, usersOf: {},
+    uses: [], usesOmitted: 0, usersOf: {}, fieldsOfUser: {}, // fieldsOfUser: also the uses that do not fit in the list
     checked: { pages: 0, pagesInFile: figma.root.children.length, layers: 0, styles: 0, variables: 0 },
-    notChecked: [], notCheckedCount: 0, fieldsOfType: {}
+    notChecked: [], notCheckedCount: 0
   };
   let chars = 0;
   report.missed = function (what, error) {
@@ -9396,13 +9435,14 @@ function createUsageReport(targets) {
       report.notChecked.push(what + ": " + (typeof error === "string" ? error : errorText(error)));
     }
   };
+  report.inUse = function () { return Object.keys(report.totals).some(function (kind) { return report.totals[kind] > 0; }); };
   // Collects the uses of one layer, style, variable or collection, and counts it once.
   report.user = function (total, about) {
     const uses = [];
     const seen = {};
-    const add = function (field, target, mode, onlyIfNew) {
+    const add = function (field, target, mode) {
       const id = field + " " + target.id;
-      if (seen[id] || onlyIfNew && seen[target.id]) return;
+      if (seen[id]) return;
       seen[id] = true;
       if (!seen[target.id]) report.usersOf[target.id] = (report.usersOf[target.id] || 0) + 1;
       seen[target.id] = true;
@@ -9411,17 +9451,16 @@ function createUsageReport(targets) {
       if (mode) use.mode = mode;
       uses.push(use);
     };
+    const reader = createRefReader(report.find, function (field, target) { add(field, target); });
     return {
-      value: function (field, value, onlyIfNew) {
-        eachVariableRef(value, function (id) {
-          const target = variableOf(id) || collectionOf(id);
-          if (target) add(VARIABLE_FIELD_LABELS[field] || field, target, null, onlyIfNew);
+      value: reader.value,
+      bound: reader.bound,
+      // What readKeptPlaces found before: [[field, id of the target]].
+      again: function (refs) {
+        refs.forEach(function (ref) {
+          const target = report.find(ref[1]);
+          if (target) add(ref[0], target);
         });
-      },
-      // One entry per bound field, under the field's own name.
-      bound: function (bindings) {
-        const self = this;
-        Object.keys(bindings || {}).forEach(function (key) { self.value(key, bindings[key]); });
       },
       modes: function (modes) {
         Object.keys(modes || {}).forEach(function (id) {
@@ -9435,6 +9474,7 @@ function createUsageReport(targets) {
         if (!uses.length) return;
         report.totals[total]++;
         const row = Object.assign({}, about(), { uses: uses });
+        report.fieldsOfUser[row.id] = seen;
         const size = JSON.stringify(row).length + 1;
         if (report.uses.length && chars + size > DELETE_VARIABLES_USES_BUDGET) report.usesOmitted++;
         else {
@@ -9447,9 +9487,14 @@ function createUsageReport(targets) {
   return report;
 }
 
-// The places of the table, and any property Figma has that no list here knows. Its names come from the prototype.
-function variableFieldsOf(object, type, places, cache) {
-  if (cache[type]) return cache[type];
+// The places of the table: kept (Figma tells when they change) and silent; and any property Figma has that no list
+// here knows. Its names come from the prototype.
+const variableFieldsOfType = {};
+function variableFieldsOf(object, type) {
+  const cached = variableFieldsOfType[type];
+  if (cached) return cached;
+  const known = Object.prototype.hasOwnProperty.call(VARIABLE_PLACES, type);
+  const places = known ? VARIABLE_PLACES[type] : [];
   const extra = [];
   let proto = Object.getPrototypeOf(object);
   while (proto && Object.getPrototypeOf(proto)) {
@@ -9460,21 +9505,30 @@ function variableFieldsOf(object, type, places, cache) {
     });
     proto = Object.getPrototypeOf(proto);
   }
-  cache[type] = { places: places, extra: extra };
-  return cache[type];
+  const fields = {
+    known: known,
+    events: VARIABLE_EVENT_TYPES.indexOf(type) !== -1,
+    kept: places.filter(function (field) { return VARIABLE_SILENT_FIELDS.indexOf(field) === -1 && !isVariableCopy(field, places); }),
+    silent: places.filter(function (field) { return VARIABLE_SILENT_FIELDS.indexOf(field) !== -1; }),
+    extra: extra
+  };
+  fields.unused = { fields: fields, refs: [] };
+  variableFieldsOfType[type] = fields;
+  return fields;
 }
 
-// read(field, work) runs work and reports the field as not checked if it throws.
-function readVariablePlaces(object, places, user, read) {
+// read(field, work) runs work and reports the field as not checked if it throws. The caller reads apart (skip).
+function readVariablePlaces(object, places, user, read, skip) {
   const hasRanges = typeof object.getStyledTextSegments === "function";
   places.forEach(function (field) {
+    if (field === skip) return;
     read(field, function () {
       if (!(field in object)) return;
       const value = object[field];
       if (typeof value === "symbol" && (hasRanges && VARIABLE_TEXT_RANGE_FIELDS.indexOf(field) !== -1 ||
         field === "fills" && places.indexOf("vectorNetwork") !== -1)) return;
       if (field === "boundVariables") user.bound(value);
-      else if (!VARIABLE_PARTS[field]) user.value(field, value, VARIABLE_REPEATED_FIELDS.indexOf(field) !== -1);
+      else if (!VARIABLE_PARTS[field]) user.value(field, value);
       else if (value) readVariablePlaces(value, VARIABLE_PART_PLACES[VARIABLE_PARTS[field]], user, read);
     });
   });
@@ -9488,31 +9542,17 @@ function readVariablePlaces(object, places, user, read) {
   });
 }
 
-function readVariableUsesOfNode(node, page, report) {
-  const type = node.type;
-  const isPage = type === "PAGE";
-  const where = `${type} ${node.id} on page "${shortName(page.name)}"`;
-  const user = report.user(isPage ? "pages" : "layers", function () {
-    const about = { kind: isPage ? "page" : "layer", id: node.id, name: shortName(node.name) };
-    if (!isPage) Object.assign(about, { type: type, page: shortName(page.name) });
-    return about;
-  });
-  const read = function (field, work) {
-    try {
-      work();
-    } catch (error) {
-      report.missed(`${field} of ${where}`, error);
-    }
-  };
-  const known = Object.prototype.hasOwnProperty.call(VARIABLE_PLACES, type);
-  if (!known) report.missed(where, "a type of layer this tool does not know");
-  const fields = variableFieldsOf(node, type, known ? VARIABLE_PLACES[type] : [], report.fieldsOfType);
+function isVariant(node, type) {
+  return type === "COMPONENT" && node.parent && node.parent.type === "COMPONENT_SET";
+}
+
+// The places whose changes Figma tells of. withOutline: also the regions of a vector, slow to read for a big drawing.
+function readKeptPlaces(node, type, fields, user, read, withOutline) {
   // EXTERNAL: a variant throws when its definitions are read; its set has them.
-  const isVariant = type === "COMPONENT" && node.parent && node.parent.type === "COMPONENT_SET";
-  readVariablePlaces(node, isVariant
-    ? fields.places.filter(function (field) { return field !== "componentPropertyDefinitions"; })
-    : fields.places, user, read);
-  read("explicitVariableModes", function () { user.modes(node.explicitVariableModes); });
+  const variant = isVariant(node, type);
+  readVariablePlaces(node, fields.kept.filter(function (field) {
+    return !(variant && field === "componentPropertyDefinitions");
+  }), user, read, withOutline ? null : "vectorNetwork");
   if (type === "TABLE") {
     read("cells", function () {
       for (let row = 0; row < node.numRows; row++) {
@@ -9522,12 +9562,167 @@ function readVariableUsesOfNode(node, page, report) {
       }
     });
   }
-  fields.extra.forEach(function (field) { read(field, function () { user.value(field, node[field], true); }); });
+}
+
+// ── What a check keeps from one call to the next ──
+// known: id of a layer → { fields of its type, refs: [[field, id of the target]] found in its kept places }.
+// INVARIANT: only layers read whole, without an error, of a type in VARIABLE_EVENT_TYPES, and that Figma has not said
+// to have changed since. All the rest is read in the last check. Lives in memory: closing the plugin throws it away.
+let variableCheck = null;
+
+function dropVariableCheck() {
+  if (!variableCheck) return;
+  variableCheck.dropped = true;
+  figma.off("documentchange", variableCheck.onChange);
+  variableCheck = null;
+}
+
+function layerOfId(id) {
+  return id.slice(id.lastIndexOf(";") + 1);
+}
+
+// Needs every page loaded: without that Figma does not tell of changes.
+function variableCheckFor(key) {
+  if (variableCheck && (variableCheck.key !== key || Date.now() - variableCheck.usedAt > DELETE_VARIABLES_KEEP_MS)) dropVariableCheck();
+  if (!variableCheck) {
+    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map() };
+    check.onChange = function (event) {
+      if (Date.now() - check.usedAt > DELETE_VARIABLES_KEEP_MS && variableCheck === check) return dropVariableCheck();
+      check.changes++;
+      // Changes of styles come too, without a layer: styles are read in every last check.
+      event.documentChanges.forEach(function (change) { if (change.node) check.changed.set(change.id, change.node); });
+    };
+    figma.on("documentchange", check.onChange);
+    variableCheck = check;
+  }
+  variableCheck.usedAt = Date.now();
+  return variableCheck;
+}
+
+// Forgets what changed. A layer inside an instance ("I1:2;5:5") follows the instance and the layer it comes from, and
+// Figma does not always name it: it is forgotten when any of the layers in its id changed.
+function forgetChanged(check) {
+  if (!check.changed.size) return;
+  const layers = new Set();
+  check.changed.forEach(function (node, id) {
+    check.known.delete(id);
+    layers.add(layerOfId(id));
+  });
+  check.changed.clear();
+  check.known.forEach(function (kept, id) {
+    if (id.charAt(0) !== "I") return;
+    if (id.slice(1).split(";").some(function (part) { return layers.has(part); })) check.known.delete(id);
+  });
+}
+
+// WHY: vectorNetwork builds every point of the drawing (58 ms for 3,000, live 2026-12-23). Figma's JSON of the layer
+// lists only the regions with a fill of their own (1 ms). Copies in instances are read one by one: Figma's API refuses
+// to change the regions of a copy, but that nobody can do it from the editor is not proven.
+async function readOutline(node, user, deadline) {
+  let regions = null;
+  if (typeof node.exportAsync === "function") {
+    try {
+      const json = await withinTime(node.exportAsync({ format: "JSON_REST_V1" }), deadline - Date.now(), "regions");
+      const layer = json.document;
+      if (layer.id === node.id && layer.type === "VECTOR" && (layer.fillOverrideTable || typeof node.fills !== "symbol")) {
+        regions = layer.fillOverrideTable || {};
+      }
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+    }
+  }
+  user.value("vectorNetwork", regions || node.vectorNetwork);
+}
+
+// The long part: reads the layers that are not known yet, with pauses. False when time ran out first.
+async function readLayersToKeep(check, find, deadline, turn, at) {
+  const pages = figma.root.children.slice();
+  let sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+  for (at.pages = 0; at.pages < pages.length; at.pages++) {
+    let nodes = [];
+    try {
+      nodes = pages[at.pages].findAll(function () { return true; });
+    } catch (error) {
+      continue; // the last check reads it again, and says so
+    }
+    for (const node of nodes) {
+      const now = Date.now();
+      if (now >= deadline) return false;
+      if (now >= sliceEnd) {
+        await turn();
+        sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+      }
+      try {
+        const id = node.id;
+        if (check.known.has(id)) continue;
+        const type = node.type;
+        const fields = variableFieldsOf(node, type);
+        if (!fields.events) continue;
+        const refs = [];
+        const user = createRefReader(find, function (field, target) { refs.push([field, target.id]); });
+        const changes = check.changes;
+        readKeptPlaces(node, type, fields, user, function (field, work) { work(); }, false);
+        if (fields.kept.indexOf("vectorNetwork") !== -1) await readOutline(node, user, deadline);
+        if (check.changes === changes) check.known.set(id, refs.length ? { fields: fields, refs: refs } : fields.unused);
+      } catch (error) {
+        // Not kept: the last check reads it again, and says what could not be read.
+      }
+    }
+  }
+  return Date.now() < deadline;
+}
+
+function isEmptyValue(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.length === 0;
+  for (const key in value) return false;
+  return true;
+}
+
+// WHY: the last check before a delete stops Figma, and nearly every layer has nothing to say in it.
+function hasNothingNew(node, kept, withModes) {
+  const fields = kept.fields;
+  if (kept.refs.length || fields.extra.length) return false;
+  for (let i = 0; i < fields.silent.length; i++) {
+    if (!isEmptyValue(node[fields.silent[i]])) return false;
+  }
+  return !withModes || isEmptyValue(node.explicitVariableModes);
+}
+
+function readLayerNow(node, page, report, check, withModes) {
+  const kept = check.known.get(node.id);
+  if (kept && hasNothingNew(node, kept, withModes)) return;
+  const type = node.type;
+  const isPage = type === "PAGE";
+  const where = function () { return `${type} ${node.id} on page "${shortName(page.name)}"`; };
+  const user = report.user(isPage ? "pages" : "layers", function () {
+    const about = { kind: isPage ? "page" : "layer", id: node.id, name: shortName(node.name) };
+    if (!isPage) Object.assign(about, { type: type, page: shortName(page.name) });
+    return about;
+  });
+  const read = function (field, work) {
+    try {
+      work();
+    } catch (error) {
+      report.missed(`${field} of ${where()}`, error);
+    }
+  };
+  const fields = variableFieldsOf(node, type);
+  if (!fields.known) report.missed(where(), "a type of layer this tool does not know");
+  if (kept) user.again(kept.refs);
+  else readKeptPlaces(node, type, fields, user, read, true);
+  fields.silent.concat(fields.extra).forEach(function (field) {
+    read(field, function () { user.value(field, node[field]); });
+  });
+  if (withModes) read("explicitVariableModes", function () { user.modes(node.explicitVariableModes); });
   user.end();
 }
 
-// pause === null walks without giving control back, so nothing in the file can change until the caller goes on.
-async function readVariableUses(report, targets, local, styles, unloaded, deadline, pause) {
+// Everything that can use the targets, as it is now. turn === null reads without giving control back, so nothing in the
+// file can change until the caller goes on. False when time ran out first.
+async function readVariableUses(report, targets, local, styles, check, deadline, turn, times) {
+  let startedAt = Date.now();
   const own = {};
   targets.variables.concat(targets.collections).forEach(function (target) { own[target.id] = true; });
 
@@ -9547,6 +9742,8 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
     }
     user.end();
   });
+  times.styles = Date.now() - startedAt;
+  startedAt = Date.now();
 
   const collectionName = {};
   local.collections.forEach(function (collection) { collectionName[collection.id] = shortName(collection.name); });
@@ -9579,64 +9776,46 @@ async function readVariableUses(report, targets, local, styles, unloaded, deadli
   });
   targets.collections.forEach(function (collection) {
     const missing = collection.variableIds.filter(function (id) { return !own[id]; });
-    if (missing.length) report.missed(`collection ${collection.id}`, "it lists variables that Figma does not return: " + missing.slice(0, 5).join(", "));
+    if (missing.length) report.missed(`collection ${collection.id}`, "it lists variables that Figma does not return: " + missing.slice(0, 5).join(", ") + (missing.length > 5 ? ` and ${missing.length - 5} more` : ""));
   });
+  times.variables = Date.now() - startedAt;
+  startedAt = Date.now();
 
-  let previousSkip = figma.skipInvisibleInstanceChildren;
+  const withModes = targets.collections.length > 0;
+  const pages = figma.root.children.slice();
+  report.checked.pagesInFile = pages.length;
+  let sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
   let paused = false;
-  figma.skipInvisibleInstanceChildren = false;
-  try {
-    const pages = figma.root.children.slice();
-    report.checked.pagesInFile = pages.length;
-    let sinceStop = 0;
-    for (let i = 0; i < pages.length; i++) {
-      const page = pages[i];
-      const label = `page "${shortName(page.name)}" (${page.id})`;
-      if (unloaded[page.id]) {
-        report.missed(label, unloaded[page.id]);
-        continue;
-      }
-      const stack = [page];
-      let opened = true;
-      while (stack.length) {
-        if (++sinceStop >= DELETE_VARIABLES_SLICE) {
-          sinceStop = 0;
-          if (Date.now() >= deadline) {
-            report.missed(label + (i + 1 < pages.length ? ` and ${pages.length - i - 1} more pages` : ""), "time limit reached");
-            return;
-          }
-          if (pause) {
-            figma.skipInvisibleInstanceChildren = previousSkip;
-            paused = true;
-            try {
-              await pause();
-            } finally {
-              previousSkip = figma.skipInvisibleInstanceChildren;
-              figma.skipInvisibleInstanceChildren = false;
-            }
-          }
-        }
-        const node = stack.pop();
-        try {
-          // WHY: only a pause lets somebody remove a layer. Without one, a layer that can't be read was not checked.
-          if (paused && node.removed === true) continue;
-          readVariableUsesOfNode(node, page, report);
-          if (node !== page) report.checked.layers++;
-          if ("children" in node) {
-            const kids = node.children;
-            if (!Array.isArray(kids)) throw new Error("its children can't be read");
-            for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
-          }
-        } catch (error) {
-          report.missed(node === page ? label : `a layer and what is inside it, ${label}`, error);
-          if (node === page) opened = false;
-        }
-      }
-      if (opened) report.checked.pages++;
+  for (const page of pages) {
+    let nodes;
+    try {
+      readLayerNow(page, page, report, check, withModes);
+      nodes = page.findAll(function () { return true; });
+    } catch (error) {
+      report.missed(`page "${shortName(page.name)}" (${page.id})`, error);
+      continue;
     }
-  } finally {
-    figma.skipInvisibleInstanceChildren = previousSkip;
+    for (const node of nodes) {
+      const now = Date.now();
+      if (now >= deadline) return false;
+      if (turn && now >= sliceEnd) {
+        await turn();
+        paused = true;
+        sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+      }
+      try {
+        // WHY: only a pause lets somebody remove a layer. Without one, a layer that can't be read was not checked.
+        if (paused && node.removed === true) continue;
+        readLayerNow(node, page, report, check, withModes);
+        report.checked.layers++;
+      } catch (error) {
+        report.missed(`a layer on page "${shortName(page.name)}" (${page.id})`, error);
+      }
+    }
+    report.checked.pages++;
   }
+  times.lastLayers = Date.now() - startedAt;
+  return Date.now() < deadline;
 }
 
 async function loadPagesForVariables(deadline) {
@@ -9741,6 +9920,11 @@ function deletedOf(targets, local) {
 // The connection the commands come in and the answers go out by. The UI says when it is lost.
 let connectionLosses = 0;
 
+function connectionLost() {
+  connectionLosses++;
+  dropVariableCheck();
+}
+
 const DELETE_VARIABLES_CODE = /^(WRONG_FILE|NOT_MATCHED|NOT_CHECKED|IN_USE|CALLER_GONE|NOT_DELETED|PARTLY_DELETED|NOT_CONFIRMED|Missing |Invalid )/;
 
 // INVARIANT: every error starts with one of the codes above. The MCP tool takes any other for one of the connection,
@@ -9765,13 +9949,53 @@ async function runDeleteVariables(params, progress) {
   if (!wanted.collections.length && !wanted.variables.length) {
     throw new Error("Missing collections or variables parameter: pass what to delete as a list of {id, name}");
   }
+  // WHY: hidden layers inside instances count too, in every read of this command.
+  const previousSkip = figma.skipInvisibleInstanceChildren;
+  figma.skipInvisibleInstanceChildren = false;
+  try {
+    return await checkAndDeleteVariables(p, wanted, progress);
+  } finally {
+    figma.skipInvisibleInstanceChildren = previousSkip;
+  }
+}
+
+function variableCheckKey(targets) {
+  return JSON.stringify([targets.collections, targets.variables].map(function (list) {
+    return list.map(function (one) { return one.id; }).sort();
+  }));
+}
+
+async function checkAndDeleteVariables(p, wanted, progress) {
   const dryRun = p.dryRun !== false;
   const allowInUse = p.allowInUse === true;
   const seconds = Math.min(Math.max(Number(p.timeLimitSeconds) || DELETE_VARIABLES_DEFAULT_SECONDS, 1), DELETE_VARIABLES_MAX_SECONDS);
   const startedAt = Date.now();
   const deadline = startedAt + seconds * 1000;
   const lossesAtStart = connectionLosses;
-  const pause = function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); };
+  const times = {};
+  let stageAt = startedAt;
+  const stage = function (name) {
+    const now = Date.now();
+    times[name] = now - stageAt;
+    stageAt = now;
+  };
+  const wait = function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
+  let check = null;
+  const stillWanted = function () {
+    if (connectionLosses !== lossesAtStart) {
+      throw new Error("CALLER_GONE: nothing was deleted. The plugin lost its connection during the check, so nobody would get the answer");
+    }
+    if (check && check.dropped) throw new Error("NOT_CHECKED: nothing was deleted. Another check took the place of this one: call again");
+  };
+  // Lets Figma attend the person and tell what changed.
+  let waitedMs = 0;
+  const turn = async function (ms) {
+    const waitStart = Date.now();
+    await wait(ms || 0);
+    waitedMs += Date.now() - waitStart;
+    stillWanted();
+    if (check) forgetChanged(check);
+  };
 
   // Before loading any page: a wrong id or name should fail at once.
   const initial = await readLocalVariables(deadline - Date.now());
@@ -9782,56 +10006,118 @@ async function runDeleteVariables(params, progress) {
   for (const collection of initial.collections) {
     if (owners.indexOf(collection.id) !== -1) statuses[collection.id] = await publishStatusOf(collection, deadline);
   }
+  stage("findTargets");
+  const published = Object.keys(statuses).filter(function (id) { return statuses[id] !== "UNPUBLISHED"; });
+  const answerFor = function (targets, report, complete) {
+    return {
+      dryRun: dryRun,
+      file: { fileKey: figma.fileKey, name: figma.root.name },
+      target: describeTargets(targets, report.usersOf, statuses),
+      inUse: report.inUse(),
+      users: report.totals,
+      uses: report.uses,
+      complete: complete,
+      checked: report.checked,
+      notVisible: "This only sees the open file. Other files and branches that use these variables from a library are not checked" +
+        (published.length ? `; publish status here: ${published.map(function (id) { return id + " " + statuses[id]; }).join(", ")}, so other files may use them` : "; Figma says these collections are not published") + ".",
+      scanMs: Date.now() - startedAt,
+      timesMs: times
+    };
+  };
+  const refuse = function (refusal, answer, local) {
+    if (dryRun) return Object.assign(answer, { canDelete: false, refusedBecause: refusal, before: localCounts(local) });
+    throw new Error(refusal + ". Nothing was deleted. " + JSON.stringify(answer));
+  };
+  // Time ran out. What was checked stays for the next call.
+  const unfinished = function (targets, local, at, why) {
+    const report = createUsageReport(targets);
+    let layersInUse = 0;
+    if (check) {
+      check.spentMs += Date.now() - startedAt;
+      check.known.forEach(function (kept) { if (kept.refs.length) layersInUse++; });
+    }
+    const progressNow = { calls: check ? check.calls : 0, pages: at, pagesInFile: figma.root.children.length, layersKept: check ? check.known.size : 0, layersInUseSoFar: layersInUse };
+    return refuse(`NOT_CHECKED: the check is not finished, ${why}: time limit reached (${seconds} s). Call again with the same parameters: it goes on from here`,
+      Object.assign(answerFor(targets, report, false), { unfinished: true, inUse: layersInUse > 0, checked: progressNow }), local);
+  };
+
   const unloaded = await loadPagesForVariables(deadline);
-  await pause(); // lets a lost connection be heard of
-  const state = await readFinalState(deadline);
-  if (!dryRun && connectionLosses !== lossesAtStart) {
-    throw new Error("CALLER_GONE: nothing was deleted. The plugin lost its connection during the check, so nobody would get the answer");
+  await turn(); // lets a lost connection be heard of
+  const notLoaded = Object.keys(unloaded);
+  if (notLoaded.length) {
+    const report = createUsageReport(found);
+    figma.root.children.forEach(function (page) {
+      if (unloaded[page.id]) report.missed(`page "${shortName(page.name)}" (${page.id})`, unloaded[page.id]);
+      else report.checked.pages++;
+    });
+    stage("loadPages");
+    if (Date.now() >= deadline) return unfinished(found, initial, 0, `${notLoaded.length} page(s) not loaded`);
+    return refuse(`NOT_CHECKED: ${notLoaded.length} page(s) could not be loaded, and not checked is not unused`,
+      Object.assign(answerFor(found, report, false), { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount }), initial);
   }
+  await withinTime(figma.loadAllPagesAsync(), deadline - Date.now(), "loading the pages");
+  stage("loadPages");
+
+  check = variableCheckFor(variableCheckKey(found));
+  check.calls++;
+  forgetChanged(check);
+  const at = { pages: 0 };
+  const read = await readLayersToKeep(check, targetFinder(found), deadline, turn, at);
+  check.usedAt = Date.now();
+  stage("layers");
+  if (!read) return unfinished(found, initial, at.pages, `${at.pages} of ${figma.root.children.length} pages read`);
+
+  await turn(DELETE_VARIABLES_EVENT_MS); // what changed just now is told by the end of this
+  stage("events");
+  const state = await readFinalState(deadline);
+  stillWanted();
+  forgetChanged(check);
   const local = state.local;
   const targets = await matchTargets(wanted, local, deadline);
+  if (variableCheckKey(targets) !== check.key) {
+    dropVariableCheck();
+    return refuse("NOT_CHECKED: the variables to delete changed during the check. Call again", answerFor(targets, createUsageReport(targets), false), local);
+  }
+  stage("listStylesAndVariables");
 
   // INVARIANT: when deleting, there is no real wait from here to the last remove(): nobody can bind a variable in between.
   const report = createUsageReport(targets);
   state.unread.forEach(function (one) { report.missed(one[0], one[1]); });
-  await readVariableUses(report, targets, local, state.styles, unloaded, deadline, dryRun ? pause : null);
+  waitedMs = 0;
+  const finished = await readVariableUses(report, targets, local, state.styles, check, deadline, dryRun ? turn : null, times);
+  stage("lastCheck");
+  check.usedAt = Date.now();
+  if (!finished) {
+    return unfinished(targets, local, at.pages, "every layer was read once but not the last check, which has to be done in one go" +
+      (seconds < DELETE_VARIABLES_MAX_SECONDS ? ` (allow more time: timeLimitSeconds up to ${DELETE_VARIABLES_MAX_SECONDS})` : ""));
+  }
 
-  const total = Object.keys(report.totals).reduce(function (sum, kind) { return sum + report.totals[kind]; }, 0);
   const complete = report.notCheckedCount === 0;
   const refusal = !complete
-    ? `NOT_CHECKED: ${report.notCheckedCount} thing(s) could not be checked, and not checked is not unused` +
-      (Date.now() >= deadline ? `. The time limit was ${seconds} s (timeLimitSeconds, up to ${DELETE_VARIABLES_MAX_SECONDS}); pages already loaded are faster the next time` : "")
-    : total && !allowInUse
+    ? `NOT_CHECKED: ${report.notCheckedCount} thing(s) could not be checked, and not checked is not unused`
+    : report.inUse() && !allowInUse
       ? "IN_USE: " + Object.keys(report.totals).filter(function (kind) { return report.totals[kind]; })
         .map(function (kind) { return report.totals[kind] + " " + kind; }).join(", ") + " use what would be deleted (allowInUse deletes anyway)"
       : null;
-  const published = Object.keys(statuses).filter(function (id) { return statuses[id] !== "UNPUBLISHED"; });
-  const answer = {
-    dryRun: dryRun,
-    file: { fileKey: figma.fileKey, name: figma.root.name },
-    target: describeTargets(targets, report.usersOf, statuses),
-    inUse: total > 0,
-    users: report.totals,
-    uses: report.uses,
-    complete: complete,
-    checked: report.checked,
-    notVisible: "This only sees the open file. Other files and branches that use these variables from a library are not checked" +
-      (published.length ? `; publish status here: ${published.map(function (id) { return id + " " + statuses[id]; }).join(", ")}, so other files may use them` : "; Figma says these collections are not published") + ".",
-    scanMs: Date.now() - startedAt
-  };
+  const answer = answerFor(targets, report, complete);
+  check.spentMs += Date.now() - startedAt;
+  answer.checked.calls = check.calls;
+  answer.checked.totalMs = check.spentMs;
   if (report.usesOmitted) answer.usesOmitted = report.usesOmitted;
   if (!complete) Object.assign(answer, { notChecked: report.notChecked, notCheckedCount: report.notCheckedCount });
   if (dryRun) {
-    return Object.assign(answer, { canDelete: refusal === null, refusedBecause: refusal, before: localCounts(local) });
+    const stopSeconds = Math.max(1, Math.ceil((times.lastCheck - waitedMs) / 1000));
+    answer.deleteStopsFigma = { seconds: stopSeconds, note: `The real delete stops Figma in the window where the plugin runs, for about ${stopSeconds} s: it checks once more without pausing, so that nothing changes before it deletes. It is an estimate from this dry run` };
   }
-  if (refusal) throw new Error(refusal + ". Nothing was deleted. " + JSON.stringify(answer));
+  if (refusal) return refuse(refusal, answer, local);
+  if (dryRun) return Object.assign(answer, { canDelete: true, refusedBecause: null, before: localCounts(local) });
 
   const before = localCounts(local);
   // Plain copies: a removed variable can no longer be read.
-  const plain = {
-    collections: targets.collections.map(function (one) { return { id: one.id, name: one.name }; }),
-    variables: targets.variables.map(function (one) { return { id: one.id, name: one.name }; })
-  };
+  const copy = function (one) { return { id: one.id, name: one.name }; };
+  const plain = { collections: targets.collections.map(copy), variables: targets.variables.map(copy) };
+  const withKeys = function (list) { return list.map(function (one) { return { id: one.id, name: one.name, key: one.key }; }); };
+  const findDeleted = targetFinder({ collections: withKeys(targets.collections), variables: withKeys(targets.variables) });
   const removed = [];
   let failure = null;
   progress.deleting = true;
@@ -9846,23 +10132,27 @@ async function runDeleteVariables(params, progress) {
     }
   }
 
+  // What somebody bound in the last moment before the check, which Figma tells only now.
+  await wait(DELETE_VARIABLES_EVENT_MS);
+  const late = await usesInChanged(check, findDeleted, report.fieldsOfUser);
+  dropVariableCheck();
   let after;
   try {
     after = await readLocalVariables(DELETE_VARIABLES_REREAD_MS);
   } catch (error) {
-    throw new Error("NOT_CONFIRMED: the file could not be read again after deleting (" + errorText(error) + "). " + JSON.stringify({
+    throw new Error("NOT_CONFIRMED: the file could not be read again after deleting (" + errorText(error) + "). " + JSON.stringify(Object.assign({
       figmaAcceptedDeleting: removed, failedAt: failure, before: before, users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
-    }));
+    }, late)));
   }
   const result = deletedOf(plain, after);
   const leftOver = result.collections.left.concat(result.variables.left);
   if (failure || leftOver.length) {
     const any = result.collections.gone.length + result.variables.gone.length > 0;
-    throw new Error((any ? "PARTLY_DELETED" : "NOT_DELETED: nothing was deleted") + ": " + (failure ? "failed at " + failure : "Figma kept some of it") + ". " + JSON.stringify({
+    throw new Error((any ? "PARTLY_DELETED" : "NOT_DELETED: nothing was deleted") + ": " + (failure ? "failed at " + failure : "Figma kept some of it") + ". " + JSON.stringify(Object.assign({
       deleted: { collections: result.collections.gone, variables: result.variables.gone },
       stillThere: { collections: result.collections.left, variables: result.variables.left },
       before: before, after: localCounts(after), users: report.totals, uses: report.uses, usesOmitted: report.usesOmitted
-    }));
+    }, late)));
   }
   Object.assign(answer, {
     deleted: { collections: result.collections.gone.length, variables: result.variables.gone.length },
@@ -9870,7 +10160,54 @@ async function runDeleteVariables(params, progress) {
   });
   answer.leftWithoutVariable = answer.uses;
   delete answer.uses;
+  Object.assign(answer, late);
   return answer;
+}
+
+// Layers bound to what was deleted that the last check did not see bound: only among the ones Figma said to have changed,
+// and only the fields that were not already in use.
+async function usesInChanged(check, find, fieldsOfUser) {
+  const changed = Array.from(check.changed);
+  const deadline = Date.now() + DELETE_VARIABLES_REREAD_MS;
+  const rows = [];
+  let total = 0;
+  let unread = 0;
+  let sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+  for (let i = 0; i < changed.length; i++) {
+    if (Date.now() >= deadline) {
+      unread += changed.length - i;
+      break;
+    }
+    if (Date.now() >= sliceEnd) {
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+      sliceEnd = Date.now() + DELETE_VARIABLES_SLICE_MS;
+    }
+    const id = changed[i][0];
+    const node = changed[i][1];
+    try {
+      if (node.removed) continue;
+      const type = node.type;
+      const before = fieldsOfUser[id] || {};
+      const uses = [];
+      const user = createRefReader(find, function (field, target) {
+        const key = field + " " + target.id;
+        if (!before[key] && !uses.some(function (use) { return use.key === key; })) uses.push({ key: key, field: field, name: shortName(target.name) });
+      });
+      readKeptPlaces(node, type, variableFieldsOf(node, type), user, function (field, work) { work(); }, true);
+      if (!uses.length) continue;
+      total++;
+      if (rows.length < DELETE_VARIABLES_MAX_UNCHECKED) {
+        rows.push({ id: id, name: shortName(node.name), type: type, uses: uses.map(function (use) { return { field: use.field, name: use.name }; }) });
+      }
+    } catch (error) {
+      unread++;
+    }
+  }
+  const late = {};
+  if (total) Object.assign(late, { boundMeanwhile: rows, boundMeanwhileTotal: total });
+  if (total > rows.length) late.boundMeanwhileOmitted = total - rows.length;
+  if (unread) late.changedNotRead = unread;
+  return late;
 }
 
 // Apply a variable binding to a node property
