@@ -235,7 +235,8 @@ describe("plugin: node lookups always answer", () => {
   });
 
   it("gives up with a clear error when a lookup never finishes", async () => {
-    const h = createHarness({ setTimeout: ((fn: () => void) => globalThis.setTimeout(fn, 0)) as any });
+    let now = 0;
+    const h = createHarness({ Date: class extends Date { static now() { return now += 100; } } });
     h.figma.getNodeByIdAsync = () => new Promise(() => {});
     await expect(h.run("get_node_info", { nodeId: "I1:2;3:4" })).rejects.toThrow(/Figma did not load the instance of I1:2;3:4/);
   });
@@ -316,7 +317,8 @@ describe("plugin: the disconnected tab is explained without losing the rest of t
 
   async function answer(h: ReturnType<typeof createHarness>, command: string, params: any) {
     const sent: any[] = [];
-    h.figma.ui.postMessage = (message: any) => sent.push(message);
+    const post = h.figma.ui.postMessage;
+    h.figma.ui.postMessage = (message: any) => { sent.push(message); post(message); };
     await h.figma.ui.onmessage({ type: "execute-command", id: "c1", command, params });
     return sent.find((m) => m.id === "c1");
   }

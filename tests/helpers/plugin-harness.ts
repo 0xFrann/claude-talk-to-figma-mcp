@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vm from "vm";
+import { fakeUi } from "./plugin-ui";
 
 /**
  * Loads src/claude_mcp_plugin/code.js into a vm context with a mocked `figma`
@@ -69,7 +70,7 @@ export function createHarness(options: { setTimeout?: typeof setTimeout; Date?: 
     on: () => {},
     off: () => {},
     loadAllPagesAsync: async () => { figma.root.children.forEach((page: MockNode) => { page.loaded = true; }); },
-    ui: { postMessage: () => {}, onmessage: null },
+    ui: fakeUi(),
     clientStorage: { getAsync: async () => undefined, setAsync: async () => {} },
     getNodeByIdAsync: async (id: string) => registry.get(id) ?? null,
     // Real Figma drops new components on the *current* page
@@ -93,5 +94,5 @@ export function createHarness(options: { setTimeout?: typeof setTimeout; Date?: 
   const run = (command: string, params: any) => sandbox.handleCommand(command, params);
   // handleCommand is a function declaration; expose via eval for lexical lookups
   const handle = sandbox.handleCommand ?? ((c: string, p: any) => vm.runInContext("handleCommand", sandbox)(c, p));
-  return { figma, mk, pageA, pageB, registry, run: (c: string, p: any) => handle(c, p) };
+  return { sandbox, figma, mk, pageA, pageB, registry, run: (c: string, p: any) => handle(c, p) };
 }
