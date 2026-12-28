@@ -48,6 +48,10 @@ npx jest             # all tests (bun run test does the same)
 
 Both must pass before a PR, and so must `bun run typecheck` and `bun run check:plugin` (CI runs all four). There is no lint step. `tests/unit/socket-queue.test.ts` is a Bun test, excluded from jest.
 
+## Session compaction
+
+Claude sessions in this repo compact at about 200k tokens, half of a 400k window (`.claude/settings.json`), and `.claude/hooks/compact-instructions.sh` says what the summary must keep. The window is set explicitly because without it the percentage applies to 1M on 1M models. A personal `.claude/settings.local.json` (ignored by git) can override these settings.
+
 ## Adding or changing a tool
 
 The short version (the full walk-through with code is in [docs/adding-a-tool.md](docs/adding-a-tool.md)):
