@@ -62,6 +62,130 @@ function sendProgressUpdate(commandId, commandType, status, progress, totalItems
   return update;
 }
 
+// ─── Pauses ────────────────────────────────────────────────────────────────
+// EXTERNAL: in a tab hidden behind another, Chromium holds timers back up to a minute, more so the ones that follow one
+// another; with the screen locked, longer. Figma waits on timers of its own inside loadFontAsync, getCSSAsync and
+// exportAsync as SVG, so they hang too. Messages are not held back, and one in between starts the count of timers
+// again. clientStorage is not a way out: in a hidden tab it stopped answering at times. Live 2026-12-24.
+// INVARIANT: every wait goes through giveTurn, pause or failAfter, and those three calls of Figma through
+// afterTurn. A timer of its own in a loop can take a minute each lap.
+const LATE_TIMER_MS = 100;
+const TURN_MAX_MS = 10;
+const LATE_TIMERS_LAST_MS = 120000;
+const UI_LATE_MS = 1000;
+let lateTimerAt = null;
+let pendingTimer = null;
+let turnsAsked = [];
+let turnsWaitSince = 0;
+let turnAskedAt = 0;
+let uiMute = false; // it left a turn without an answer, and has not answered since
+let watchingUi = false;
+
+function timersAreLate() {
+  return lateTimerAt !== null && Date.now() - lateTimerAt < LATE_TIMERS_LAST_MS;
+}
+
+// A message to the UI of the plugin and back.
+// INVARIANT: it always ends, also when the UI does not answer (an answer lost, or a ui.html from before "turn"): then a
+// timer ends it, late in a hidden tab. A UI that is mute is asked again every time, and used as soon as it answers.
+function turnWithoutTimer() {
+  return new Promise(function (resolve) {
+    turnsAsked.push(resolve);
+    const first = turnsAsked.length === 1;
+    if (first) turnsWaitSince = Date.now();
+    if (first || Date.now() - turnAskedAt >= UI_LATE_MS) askUiForTurn();
+    if (!uiMute) watchUi();
+    else if (first) setTimeout(endTurns, 1);
+  });
+}
+
+function askUiForTurn() {
+  turnAskedAt = Date.now();
+  figma.ui.postMessage({ type: "turn" });
+}
+
+// One timer for all the turns: there can be thousands in a second.
+function watchUi() {
+  if (watchingUi) return;
+  watchingUi = true;
+  setTimeout(function () {
+    watchingUi = false;
+    if (!turnsAsked.length) return;
+    if (Date.now() - turnsWaitSince < UI_LATE_MS) return watchUi();
+    uiMute = true;
+    endTurns();
+  }, UI_LATE_MS);
+}
+
+function endTurns() {
+  const asked = turnsAsked;
+  turnsAsked = [];
+  asked.forEach(function (resolve) { resolve(); });
+}
+
+function turnAnswered() {
+  uiMute = false;
+  endTurns();
+}
+
+// Lets Figma attend the person, the messages of the UI and its own events, and goes on.
+async function giveTurn() {
+  if (!pendingTimer) {
+    const timer = { waited: 0 };
+    pendingTimer = timer;
+    setTimeout(function () {
+      pendingTimer = null;
+      if (timer.waited >= LATE_TIMER_MS) lateTimerAt = Date.now();
+    }, 1); // not 0: those can come on time in a hidden tab, and nothing would tell that it is hidden
+  }
+  const mine = pendingTimer;
+  do {
+    const asked = Date.now();
+    await turnWithoutTimer();
+    // WHY: a longer turn is work of this plugin or of Figma, which delays the timer too and says nothing about the tab.
+    mine.waited += Math.min(Date.now() - asked, TURN_MAX_MS);
+    if (pendingTimer === mine && mine.waited >= LATE_TIMER_MS) lateTimerAt = Date.now();
+  } while (pendingTimer === mine && !timersAreLate());
+}
+
+async function pause(ms) {
+  const until = Date.now() + ms;
+  do {
+    await giveTurn();
+  } while (Date.now() < until);
+}
+
+async function afterTurn(work) {
+  const turn = turnWithoutTimer();
+  if (!uiMute) await turn; // a timer would not start the count again, and could take a minute
+  return await work();
+}
+
+function loadFont(font) {
+  return afterTurn(function () { return figma.loadFontAsync(font); });
+}
+
+// The answer of the promise, or an error with that message if it takes longer.
+async function failAfter(ms, message, promise) {
+  const until = Date.now() + ms;
+  let settled = false;
+  const limit = (async function () {
+    while (!settled) {
+      if (Date.now() >= until) throw new Error(message);
+      await giveTurn();
+    }
+  })();
+  try {
+    return await Promise.race([promise, limit]);
+  } finally {
+    settled = true;
+  }
+}
+
+function withinTime(promise, ms, what) {
+  return failAfter(ms, what + ": time limit reached", promise);
+}
+
 // ─── UI window ─────────────────────────────────────────────────────────────
 // Sizes for the expanded panel and the minimized floating pill.
 const UI_SIZE = {
@@ -142,6 +266,9 @@ figma.ui.onmessage = async (msg) => {
       break;
     case "notify":
       figma.notify(msg.message, msg.timeout ? { timeout: msg.timeout } : undefined);
+      break;
+    case "turn":
+      turnAnswered();
       break;
     case "connection-lost":
       connectionLost();
@@ -313,18 +440,7 @@ async function lookupNode(nodeId) {
 async function findNode(nodeId) {
   if (!nodeId) return null;
   if (!outerInstanceId(nodeId)) return await lookupNode(nodeId);
-  if (typeof setTimeout !== "function") return await getSublayer(nodeId);
-  let timer;
-  const timeout = new Promise(function (resolve, reject) {
-    timer = setTimeout(function () {
-      reject(new Error(`Figma did not load the instance of ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. It is still loading its page or sending earlier changes; read the instance and then repeat the call.`));
-    }, NODE_LOOKUP_TIMEOUT_MS);
-  });
-  try {
-    return await Promise.race([getSublayer(nodeId), timeout]);
-  } finally {
-    if (typeof clearTimeout === "function") clearTimeout(timer);
-  }
+  return await failAfter(NODE_LOOKUP_TIMEOUT_MS, `Figma did not load the instance of ${nodeId} within ${NODE_LOOKUP_TIMEOUT_MS / 1000} s. It is still loading its page or sending earlier changes; read the instance and then repeat the call.`, getSublayer(nodeId));
 }
 
 async function getNodeByIdSafe(nodeId) {
@@ -415,11 +531,11 @@ function writeProp(node, key, value) {
 
 async function loadTextFonts(node) {
   if (node.characters.length === 0) {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     return;
   }
   for (const font of node.getRangeAllFontNames(0, node.characters.length)) {
-    await figma.loadFontAsync(font);
+    await loadFont(font);
   }
 }
 
@@ -490,7 +606,7 @@ function textChanged(node, text) {
 
 async function restoreText(node, text) {
   await loadTextFonts(node);
-  for (const segment of text.segments) await figma.loadFontAsync(segment.fontName);
+  for (const segment of text.segments) await loadFont(segment.fontName);
   if (node.characters !== text.characters) node.characters = text.characters;
   for (const s of text.segments) {
     node.setRangeFontName(s.start, s.end, s.fontName);
@@ -1253,7 +1369,11 @@ async function findNodes(params) {
         break;
       }
       if (scanned % FIND_YIELD_EVERY === 0) {
-        await whileReleased(function () { return new Promise(function (resolve) { setTimeout(resolve, 0); }); });
+        // INVARIANT: nothing is awaited between engage() and the walk. Others that waited for the same turn run in
+        // between, and would find the flag set.
+        release();
+        await giveTurn();
+        engage();
       }
     }
     return { nodes: nodes, scanned: scanned, nextCursor: nextCursor };
@@ -1634,7 +1754,7 @@ async function exportIcon(node, item, context) {
   }
   let svg;
   try {
-    svg = await node.exportAsync({ format: "SVG_STRING" });
+    svg = await afterTurn(function () { return node.exportAsync({ format: "SVG_STRING" }); });
   } catch (error) {
     warn(item, context, "SVG export failed: " + error.message);
     return false;
@@ -1670,7 +1790,7 @@ async function describeDesign(node, depth, context) {
   context.nodes++;
   if (typeof node.getCSSAsync === "function") {
     try {
-      item.css = wrapCssVariables(await node.getCSSAsync());
+      item.css = wrapCssVariables(await afterTurn(function () { return node.getCSSAsync(); }));
     } catch (error) {
       warn(item, context, "CSS unavailable: " + error.message);
     }
@@ -3262,7 +3382,7 @@ async function createText(params) {
   textNode.y = y;
   textNode.name = name;
   try {
-    await figma.loadFontAsync({
+    await loadFont({
       family: "Inter",
       style: getFontStyle(fontWeight),
     });
@@ -3498,7 +3618,7 @@ async function setSelectionColors(params) {
     sendProgressUpdate(commandId, "set_selection_colors", "in_progress", progress, totalNodes, processedCount, `Processed ${processedCount}/${totalNodes} nodes...`);
     
     // Tiny delay to breathe
-    await new Promise(resolve => setTimeout(resolve, 1));
+    await giveTurn();
   }
 
   return {
@@ -3761,19 +3881,9 @@ async function createComponentInstance(params) {
     if (!component) {
       console.log(`Component not found locally, trying import...`);
 
-      let timeoutId;
-      const timeoutPromise = new Promise((_, reject) => {
-        timeoutId = setTimeout(() => {
-          reject(new Error("Timeout while importing component (10s). The component may be in a team library you don't have access to."));
-        }, 10000);
-      });
-
       const importPromise = figma.importComponentByKeyAsync(componentKey);
 
-      component = await Promise.race([importPromise, timeoutPromise])
-        .finally(() => {
-          clearTimeout(timeoutId);
-        });
+      component = await failAfter(10000, "Timeout while importing component (10s). The component may be in a team library you don't have access to.", importPromise);
     }
 
     console.log(`Component ready, creating instance...`);
@@ -3857,20 +3967,11 @@ async function exportNodeAsImage(params) {
       constraint: { type: "SCALE", value: scale },
     };
 
-    // Set up a timeout for large exports
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error(`Export timed out after 60s for node ${nodeId} (${node.name}, ${node.width}x${node.height})`));
-      }, 60000); // 60 seconds timeout
-    });
+
 
     const exportPromise = node.exportAsync(settings);
 
-    const bytes = await Promise.race([exportPromise, timeoutPromise])
-      .finally(() => {
-        clearTimeout(timeoutId);
-      });
+    const bytes = await failAfter(60000, `Export timed out after 60s for node ${nodeId} (${node.name}, ${node.width}x${node.height})`, exportPromise);
 
     console.log(`[exportNodeAsImage] Export completed in ${Date.now() - startTime}ms, bytes: ${bytes.length}`);
 
@@ -4061,7 +4162,7 @@ async function setTextContent(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
 
     if ((await setCharacters(node, text)) === false) {
       throw new Error("NOT_APPLIED: Figma rejected the new characters");
@@ -4136,7 +4237,7 @@ const setCharacters = async (node, characters, options) => {
           family,
           style,
         };
-        await figma.loadFontAsync(prevailedFont);
+        await loadFont(prevailedFont);
         node.fontName = prevailedFont;
       } else if (options && options.smartStrategy === "strict") {
         return setCharactersWithStrictMatchFont(node, characters, fallbackFont);
@@ -4144,11 +4245,11 @@ const setCharacters = async (node, characters, options) => {
         return setCharactersWithSmartMatchFont(node, characters, fallbackFont);
       } else {
         const firstCharFont = node.getRangeFontName(0, 1);
-        await figma.loadFontAsync(firstCharFont);
+        await loadFont(firstCharFont);
         node.fontName = firstCharFont;
       }
     } else {
-      await figma.loadFontAsync({
+      await loadFont({
         family: node.fontName.family,
         style: node.fontName.style,
       });
@@ -4158,7 +4259,7 @@ const setCharacters = async (node, characters, options) => {
       `Failed to load "${node.fontName["family"]} ${node.fontName["style"]}" font and replaced with fallback "${fallbackFont.family} ${fallbackFont.style}"`,
       err
     );
-    await figma.loadFontAsync(fallbackFont);
+    await loadFont(fallbackFont);
     node.fontName = fallbackFont;
   }
   try {
@@ -4189,7 +4290,7 @@ const setCharactersWithStrictMatchFont = async (
     }
     fontHashTree[`${startIdx}_${i}`] = startCharFontVal;
   }
-  await figma.loadFontAsync(fallbackFont);
+  await loadFont(fallbackFont);
   node.fontName = fallbackFont;
   node.characters = characters;
   console.log(fontHashTree);
@@ -4202,7 +4303,7 @@ const setCharactersWithStrictMatchFont = async (
         family,
         style,
       };
-      await figma.loadFontAsync(matchedFont);
+      await loadFont(matchedFont);
       return node.setRangeFontName(Number(start), Number(end), matchedFont);
     })
   );
@@ -4294,7 +4395,7 @@ const setCharactersWithSmartMatchFont = async (
     style,
   }));
 
-  await Promise.all([...fontsToLoad, fallbackFont].map(figma.loadFontAsync));
+  await Promise.all([...fontsToLoad, fallbackFont].map(loadFont));
 
   node.fontName = fallbackFont;
   node.characters = characters;
@@ -4380,7 +4481,7 @@ async function highlightTextNode(node, ms) {
   }
   try {
     node.fills = [{ type: "SOLID", color: { r: 1, g: 0.5, b: 0 }, opacity: 0.3 }];
-    await delay(ms);
+    await pause(ms);
   } catch (err) {
     console.error("Error highlighting text node:", err);
   } finally {
@@ -4566,7 +4667,7 @@ async function scanTextNodes(params) {
       }
 
       // Brief delay to allow UI updates and prevent freezing
-      if (highlight) await delay(5);
+      if (highlight) await pause(5);
     }
 
     // Add results from this chunk
@@ -4594,7 +4695,7 @@ async function scanTextNodes(params) {
 
     // Small delay between chunks to prevent UI freezing
     if (i + chunkSize < totalNodes) {
-      if (highlight) await delay(50);
+      if (highlight) await pause(50);
     }
   }
 
@@ -4691,11 +4792,6 @@ async function processTextNode(node, parentPath, depth, highlight) {
     console.error("Error processing text node:", nodeErr);
     return null;
   }
-}
-
-// A delay function that returns a promise
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // Keep the original findTextNodes for backward compatibility
@@ -4944,7 +5040,7 @@ async function setMultipleTextContents(params) {
     // Add a small delay between chunks to avoid overloading Figma
     if (chunkIndex < chunks.length - 1) {
       console.log('Pausing between chunks to avoid overloading Figma...');
-      await delay(1000); // 1 second delay between chunks
+      await pause(1000); // 1 second delay between chunks
     }
   }
 
@@ -5251,10 +5347,10 @@ async function setTextProperties(params) {
 
   if (length > 0) {
     for (const font of node.getRangeAllFontNames(0, length)) {
-      await figma.loadFontAsync(font);
+      await loadFont(font);
     }
   } else {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
   }
 
   if (textAutoResize !== undefined) node.textAutoResize = textAutoResize;
@@ -5294,7 +5390,7 @@ async function setFontName(params) {
   }
 
   try {
-    await figma.loadFontAsync({ family, style: style || "Regular" });
+    await loadFont({ family, style: style || "Regular" });
     node.fontName = { family, style: style || "Regular" };
     return {
       id: node.id,
@@ -5322,7 +5418,7 @@ async function setFontSize(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.fontSize = fontSize;
     return {
       id: node.id,
@@ -5368,7 +5464,7 @@ async function setFontWeight(params) {
   try {
     const family = node.fontName.family;
     const style = getFontStyle(weight);
-    await figma.loadFontAsync({ family, style });
+    await loadFont({ family, style });
     node.fontName = { family, style };
     return {
       id: node.id,
@@ -5397,7 +5493,7 @@ async function setLetterSpacing(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.letterSpacing = { value: letterSpacing, unit };
     return {
       id: node.id,
@@ -5425,7 +5521,7 @@ async function setLineHeight(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.lineHeight = { value: lineHeight, unit };
     return {
       id: node.id,
@@ -5453,7 +5549,7 @@ async function setParagraphSpacing(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.paragraphSpacing = paragraphSpacing;
     return {
       id: node.id,
@@ -5486,7 +5582,7 @@ async function setTextCase(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.textCase = textCase;
     return {
       id: node.id,
@@ -5519,7 +5615,7 @@ async function setTextDecoration(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     node.textDecoration = textDecoration;
     return {
       id: node.id,
@@ -5562,7 +5658,7 @@ async function setTextAlign(params) {
   }
 
   try {
-    await figma.loadFontAsync(node.fontName);
+    await loadFont(node.fontName);
     if (textAlignHorizontal) {
       node.textAlignHorizontal = textAlignHorizontal;
     }
@@ -5667,7 +5763,7 @@ async function loadFontAsyncWrapper(params) {
   }
 
   try {
-    await figma.loadFontAsync({ family, style });
+    await loadFont({ family, style });
     return {
       success: true,
       family: family,
@@ -5695,22 +5791,10 @@ async function getRemoteComponents() {
 
     console.log("Starting remote components retrieval...");
 
-    // Set up a manual timeout to detect deadlocks
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error("Internal timeout while retrieving remote components (45s)"));
-      }, 45000); // 45 seconds internal timeout
-    });
-
     // Execute the request with a manual timeout
     const fetchPromise = figma.teamLibrary.getAvailableComponentsAsync();
 
-    // Use Promise.race to implement the timeout
-    const teamComponents = await Promise.race([fetchPromise, timeoutPromise])
-      .finally(() => {
-        clearTimeout(timeoutId); // Clear the timeout
-      });
+    const teamComponents = await failAfter(45000, "Internal timeout while retrieving remote components (45s)", fetchPromise);
 
     console.log(`Retrieved ${teamComponents.length} remote components`);
 
@@ -6011,14 +6095,6 @@ async function setEffectStyleId(params) {
   }
 
   try {
-    // Set up a manual timeout to detect long operations
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error("Timeout while setting effect style ID (20s). The operation took too long to complete."));
-      }, 20000); // 20 seconds timeout
-    });
-
     console.log(`Starting to set effect style ID ${effectStyleId} on node ${nodeId}...`);
 
     // Get node and validate in a promise
@@ -6059,12 +6135,7 @@ async function setEffectStyleId(params) {
       };
     })();
 
-    // Race between the node operation and the timeout
-    const result = await Promise.race([nodePromise, timeoutPromise])
-      .finally(() => {
-        // Clear the timeout to prevent memory leaks
-        clearTimeout(timeoutId);
-      });
+    const result = await failAfter(20000, "Timeout while setting effect style ID (20s). The operation took too long to complete.", nodePromise);
 
     console.log(`Successfully set effect style ID on node ${nodeId}`);
     return result;
@@ -6100,14 +6171,6 @@ async function setTextStyleId(params) {
   }
 
   try {
-    // Set up a manual timeout to detect long operations
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error("Timeout while setting text style ID (8s). The operation took too long to complete."));
-      }, 8000); // 8 seconds timeout
-    });
-
     console.log(`Starting to set text style ID ${textStyleId} on node ${nodeId}...`);
 
     // Get node and validate in a promise
@@ -6137,7 +6200,7 @@ async function setTextStyleId(params) {
       console.log(`Text style "${foundStyle.name}" found, applying to node...`);
 
       // Load the font from the style before applying
-      await figma.loadFontAsync(foundStyle.fontName);
+      await loadFont(foundStyle.fontName);
 
       // Apply the text style to the node
       await node.setTextStyleIdAsync(actualStyleId);
@@ -6150,12 +6213,7 @@ async function setTextStyleId(params) {
       };
     })();
 
-    // Race between the node operation and the timeout
-    const result = await Promise.race([nodePromise, timeoutPromise])
-      .finally(() => {
-        // Clear the timeout to prevent memory leaks
-        clearTimeout(timeoutId);
-      });
+    const result = await failAfter(8000, "Timeout while setting text style ID (8s). The operation took too long to complete.", nodePromise);
 
     console.log(`Successfully set text style ID on node ${nodeId}`);
     return result;
@@ -6286,36 +6344,9 @@ async function flattenNode(params) {
       throw new Error(`Node with ID ${nodeId} does not support the flatten operation.`);
     }
 
-    // Implement a timeout mechanism
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error("Flatten operation timed out after 20 seconds. The node may be too complex."));
-      }, 20000); // 20 seconds timeout
-    });
-
-    // Execute the flatten operation in a promise
-    const flattenPromise = new Promise((resolve, reject) => {
-      // Execute in the next tick to allow UI updates
-      setTimeout(() => {
-        try {
-          console.log(`Starting flatten operation for node ID ${nodeId}...`);
-          const flattened = node.flatten();
-          console.log(`Flatten operation completed successfully for node ID ${nodeId}`);
-          resolve(flattened);
-        } catch (err) {
-          console.error(`Error during flatten operation: ${err.message}`);
-          reject(err);
-        }
-      }, 0);
-    });
-
-    // Race between the timeout and the operation
-    const flattened = await Promise.race([flattenPromise, timeoutPromise])
-      .finally(() => {
-        // Clear the timeout to prevent memory leaks
-        clearTimeout(timeoutId);
-      });
+    // A turn first, to allow UI updates
+    const flattenPromise = afterTurn(() => node.flatten());
+    const flattened = await failAfter(20000, "Flatten operation timed out after 20 seconds. The node may be too complex.", flattenPromise);
 
     return {
       id: flattened.id,
@@ -8202,7 +8233,7 @@ async function getSvg(params) {
     throw new Error(`Node type ${node.type} does not support export`);
   }
 
-  const svgString = await node.exportAsync({ format: "SVG_STRING" });
+  const svgString = await afterTurn(function () { return node.exportAsync({ format: "SVG_STRING" }); });
 
   return {
     svgString: svgString,
@@ -9149,6 +9180,8 @@ const DELETE_VARIABLES_DEFAULT_SECONDS = 60;
 const DELETE_VARIABLES_MAX_SECONDS = 75;
 const DELETE_VARIABLES_REREAD_MS = 5000;
 const DELETE_VARIABLES_FINAL_READS = 5;
+const DELETE_VARIABLES_STORAGE_MS = 5000;
+const DELETE_VARIABLES_STORAGE_LATE_MS = 100;
 // Longest work without giving Figma back to the person.
 const DELETE_VARIABLES_SLICE_MS = 30;
 // Figma tells of a change about 0.1 s after it is in the document (local, remote and undo, live 2026-12-23), but up to
@@ -9156,8 +9189,6 @@ const DELETE_VARIABLES_SLICE_MS = 30;
 const DELETE_VARIABLES_EVENT_MS = 1000;
 const DELETE_VARIABLES_LATE_EVENT_MS = 2000;
 const DELETE_VARIABLES_MARK = "delete_variables";
-const LATE_TIMER_MS = 100;
-const LATE_TIMERS_LAST_MS = 120000;
 const DELETE_VARIABLES_KEEP_MS = 15 * 60 * 1000;
 const DELETE_VARIABLES_ROWS_BUDGET = 15000;
 const DELETE_VARIABLES_USES_BUDGET = 20000;
@@ -9276,62 +9307,6 @@ const VARIABLE_FREE_FIELDS = (
 function shortName(name) {
   const text = String(name);
   return text.length > DELETE_VARIABLES_NAME_MAX ? text.slice(0, DELETE_VARIABLES_NAME_MAX) + "…" : text;
-}
-
-// EXTERNAL: in a tab hidden behind another, Chromium holds timers back: some come at once, others after a second or up to
-// a minute. So one late timer counts for a while. Figma's own answers are not held back, so there they do the work of a
-// timer. Live 2026-12-24.
-let lateTimerAt = null;
-let pendingTimer = null;
-
-function timersAreLate() {
-  return lateTimerAt !== null && Date.now() - lateTimerAt < LATE_TIMERS_LAST_MS;
-}
-
-function turnWithoutTimer() {
-  return figma.clientStorage.getAsync(DELETE_VARIABLES_MARK);
-}
-
-// Lets Figma attend the person, the messages of the UI and its own events, and goes on.
-async function giveTurn() {
-  if (!pendingTimer) {
-    const timer = { at: Date.now() };
-    pendingTimer = timer;
-    setTimeout(function () {
-      pendingTimer = null;
-      if (Date.now() - timer.at >= LATE_TIMER_MS) lateTimerAt = Date.now();
-    }, 0);
-  }
-  const mine = pendingTimer;
-  do {
-    await turnWithoutTimer();
-    if (pendingTimer === mine && Date.now() - mine.at >= LATE_TIMER_MS) lateTimerAt = Date.now();
-  } while (pendingTimer === mine && !timersAreLate());
-}
-
-function withinTime(promise, ms, what) {
-  const deadline = Date.now() + Math.max(ms, 0);
-  const late = function () { return new Error(what + ": time limit reached"); };
-  let timer;
-  let settled = false;
-  const timeout = timersAreLate()
-    ? (async function () {
-      while (!settled) {
-        if (Date.now() >= deadline) throw late();
-        await turnWithoutTimer();
-      }
-    })()
-    : new Promise(function (resolve, reject) {
-      timer = setTimeout(function () { reject(late()); }, Math.max(ms, 0));
-    });
-  const done = function () {
-    settled = true;
-    clearTimeout(timer);
-  };
-  return Promise.race([promise, timeout]).then(
-    function (value) { done(); return value; },
-    function (error) { done(); throw error; }
-  );
 }
 
 // Calls onRef(id) for every variable or collection named anywhere inside a value read from Figma, by its place
@@ -9628,20 +9603,22 @@ function dropVariableCheck() {
 
 // INVARIANT: true only when Figma has told of every change made before this call. No wait of a fixed time proves it, so it
 // leaves a mark of its own in the file, that nobody sees, and waits until Figma tells of it. Only for a real delete.
-async function hearEveryChange(check, deadline, turn) {
+// The caller clears the mark at the end: cleared between two marks, Figma's word of the clearing would pass for the second.
+async function hearEveryChange(check, deadline, stillWanted, progress) {
   const before = check.marksHeard;
   const markedAt = Date.now();
-  figma.root.setPluginData(DELETE_VARIABLES_MARK, String(Date.now()));
-  try {
-    while (check.marksHeard === before) {
-      if (Date.now() - markedAt >= DELETE_VARIABLES_LATE_EVENT_MS) lateTimerAt = Date.now();
-      if (Date.now() >= deadline) return false;
-      await turn();
-    }
-    return true;
-  } finally {
-    figma.root.setPluginData(DELETE_VARIABLES_MARK, "");
+  // WHY: goes on as soon as the mark is heard. A turn can take up to a minute if the UI does not answer.
+  const heard = new Promise(function (resolve) { check.onMark = resolve; });
+  progress.marks = (progress.marks || 0) + 1;
+  figma.root.setPluginData(DELETE_VARIABLES_MARK, Date.now() + " " + progress.marks);
+  while (check.marksHeard === before) {
+    if (Date.now() - markedAt >= DELETE_VARIABLES_LATE_EVENT_MS) lateTimerAt = Date.now();
+    if (Date.now() >= deadline) return false;
+    // giveTurn and nothing more: the turn left behind ends later, and may not touch the check then
+    await Promise.race([heard, giveTurn()]);
+    stillWanted();
   }
+  return true;
 }
 
 function layerOfId(id) {
@@ -9652,7 +9629,7 @@ function layerOfId(id) {
 function variableCheckFor(key) {
   if (variableCheck && (variableCheck.key !== key || Date.now() - variableCheck.usedAt > DELETE_VARIABLES_KEEP_MS)) dropVariableCheck();
   if (!variableCheck) {
-    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map(), marksHeard: 0, lastCheckMs: 0 };
+    const check = { key: key, usedAt: 0, dropped: false, calls: 0, spentMs: 0, known: new Map(), changes: 0, changed: new Map(), marksHeard: 0, onMark: null, lastCheckMs: 0 };
     check.onChange = function (event) {
       if (Date.now() - check.usedAt > DELETE_VARIABLES_KEEP_MS && variableCheck === check) return dropVariableCheck();
       check.changes++;
@@ -9661,6 +9638,7 @@ function variableCheckFor(key) {
         if (change.id === figma.root.id) check.marksHeard++;
         else if (change.node) check.changed.set(change.id, change.node);
       });
+      if (check.onMark && event.documentChanges.some(function (change) { return change.id === figma.root.id; })) check.onMark();
     };
     figma.on("documentchange", check.onChange);
     variableCheck = check;
@@ -9907,30 +9885,51 @@ async function loadPagesForVariables(deadline) {
 
 // Styles, variables and collections as they are at one moment. Read one after the other, a style made in between would
 // be missed. EXTERNAL: Figma answers all of these in the same turn, before an answer of its storage asked first; if that
-// one comes before, it did not (also in a hidden tab, live 2026-12-24).
-async function readFinalState(deadline) {
+// one comes before, it did not, and `together` is false (also in a hidden tab, live 2026-12-24). A turn of the UI can't
+// take its place: how long it takes next to these reads was not measured.
+// INVARIANT: it does not wait for the storage: what is made after the reads and before the delete would not be seen.
+async function readStylesAndVariables(deadline) {
   const getters = ["getLocalPaintStylesAsync", "getLocalTextStylesAsync", "getLocalEffectStylesAsync", "getLocalGridStylesAsync"];
   if (typeof figma.getLocalCustomAnimationStylesAsync === "function") getters.push("getLocalCustomAnimationStylesAsync");
-  let state = null;
-  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
-    state = { styles: [], unread: [], local: null };
-    let waited = false;
-    let reading = true;
-    turnWithoutTimer().then(function () { if (reading) waited = true; });
-    const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
-      return figma[getter]().then(null, function (error) { return { error: error }; });
-    }))), deadline - Date.now(), "reading the styles of the file");
-    reading = false;
-    state.local = read[0];
-    getters.forEach(function (getter, k) {
-      const styles = read[k + 1];
-      if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
-      else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
-    });
-    if (!waited) return state;
-  }
-  state.unread.push(["styles and variables", "Figma did not give them all at the same moment, so one could have changed in between"]);
+  const state = { styles: [], unread: [], local: null, together: true, storage: null };
+  let reading = true;
+  const waited = function () { if (reading) state.together = false; };
+  state.storage = figma.clientStorage.getAsync(DELETE_VARIABLES_MARK);
+  state.storage.then(waited, waited);
+  const read = await withinTime(Promise.all([readLocalVariables(deadline - Date.now())].concat(getters.map(function (getter) {
+    return figma[getter]().then(null, function (error) { return { error: error }; });
+  }))), deadline - Date.now(), "reading the styles of the file");
+  reading = false;
+  state.local = read[0];
+  getters.forEach(function (getter, k) {
+    const styles = read[k + 1];
+    if (Array.isArray(styles)) styles.forEach(function (style) { state.styles.push(style); });
+    else state.unread.push([getter.slice("getLocal".length, -"Async".length), styles.error]);
+  });
   return state;
+}
+
+const NOT_THE_SAME_MOMENT = "Figma did not give the styles and the variables at the same moment, so one could have changed in between. Call again when nobody is changing the file";
+
+// A read only to know if `together` can be trusted now: the storage does not answer at times, or late, and then its silence
+// proves nothing. It can wait, because what it reads is not used. Gives the reason if it can't be trusted, or null.
+async function whyMomentIsUnknown(deadline) {
+  let why = null;
+  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS; i++) {
+    const state = await readStylesAndVariables(deadline);
+    const readAt = Date.now();
+    try {
+      await withinTime(state.storage, Math.min(DELETE_VARIABLES_STORAGE_MS, deadline - readAt), "storage");
+    } catch (error) {
+      if (Date.now() >= deadline) throw new Error("reading the styles of the file: time limit reached");
+      return "Figma's storage does not answer, so it can't be known if styles and variables are read at the same moment. Call again, with the file's tab in front if it goes on";
+    }
+    if (state.together && Date.now() - readAt <= DELETE_VARIABLES_STORAGE_LATE_MS) return null;
+    why = state.together
+      ? "Figma's storage answers too late, so it can't be known if styles and variables are read at the same moment. Call again, with the file's tab in front if it goes on"
+      : NOT_THE_SAME_MOMENT;
+  }
+  return why;
 }
 
 async function publishStatusOf(collection, deadline) {
@@ -10028,6 +10027,7 @@ async function runDeleteVariables(params, progress) {
     return await checkAndDeleteVariables(p, wanted, progress);
   } finally {
     figma.skipInvisibleInstanceChildren = previousSkip;
+    if (progress.marks) figma.root.setPluginData(DELETE_VARIABLES_MARK, "");
   }
 }
 
@@ -10048,7 +10048,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   let stageAt = startedAt;
   const stage = function (name) {
     const now = Date.now();
-    times[name] = now - stageAt;
+    times[name] = (times[name] || 0) + now - stageAt;
     stageAt = now;
   };
   let check = null;
@@ -10144,22 +10144,34 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   stage("layers");
   if (!read) return unfinished(found, initial, at.pages, `${at.pages} of ${figma.root.children.length} pages read${outOfTime}`);
 
-  if (!dryRun) {
-    // WHY: gives up in time for the last check. Started without time enough, it would stop Figma for nothing.
-    const heard = await hearEveryChange(check, deadline - check.lastCheckMs, turn);
-    if (!heard) {
-      stage("events");
-      return unfinished(found, initial, at.pages, `every layer was read, but Figma has not told yet what changed since, and there is no time left in this call for the last check${check.lastCheckMs ? ` (about ${Math.ceil(check.lastCheckMs / 1000)} s)` : ""}`);
-    }
-  } else {
+  const unknownMoment = await whyMomentIsUnknown(deadline);
+  stage("listStylesAndVariables");
+  if (unknownMoment && !dryRun) return refuse("NOT_CHECKED: " + unknownMoment, answerFor(found, createUsageReport(found), false), initial);
+
+  if (dryRun) {
     const eventsUntil = Math.min(Date.now() + DELETE_VARIABLES_EVENT_MS + LATE_TIMER_MS, deadline);
     let waited = false;
     setTimeout(function () { waited = true; }, DELETE_VARIABLES_EVENT_MS);
     while (!waited && !timersAreLate() && Date.now() < eventsUntil) await turn();
     if (!waited && Date.now() < deadline) lateTimerAt = Date.now();
+    stage("events");
   }
-  stage("events");
-  const state = await readFinalState(deadline);
+  // INVARIANT: when deleting, nothing waits from the mark on but this read, and a read that has to be repeated repeats the
+  // mark too: Figma may not have told of what was bound during the first.
+  let state = null;
+  for (let i = 0; i < DELETE_VARIABLES_FINAL_READS && !(state && state.together); i++) {
+    if (!dryRun) {
+      // WHY: gives up in time for the last check. Started without time enough, it would stop Figma for nothing.
+      const heard = await hearEveryChange(check, deadline - check.lastCheckMs, stillWanted, progress);
+      stage("events");
+      if (!heard) {
+        return unfinished(found, initial, at.pages, `every layer was read, but Figma has not told yet what changed since, and there is no time left in this call for the last check${check.lastCheckMs ? ` (about ${Math.ceil(check.lastCheckMs / 1000)} s)` : ""}`);
+      }
+    }
+    state = await readStylesAndVariables(deadline);
+  }
+  const momentDoubt = unknownMoment || (state.together ? null : NOT_THE_SAME_MOMENT);
+  if (momentDoubt) state.unread.push(["styles and variables", momentDoubt]);
   stillWanted();
   forgetChanged(check);
   const local = state.local;
@@ -10224,7 +10236,7 @@ async function checkAndDeleteVariables(p, wanted, progress) {
   }
 
   // What somebody bound in the last moment before the check, which Figma tells only now.
-  const heardLate = await hearEveryChange(check, Date.now() + DELETE_VARIABLES_LATE_EVENT_MS, giveTurn);
+  const heardLate = await hearEveryChange(check, Date.now() + DELETE_VARIABLES_LATE_EVENT_MS, function () {}, progress);
   const late = await usesInChanged(check, findDeleted, report.fieldsOfUser);
   if (!heardLate) late.lastMomentNotChecked = "Figma has not told yet what changed in the last moment before the delete, so a layer bound then would not be named here";
   dropVariableCheck();
@@ -10370,7 +10382,7 @@ async function applyVariableToNode(params) {
       throw new Error(`Field "${field}" needs a ${accepted.join(" or ")} variable, "${variable.name}" is ${variable.resolvedType}`);
     }
     if (isTextField && node.fontName !== figma.mixed) {
-      await figma.loadFontAsync(node.fontName);
+      await loadFont(node.fontName);
     }
     for (const f of boundFields) {
       if (!isTextField && !(f in node)) {
@@ -10507,7 +10519,7 @@ async function loadFontsForTextStyleBindings(style, bindings) {
       if (tried[key]) continue;
       tried[key] = true;
       try {
-        await figma.loadFontAsync({ family: family, style: fontStyle });
+        await loadFont({ family: family, style: fontStyle });
       } catch (error) {
         // Only the current font is mandatory; other combinations may legitimately not exist.
         if (current && current !== figma.mixed && family === current.family && fontStyle === current.style) {
@@ -10748,7 +10760,7 @@ async function createSticky(params) {
       }
     }
     if (text) {
-      await figma.loadFontAsync(sticky.text.fontName);
+      await loadFont(sticky.text.fontName);
       sticky.text.characters = text;
     }
   } catch (propErr) {
@@ -10794,7 +10806,7 @@ async function setStickyText(params) {
     throw new Error(`Node ${nodeId} is not a sticky note (type: ${node.type})`);
   }
 
-  await figma.loadFontAsync(node.text.fontName);
+  await loadFont(node.text.fontName);
   node.text.characters = text;
 
   return {
@@ -10852,7 +10864,7 @@ async function createShapeWithText(params) {
 
   // Set text via the text sub-layer
   if (text) {
-    await figma.loadFontAsync(shape.text.fontName);
+    await loadFont(shape.text.fontName);
     shape.text.characters = text;
   }
 
@@ -11279,7 +11291,7 @@ async function createTextStyle(params) {
   style.name = name;
 
   // Load and apply font
-  await figma.loadFontAsync({ family: fontFamily, style: fontStyle });
+  await loadFont({ family: fontFamily, style: fontStyle });
   style.fontName = { family: fontFamily, style: fontStyle };
   style.fontSize = fontSize;
 

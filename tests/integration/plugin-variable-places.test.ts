@@ -7,6 +7,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
 import * as vm from "vm";
+import { fakeUi } from "../helpers/plugin-ui";
 
 const TYPINGS = path.join(__dirname, "../../node_modules/@figma/plugin-typings/plugin-api.d.ts");
 const CODE = fs.readFileSync(path.join(__dirname, "../../src/claude_mcp_plugin/code.js"), "utf8");
@@ -56,7 +57,7 @@ function namesVariable(type: ts.Type, seen = new Set<ts.Type>()): boolean {
 const placesOf = (type: ts.Type) =>
   propertiesOf(type).filter((p) => !isMethod(typeOfProperty(p)) && namesVariable(typeOfProperty(p))).map((p) => p.name).sort();
 
-const sandbox: any = { figma: { showUI() {}, on() {}, ui: {}, clientStorage: { getAsync: async () => undefined } }, console, __html__: "", setTimeout, clearTimeout };
+const sandbox: any = { figma: { showUI() {}, on() {}, ui: fakeUi(), clientStorage: { getAsync: async () => undefined } }, console, __html__: "", setTimeout, clearTimeout };
 vm.createContext(sandbox);
 vm.runInContext(CODE, sandbox);
 const inPlugin = <T>(name: string): T => JSON.parse(vm.runInContext(`JSON.stringify(${name})`, sandbox));

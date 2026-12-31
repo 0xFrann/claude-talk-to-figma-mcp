@@ -98,12 +98,14 @@ describe("plugin: lite read keeps prototype links", () => {
 
 function manualTimers() {
   const pending: Array<() => void> = [];
-  const fake: any = (cb: () => void) => { pending.push(cb); return pending.length; };
+  // the one of 1 s only matters if the UI does not answer
+  const fake: any = (cb: () => void, ms: number) => { if (ms < 1000) pending.push(cb); return pending.length; };
   return { fake, pending };
 }
 
 async function settle() {
-  await new Promise((resolve) => setImmediate(resolve));
+  // the turn of the UI takes one of these; what waits for it goes on in the next
+  for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
 describe("plugin: skipInvisibleInstanceChildren does not leak between reads", () => {

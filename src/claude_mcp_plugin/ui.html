@@ -630,6 +630,9 @@
             case "init":
               this.applyInit(message);
               break;
+            case "turn": // code.js waits with this instead of with a timer: see "Pauses" there
+              this.post({ type: "turn" });
+              break;
             case "connection-status":
               this.setStatus(message.connected ? "connected" : "idle", message.message);
               break;
