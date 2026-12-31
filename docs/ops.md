@@ -92,10 +92,17 @@ The author decides the merge; nobody waits for Franco for a protected path. Thos
 
 #### Who writes `franco-ok`
 
-Franco, or the coordinator (Tecnología) on Franco's behalf, with the shared account. The agreement is verified: on 2026-12-18, answering in Orca the request to approve PR 20 of this repo, Franco said they don't want to have to do anything in GitHub and that they confirm through Orca.
+Franco, or Tecnología (the tech bot that maintains this fork) on Franco's behalf, with the shared account. Below, "the coordinator" means Tecnología only: a session that dispatches workers is not that coordinator.
+
+Where this comes from:
+
+- **Fact.** On 2026-12-18 Tecnología asked in Orca for approval of PR 20, to be given as a comment on GitHub. Franco approved the PR from Orca and declined to carry out steps in GitHub.
+- **Tecnología's deduction.** The script needs that comment, so the coordinator writes it, and only after an explicit approval in Orca of that PR. Franco was told this on the Orca item the same day; that is not an agreement from Franco. If Franco says otherwise, that replaces this rule.
+
+The rule:
 
 - **Only after Franco approved that PR in Orca.** A general permission, or silence, is not enough: without an explicit approval of that PR, never. A push after the approval needs a new one.
-- **Only the coordinator.** No other agent writes it, not even when Franco says yes to it in a chat.
+- **Only Tecnología.** No other agent writes it, not even when Franco says yes to it in a chat.
 - **Next to it goes a second comment** that says who writes it, when and where Franco approved, and, in clear words, what was approved. It is separate because the `franco-ok` comment counts only when it holds nothing else.
 
 **Gaps-only merges.** Diseño may merge by hand, without `pr-merge.mjs`, a PR that changes only `CAPABILITY-GAPS.md`, with green checks (the three above), and tells Tecnología (Diseño is the design bot and Tecnología the tech bot; both maintain this fork). Title the merge `<title> (#N)`. A PR that touches any other file goes through the script.
@@ -108,7 +115,7 @@ Franco, or the coordinator (Tecnología) on Franco's behalf, with the shared acc
 
 Every agent uses Franco's GitHub account, so GitHub and the script see one person. The script can't tell apart:
 
-- a `franco-ok` written by Franco from one written by an agent, or an approval in Orca from none. **No agent writes `franco-ok` except the coordinator, as [above](#who-writes-franco-ok).** The merge commit records the link to the comment (`Franco-OK: <url>`), not a claim that Franco wrote or approved it;
+- a `franco-ok` written by Franco from one written by an agent, or an approval in Orca from none. **No agent writes `franco-ok` except Tecnología, as [above](#who-writes-franco-ok).** The merge commit records the link to the comment (`Franco-OK: <url>`), not a claim that Franco wrote or approved it;
 - a review by another session from one the author wrote with an invented session id, and a `Protected-Paths: checked` written without reading the files;
 - a merge through `pr-merge.mjs` from one with `gh pr merge` or the web. Those lack the `Merged-By-Session` trailer, and `ops-log.mjs` lists them as merged by hand, or as `gaps-only` when the commit changes only `CAPABILITY-GAPS.md`. That label says which files changed, not who merged or whether the checks were green.
 
