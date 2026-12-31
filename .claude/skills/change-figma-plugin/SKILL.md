@@ -50,7 +50,7 @@ For a command (details and a full example in `docs/adding-a-tool.md`):
 
 ## 6. After the merge: reach the agents without breaking them
 
-- The session that merged deploys, unless its task or the PR says otherwise; a PR that changes nothing that runs (docs, `.claude/`, tests, texts, a gaps-only one) needs no deploy of its own: the next deploy carries it.
+- The session that merged deploys, unless its task or the PR says otherwise; a PR that changes only Markdown docs, `.claude/` or tests (a gaps-only one included) needs no deploy of its own: the next deploy carries it. Tool descriptions, error messages and the plugin window's copy do run, so they need one, and so does a PR that mixes both.
 - `node scripts/figma-restart.mjs deploy --repo <live checkout> --wait 900` (path in `docs/ops.md`). It fast-forwards the live checkout to `origin/main`, builds, and restarts only what changed, once nothing has run for 2 minutes (run it in the background). If the build, the MCP server or the plugin fails, it goes back to the last good version. It tags `live-*` or `rollback-*`.
 - Exit 2 ("Refused") means nothing was restarted: read why, and run it again later. Exit 1 means it failed: read why. If it tagged `rollback-*`, every deploy is refused until you merge a PR whose body says `Fixes-Rollback: <rollback tag>` (one line per rollback it lists), or pass `--retry <rollback tag>` when the cause was not the commit. Without a tag, run `deploy` again: it finishes a rollback that was left halfway.
 - Open sessions change to the new MCP server by themselves when the deploy finishes, on the same channel. `node scripts/figma-restart.mjs sessions` says which version each one runs (`docs/one-version.md`).
