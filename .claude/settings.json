@@ -1,0 +1,19 @@
+{
+  "autoCompactWindow": 400000,
+  "env": {
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "50"
+  },
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/compact-instructions.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

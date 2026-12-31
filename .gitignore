@@ -36,6 +36,10 @@ yarn-error.log*
 temp-dxt/
 dxt-*/
 
-# Claude Code local settings (skills are shared)
+# Claude Code local settings (skills and the compaction settings are shared)
 .claude/*
 !.claude/skills/
+!.claude/settings.json
+!.claude/hooks/
+.claude/hooks/*
+!.claude/hooks/compact-instructions.sh
